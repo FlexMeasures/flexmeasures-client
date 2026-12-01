@@ -99,3 +99,25 @@ def test_the_guide_tells_the_cost_the_bars_show():
     # "A few cents" is only said of the saldering day, the bar that is that close.
     assert "within a few cents of what it cost under saldering" in sentence
     assert abs(numbers["cost_reaction"] - numbers["cost_saldering_plain"]) < 0.1
+
+
+def test_the_negative_price_label_stays_clear_of_the_legend(tmp_path, monkeypatch):
+    """In the day picture's middle panel, the label on the shaded hours does not run into the legend."""
+    pytest.importorskip("matplotlib")
+    import matplotlib.pyplot as plt
+
+    figures = []
+    monkeypatch.setattr(plt, "close", figures.append)
+    example.plot_day(example.simulate(), tmp_path / "reaction-rules-day.png")
+    (figure,) = figures
+    renderer = figure.canvas.get_renderer()
+    ax_meter = figure.axes[1]
+
+    (label,) = [
+        text for text in ax_meter.texts if text.get_text() == "feed-in price below zero"
+    ]
+    legend = ax_meter.get_legend()
+    assert not label.get_window_extent(renderer).overlaps(
+        legend.get_window_extent(renderer)
+    )
+    plt.close(figure)

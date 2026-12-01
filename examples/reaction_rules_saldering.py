@@ -360,9 +360,10 @@ def plot_day(day: Day, path: Path) -> None:
         ha="left",
         va="center",
     )
+    # Low in the shaded hours, under the legend that runs along the top.
     ax_meter.text(
         12.05,
-        4.4,
+        1.3,
         "feed-in price below zero",
         color="#8a5d00",
         fontsize=8.5,
