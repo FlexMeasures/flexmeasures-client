@@ -388,8 +388,10 @@ def plot(trace: Trace, path: Path) -> None:
             fontsize=8.5,
             va="bottom",
         )
+    # The dwell after every exit, the kettle's too: the kettle passes on its energy, not on its dwell.
+    for exit_at in trace.exits_at:
+        ax_gate.axvspan(exit_at, exit_at + DWELL_S, color=NEUTRAL, alpha=0.10, lw=0)
     if oven_exit is not None and retrigger_at is not None:
-        ax_gate.axvspan(oven_exit, oven_exit + DWELL_S, color=NEUTRAL, alpha=0.10, lw=0)
         ax_gate.text(
             oven_exit - 4,
             60,

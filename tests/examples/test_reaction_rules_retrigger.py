@@ -73,3 +73,27 @@ def test_the_picture_is_written(tmp_path):
     pytest.importorskip("matplotlib")
     assert example.main(["--out", str(tmp_path)]) == 0
     assert (tmp_path / "reaction-rules-retrigger.png").is_file()
+
+
+def test_the_picture_shades_the_dwell_after_each_exit(tmp_path, monkeypatch):
+    """The gate's panel shades the dwell after the kettle's exit as well as the oven's.
+
+    So the picture shows that the kettle passes on its energy, not because its dwell did not elapse.
+    """
+    pytest.importorskip("matplotlib")
+    import matplotlib.pyplot as plt
+
+    figures = []
+    monkeypatch.setattr(plt, "close", figures.append)
+    trace = example.simulate()
+    example.plot(trace, tmp_path / "reaction-rules-retrigger.png")
+    (figure,) = figures
+    ax_gate = figure.axes[3]
+
+    shaded = []
+    for patch in ax_gate.patches:
+        x_min, x_max = sorted(patch.get_bbox().intervalx)
+        shaded.append((round(x_min), round(x_max)))
+    for exit_at in trace.exits_at:
+        assert (exit_at, exit_at + example.DWELL_S) in shaded
+    plt.close(figure)
