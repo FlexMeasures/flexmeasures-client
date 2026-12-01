@@ -8,6 +8,7 @@ and costs less than following the plan blindly.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -68,3 +69,33 @@ def test_the_pictures_are_written(tmp_path):
     assert example.main(["--out", str(tmp_path)]) == 0
     assert (tmp_path / "reaction-rules-day.png").is_file()
     assert (tmp_path / "reaction-rules-cost.png").is_file()
+
+
+def test_the_guide_tells_the_cost_the_bars_show():
+    """The scheduling guide's sentence under the cost bars states the gaps between them.
+
+    The gaps are taken between the bars' values as drawn (in cents), so a reader who subtracts them finds the same numbers.
+    """
+    numbers = {
+        key: round(value, 2)
+        for key, value in example.summary(example.simulate()).items()
+    }
+    guide = (
+        Path(__file__).resolve().parents[2] / "docs" / "scheduling.rst"
+    ).read_text()
+    sentence = " ".join(
+        guide.split("reaction-rules-cost.png")[1].split("\n\n")[1].split()
+    )
+
+    saved = re.search(r"reaction rules save (\d+\.\d\d) EUR", sentence)
+    above_plan = re.search(r"(\d+\.\d\d) EUR above what the planner expected", sentence)
+    assert saved and above_plan, sentence
+    assert float(saved.group(1)) == pytest.approx(
+        numbers["cost_plain"] - numbers["cost_reaction"]
+    )
+    assert float(above_plan.group(1)) == pytest.approx(
+        numbers["cost_reaction"] - numbers["cost_planned"]
+    )
+    # "A few cents" is only said of the saldering day, the bar that is that close.
+    assert "within a few cents of what it cost under saldering" in sentence
+    assert abs(numbers["cost_reaction"] - numbers["cost_saldering_plain"]) < 0.1

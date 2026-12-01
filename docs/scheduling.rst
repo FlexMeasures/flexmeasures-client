@@ -427,8 +427,8 @@ within its band, and the connection stays where the plan put it.
     :alt: Four bars with the cost of the same day: under saldering, the plan as expected, a plain schedule after saldering, and reaction rules after saldering.
     :width: 100%
 
-The plain schedule costs about a euro more on this day than the planner expected; reaction rules bring the day back to within a few cents of the plan,
-which is also what the same day used to cost under saldering.
+The plain schedule costs about a euro more on this day than the planner expected; reaction rules save 0.87 EUR of that and bring the day back to within a few cents of what it cost under saldering,
+though still 0.40 EUR above what the planner expected.
 
 A band exit, second by second
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
