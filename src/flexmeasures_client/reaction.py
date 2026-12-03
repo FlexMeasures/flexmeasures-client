@@ -958,6 +958,7 @@ class ModePolicy:
     settle: timedelta = timedelta(0)
     current: Range | None = None
     switches: int = 0
+    retries: int = 0
     slot_start_changes: int = 0
     _band: list[Range] = field(default_factory=list, repr=False)
     _plan_mode: Range | None = field(default=None, repr=False)
@@ -969,7 +970,10 @@ class ModePolicy:
     _last_seen: datetime | None = field(default=None, repr=False)
     _pending_change: bool = field(default=False, repr=False)
     _pending_left: bool = field(default=False, repr=False)
-    _hold_until: datetime | None = field(default=None, repr=False)
+    _holds: list = field(default_factory=list, repr=False)
+    _retry_after: datetime | None = field(default=None, repr=False)
+    _refused: Range | None = field(default=None, repr=False)
+    _previous_band: list[Range] = field(default_factory=list, repr=False)
     _switching: tuple | None = field(default=None, repr=False)
     _margin: float = field(init=False, repr=False)
 
@@ -992,6 +996,7 @@ class ModePolicy:
         Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another;
         such a change is counted in ``slot_start_changes``, and a device that refuses it says so through :meth:`realized`.
         """
+        self._previous_band = self._band
         self._band = sorted((float(low), float(high)) for low, high in band)
         self._plan_mode = _range_containing(self._band, p)
         previous = self.current
@@ -1010,10 +1015,16 @@ class ModePolicy:
         self._candidate = None
         self._candidate_since = None
 
-    def hold_until(self, moment: datetime) -> None:
-        """Allow no switch the policy chooses before ``moment``, for example while an S2 timer that blocks the transitions out of the current mode runs."""
-        if self._hold_until is None or moment > self._hold_until:
-            self._hold_until = moment
+    def hold_until(self, moment: datetime, to: Range | None = None) -> None:
+        """Allow no switch the policy chooses before ``moment``, for example while an S2 timer runs that blocks a transition out of the current mode.
+
+        :param moment: Until when the hold lasts.
+        :param to:     The mode the blocked transition leads to, so that switches to other modes stay free;
+                       ``None`` holds every switch out of the current mode.
+        """
+        self._holds.append(
+            (moment, None if to is None else (float(to[0]), float(to[1])))
+        )
 
     def realized(
         self, when: datetime, power: float | None = None, mode: Range | None = None
@@ -1024,22 +1035,23 @@ class ModePolicy:
         otherwise ``power``, from which the mode is inferred, except that zero power in a powered mode is taken as the device pausing in that mode
         (a full car, or a car limiting its own current), not as a switch to idle.
         Within ``settle`` of a switch the policy chose, reports still showing the old mode are ignored, since the device is still carrying the switch out.
-        After that, a report of the old mode means the device refused the switch: the policy returns to the old mode and to its timing.
+        After that, a report of the old mode means the device refused the switch, or is slower than ``settle``: the policy returns to the old mode and to its timing,
+        and tries again only after ``min_gap`` (at least ``settle``) from that report; a new attempt at the same mode counts in ``retries``, not ``switches``.
         Any other mode reported is a switch the device made itself, from which the timing limits count.
         """
         if self.current is None or not self._band:
             return
+        # A device that refused a change forced at a slot start reports a mode the new band no longer has, so the previous band counts too.
+        known = self._band + [r for r in self._previous_band if r not in self._band]
         if mode is not None:
             actual = next(
-                (
-                    r
-                    for r in self._band
-                    if _same_mode(r, (float(mode[0]), float(mode[1])))
-                ),
+                (r for r in known if _same_mode(r, (float(mode[0]), float(mode[1])))),
                 None,
             )
         elif power is not None:
-            actual = _range_containing(self._band, power)
+            actual = _range_containing(self._band, power) or _range_containing(
+                self._previous_band, power
+            )
             if (
                 actual is not None
                 and _side(actual) == 0
@@ -1065,12 +1077,15 @@ class ModePolicy:
                 return
             self._switching = None
             if _same_mode(actual, previous):
-                self.current = previous
+                # Refused, or slower than the settle time: back to the old mode and its timing,
+                # and a retry only after the least gap (at least the settle time) from now, counted as a retry of the same switch.
+                self._refused, self.current = self.current, previous
                 self._changed_at, self._left_direction, self._left_direction_at = (
                     changed_at,
                     left_direction,
                     left_direction_at,
                 )
+                self._retry_after = when + max(self.min_gap, self.settle)
                 return
         previous, self.current = self.current, actual
         self._note_change(previous, when)
@@ -1121,7 +1136,11 @@ class ModePolicy:
                     self._left_direction,
                     self._left_direction_at,
                 )
-                self.switches += 1
+                if _same_mode(target, self._refused):
+                    self.retries += 1
+                else:
+                    self.switches += 1
+                self._refused = None
                 self._note_change(previous, when)
                 self._candidate = None
                 self._candidate_since = None
@@ -1142,8 +1161,11 @@ class ModePolicy:
 
     def _timing_allows(self, when: datetime, target: Range) -> bool:
         """Return whether the timing limits let the device leave its current mode for ``target`` now."""
-        if self._hold_until is not None and when < self._hold_until:
+        if self._retry_after is not None and when < self._retry_after:
             return False
+        for moment, to in self._holds:
+            if when < moment and (to is None or _same_mode(to, target)):
+                return False
         if self._changed_at is None:
             return True
         in_mode = when - self._changed_at

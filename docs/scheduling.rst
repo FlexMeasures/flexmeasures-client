@@ -368,9 +368,11 @@ which keeps the stricter of the two. The tuning half, the margin, the least gap 
 A device may refuse or delay a switch, so tell the policy what it actually does with ``realized(when, power)``, or better ``realized(when, mode=...)``
 with the operation mode the device reports (with S2, its active operation mode):
 within the profile's ``settle`` time of a switch a report of the old mode is ignored, since the device is still carrying the switch out;
-after it, the old mode means the switch was refused, and the policy returns to it and to its timing.
+after it, the old mode means the switch was refused or is slower than that, and the policy returns to it and to its timing,
+trying again only after ``min_gap`` (at least ``settle``), which counts in ``retries`` rather than ``switches``.
 Zero power in a powered mode counts as a pause (a full car), not as idle, unless the device reports idle as its mode.
-A timer the device is already running, such as an S2 timer that blocks leaving the current mode, goes to ``hold_until(moment)``.
+A timer the device is already running, such as an S2 timer that blocks a transition out of the current mode, goes to ``hold_until(moment, to=mode)``;
+without ``to`` it holds every switch.
 Modes are told apart by their range, not only by their side, so a charger that switches between one phase and three has two charging modes,
 and ``needs_command(previous, setpoint, unit, band=band)`` sends a command for a change between them however small.
 

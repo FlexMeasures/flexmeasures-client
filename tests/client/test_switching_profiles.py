@@ -214,16 +214,28 @@ def test_a_switch_still_settling_is_not_undone_by_a_late_report():
     assert mode.observe(at(20), 3.0) == pytest.approx(3.0)
 
 
-def test_a_refused_switch_returns_to_the_old_mode_and_its_timing():
+def test_a_refused_switch_returns_to_the_old_mode_and_retries_after_the_gap():
     mode = policy(settle=timedelta(seconds=30), min_gap=timedelta(seconds=120))
     mode.start_slot(0.0, BAND)
     mode.observe(at(0), 3.0)
     mode.realized(
         at(40), power=0.0
-    )  # past the settle time, still idle: the device refused
+    )  # past the settle time, still idle: refused, or slow
     assert mode.current == IDLE
-    # The refused switch did not restart the least gap, so the policy may ask again at once.
-    assert mode.observe(at(50), 3.0) == pytest.approx(3.0)
+    assert mode.observe(at(50), 3.0) == 0.0  # no new attempt every sample
+    assert mode.observe(at(160), 3.0) == pytest.approx(3.0)  # 120 s after the refusal
+    assert (mode.switches, mode.retries) == (1, 1)
+
+
+def test_a_slow_start_is_one_switch_not_many():
+    mode = policy(settle=timedelta(seconds=30), min_gap=timedelta(seconds=120))
+    mode.start_slot(0.0, BAND)
+    for second in range(0, 300, 10):
+        mode.observe(at(second), 3.0)
+        # The car only starts drawing after 90 s.
+        mode.realized(at(second + 5), power=3.0 if second >= 90 else 0.0)
+    assert mode.current == CHARGING
+    assert mode.switches == 1
 
 
 def test_a_device_pausing_in_a_powered_mode_stays_in_it_unless_it_says_otherwise():
@@ -294,3 +306,31 @@ def test_bands_given_as_lists_behave_as_tuples():
     mode.observe(at(0), 3.0)
     mode.start_slot(0.0, [[-5.6, -1.4], [0.0, 0.0], [1.4, 5.6]])
     assert mode.current == CHARGING and isinstance(mode.current, tuple)
+
+
+def test_a_hold_on_one_transition_leaves_the_others_free():
+    mode = policy()
+    mode.start_slot(2.0, PHASES)
+    mode.hold_until(at(60), to=(0.0, 0.0))  # a timer that blocks stopping
+    assert mode.observe(at(0), 8.0) == pytest.approx(8.0)  # three phases is still free
+    # Asked to export 0.5 kW, which rounds to idle: stopping waits for the timer.
+    assert mode.observe(at(10), -0.5) == pytest.approx(4.2)
+    assert mode.observe(at(60), -0.5) == 0.0
+
+
+def test_a_refused_forced_change_at_a_slot_start_is_followed():
+    mode = policy()
+    mode.start_slot(3.0, BAND)
+    mode.observe(at(0), 3.0)
+    mode.start_slot(
+        0.0, [(-5.6, -1.4), (0.0, 0.0)]
+    )  # no charging room left: forced to idle
+    assert mode.current == IDLE
+    mode.realized(at(10), power=3.0)  # the device keeps charging
+    assert mode.current == CHARGING
+    reported = policy()
+    reported.start_slot(3.0, BAND)
+    reported.observe(at(0), 3.0)
+    reported.start_slot(0.0, [(-5.6, -1.4), (0.0, 0.0)])
+    reported.realized(at(10), mode=(1.4, 5.6))  # the device reports its charging mode
+    assert reported.current == CHARGING
