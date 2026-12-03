@@ -24,6 +24,7 @@ Deadbands on commands and the devices' own settle times belong to the device dri
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -356,6 +357,11 @@ def _number(value: object, where: str) -> float:
     """Return the value as a float, refusing anything that is not a plain number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise InvalidReactionError(f"Expected a number for {where}, but got {value!r}.")
+    if not math.isfinite(value):
+        # Python's json reads NaN and Infinity, which are no part of the contract.
+        raise InvalidReactionError(
+            f"Expected a finite number for {where}, but got {value!r}."
+        )
     return float(value)
 
 
@@ -401,7 +407,7 @@ def clip_to_band(
     A value in a hole between ranges becomes the edge of that hole on the side of the range the device is in now, ``current``:
     the device stays on its side of the dead zone rather than crossing it for a value that happens to lie nearer to the far edge.
     A value beyond the outermost edge becomes that edge.
-    Without ``current`` the nearest edge wins, and when two edges are equally near the one on the side of ``towards``,
+    Without ``current``, or with one that leaves no edge on its side (a range the band does not have), the nearest edge wins, and when two edges are equally near the one on the side of ``towards``,
     which callers set to the plan value; without ``towards``, or with it equally far from both, the lower edge wins.
     An empty band leaves no room at all, so the value is returned as is.
 
@@ -416,8 +422,14 @@ def clip_to_band(
     if current is not None:
         low_c, high_c = current
         if value < low_c:
-            return min(low for low, _ in band if low > value)
-        return max(high for _, high in band if high < value)
+            edges = [low for low, _ in band if low > value]
+            if edges:
+                return min(edges)
+        else:
+            edges = [high for _, high in band if high < value]
+            if edges:
+                return max(edges)
+        # A current range the band does not have (a stale mode) can leave no edge on its side: then the nearest edge wins.
     nearest: list[float] = []
     nearest_distance: float | None = None
     for low, high in band:

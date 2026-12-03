@@ -243,6 +243,25 @@ def test_null_band_sides_are_rejected():
         parse_reaction(schedule)
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"reference": 0.0, "react": 1, "band": [[0.0, float("inf")]]},
+        {"reference": 0.0, "react": 1, "band": [[float("-inf"), 7.4]]},
+        {"reference": float("nan"), "react": 1, "band": [[0.0, 7.4]]},
+        {"reference": float("inf"), "react": 1, "band": [[0.0, 7.4]]},
+    ],
+)
+def test_non_finite_numbers_are_rejected(entry):
+    """Python's json, and so aiohttp, reads NaN and Infinity; the contract has finite numbers only.
+
+    A NaN reference would otherwise make every residual NaN, and the rule fail at meter speed instead of at parsing.
+    """
+    schedule = {"values": [1.0], "reaction": [entry]}
+    with pytest.raises(InvalidReactionError, match="finite number"):
+        parse_reaction(schedule)
+
+
 def test_a_value_in_a_hole_is_never_returned():
     rule = ReactionRule(reference=0.0, react=1, band=MODES_BAND)
     p = 0.003
@@ -318,6 +337,12 @@ def test_clip_to_band_ignores_range_order():
     assert clip_to_band(0.0005, band, current=(1.4, 7.4)) == 1.4
     assert clip_to_band(100.0, band) == 7.4
     assert clip_to_band(3.0, band) == 3.0
+
+
+def test_a_current_range_the_band_lacks_falls_back_to_the_nearest_edge():
+    """A caller's stale mode, say from the previous slot, leaves no edge on its side: the nearest edge, instead of an error."""
+    assert clip_to_band(11.0, [(2.0, 10.0)], current=(12.0, 15.0)) == 10.0
+    assert clip_to_band(-1.0, [(2.0, 10.0)], current=(-5.0, -3.0)) == 2.0
 
 
 def test_empty_band_leaves_the_value():
