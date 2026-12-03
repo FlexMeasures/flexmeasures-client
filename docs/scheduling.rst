@@ -404,7 +404,7 @@ with the real pieces: the deviation at the meter goes through the smoother, the 
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
 It prints the setpoint per slot, every band exit with the energy past the band, and a summary with the counts;
 it exits with status 2 when the server served no rules, so it doubles as a smoke test.
-The loop's knobs are options with the classes' defaults (``--window``, ``--median``, ``--dwell``, ``--min-energy``, ``--tolerance``),
+The loop's knobs are options with the classes' defaults, each with its unit, as in ``--dwell '21 s'`` or ``--tolerance '50 W'`` (``--window``, ``--median``, ``--dwell``, ``--min-energy``, ``--tolerance``),
 and a recorded deviation replaces the scripted one with ``--deviation-csv`` (``--surprise-csv`` still works), a CSV with a header and the columns ``time`` (ISO 8601 with an offset)
 and ``deviation`` (or ``surprise``; in ``--deviation-unit``, kW by default), walked in time order against the slot each sample falls in; samples outside the schedule are skipped and counted.
 So a day's recording can be replayed against a real schedule with different knobs, to see how many exits and retriggers each setting gives.
@@ -417,7 +417,7 @@ For a live test next to a recorder that appends to the CSV, ``--follow`` keeps r
 the rows present are walked, then every ``--poll`` seconds (1 by default) the rows appended since, until Ctrl-C or until the wall clock passes ``--until``,
 after which the summary and the exit code are as usual.
 Rows must come in time order: a row before the previous one is refused with a warning, and a last line without its newline waits for the next poll.
-The schedule stays the one fetched at the start, unless ``--refetch MINUTES`` is given:
+The schedule stays the one fetched at the start, unless ``--refetch`` is given, such as ``--refetch '15 min'``:
 then a new schedule is triggered every so many minutes with the same window and flex-model,
 since a scheduling job's schedule never changes, so fetching the first job again would bring nothing new;
 it is used from the next sample on, and both gates are told the plan arrived;

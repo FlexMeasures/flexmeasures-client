@@ -193,7 +193,7 @@ def test_the_knobs_default_to_the_classes_defaults():
 
 def test_targets_need_an_offset():
     args = example.parse_args(
-        ARGS + ["--drift-lead", "15", "--target-at", "2026-11-30T01:00:00+01:00"]
+        ARGS + ["--drift-lead", "15 min", "--target-at", "2026-11-30T01:00:00+01:00"]
     )
     assert args.drift_lead == 15.0
     assert args.targets == [START + timedelta(hours=1)]
@@ -545,13 +545,13 @@ def test_target_windows_are_parsed_and_reach_the_drift_gate():
         ARGS
         + [
             "--drift-lead",
-            "15",
+            "15 min",
             "--target-window",
             "2026-11-30T01:00:00+01:00/2026-11-30T01:30:00+01:00",
             "--target-at",
             "2026-11-30T00:30:00+01:00",
             "--drift-in-window",
-            "0.1",
+            "100 Wh",
         ]
     )
     window = (START + timedelta(hours=1), START + timedelta(minutes=90))
@@ -693,7 +693,7 @@ async def test_following_a_growing_recording_walks_it_like_a_replay(tmp_path, ca
             str(path),
             "--follow",
             "--poll",
-            "2",
+            "2 s",
             "--until",
             until.isoformat(),
             "--log",
@@ -727,9 +727,9 @@ async def test_refetching_installs_the_new_schedule_and_tells_the_gates(
             str(path),
             "--follow",
             "--poll",
-            "30",
+            "30 s",
             "--refetch",
-            "2",
+            "2 min",
             "--until",
             (WALL + timedelta(minutes=5)).isoformat(),
             "--log",
@@ -749,7 +749,7 @@ async def test_refetching_installs_the_new_schedule_and_tells_the_gates(
 def test_follow_options_need_follow_and_a_recording():
     with pytest.raises(SystemExit):
         example.parse_args(ARGS + ["--follow"])
-    for extra in (["--until", "2026-11-30T01:00:00+01:00"], ["--refetch", "5"]):
+    for extra in (["--until", "2026-11-30T01:00:00+01:00"], ["--refetch", "5 min"]):
         with pytest.raises(SystemExit):
             example.parse_args(ARGS + ["--deviation-csv", "x.csv"] + extra)
     with pytest.raises(SystemExit):
@@ -759,3 +759,70 @@ def test_follow_options_need_follow_and_a_recording():
         )
     args = example.parse_args(ARGS + ["--deviation-csv", "x.csv", "--follow"])
     assert (args.poll, args.until, args.refetch) == (1.0, None, None)
+
+
+def test_options_carry_their_units_and_end_in_the_loops_units():
+    args = example.parse_args(
+        ARGS
+        + [
+            "--unit",
+            "W",
+            "--tolerance",
+            "0.05 kW",
+            "--min-energy",
+            "0.1 kWh",
+            "--mode-margin",
+            "230 W",
+        ]
+        + [
+            "--dwell",
+            "PT21S",
+            "--drift-lead",
+            "1 h",
+            "--drift",
+            "0.5 kWh",
+            "--soc-at-start",
+            "20000 Wh",
+        ]
+    )
+    # Powers in the schedule's unit, its energy in that unit times hours: no longer 0.05 W and 0.1 Wh on a schedule in W.
+    assert (args.tolerance, args.min_energy, args.mode_margin) == pytest.approx(
+        (50.0, 100.0, 230.0)
+    )
+    assert (
+        args.dwell,
+        args.drift_lead,
+        args.drift,
+        args.soc_at_start,
+    ) == pytest.approx((21.0, 60.0, 0.5, 20.0))
+
+
+def test_bare_numbers_still_work_for_now_with_a_warning():
+    with pytest.warns(FutureWarning, match="--dwell 21 has no unit and is read in s"):
+        args = example.parse_args(ARGS + ["--dwell", "21", "--tolerance", "0.05"])
+    assert (args.dwell, args.tolerance) == pytest.approx((21.0, 0.05))
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["--tolerance", "50 Wh"], "should be a power"),
+        (["--dwell", "soon"], "not a duration"),
+        (
+            ["--switching-profile", "ev-charger", "--mode-margin", "230 W"],
+            "leave out --mode-dwell",
+        ),
+    ],
+)
+def test_wrong_units_and_clashing_options_are_refused(extra, message, capsys):
+    with pytest.raises(SystemExit):
+        example.parse_args(ARGS + extra)
+    assert message in capsys.readouterr().err
+
+
+def test_a_switching_profile_sets_the_mode_policy():
+    args = example.parse_args(ARGS + ["--switching-profile", "ev-charger"])
+    schedule = ReactionSchedule.from_schedule(served_schedule(with_rules=True))
+    policy = example.Loop(schedule, example.Knobs.from_args(args)).policy
+    assert policy.rounding == "plan" and policy.at_slot_start == "keep"
+    assert policy.min_gap == timedelta(seconds=120) and policy.margin == "230 W"

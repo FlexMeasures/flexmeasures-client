@@ -19,13 +19,15 @@ or replayed from a recording with ``--deviation-csv``: a CSV with a header and t
 ``time`` (ISO 8601 with an offset) and ``deviation`` (in ``--deviation-unit``), walked in time order.
 ``--surprise-csv``, ``--surprise-unit`` and a ``surprise`` column are accepted as the older names.
 With ``--follow`` the recording is followed while it grows, for a live test next to a recorder:
-the rows present are walked, then every ``--poll`` seconds (1 by default) the rows appended since,
+the rows present are walked, then every ``--poll`` (1 s by default) the rows appended since,
 until Ctrl-C or until the wall clock passes ``--until``, after which the summary prints as usual.
 A last line without its newline waits for the next poll, and a row before the previous one is refused with a warning.
-The schedule is the one fetched at the start; ``--refetch MINUTES`` triggers a new one every so many minutes,
+The schedule is the one fetched at the start; ``--refetch '15 min'`` triggers a new one every so many minutes,
 with the same window and flex-model (a scheduling job's schedule never changes, so fetching the first job again would bring nothing new),
 and tells both gates that the plan arrived once it is in use.
-The loop's knobs are options, with the defaults of the classes.
+The loop's knobs are options, with the defaults of the classes; each option that has a unit takes it, as in ``--dwell '21 s'`` or ``--tolerance '50 W'``,
+and ``--switching-profile`` sets the mode policy from a named profile (see ``SWITCHING_PROFILES``).
+A bare number is still read in the option's old unit, with a warning, for now.
 
 Every retrigger is printed as it happens, with its reason: ``band exit``, ``drift``, ``drift in target window`` or ``drift before target``.
 With ``--log PATH`` every sample becomes one row of a CSV, flushed at once, with the columns of :data:`LOG_COLUMNS`:
@@ -44,11 +46,11 @@ Usage::
     python examples/reaction_rules.py --host localhost:5000 --no-ssl \\
         --email user@example.com --password secret \\
         --sensor 8 --price-sensor 7 \\
-        --deviation-csv deviation.csv --window 5 --median 3 --dwell 21 --min-energy 0.1 \\
-        --drift 0.5 --drift-lead 30 --target-at 2026-12-01T07:00:00+01:00
+        --deviation-csv deviation.csv --window '5 s' --median 3 --dwell '21 s' --min-energy '100 Wh' \\
+        --drift '500 Wh' --drift-lead '30 min' --switching-profile ev-charger --target-at 2026-12-01T07:00:00+01:00
 
-    python examples/reaction_rules.py ... --deviation-csv live.csv --follow --refetch 15 --log walk.csv \\
-        --target-window 2026-12-01T07:00:00+01:00/2026-12-01T08:00:00+01:00 --drift-in-window 0.2
+    python examples/reaction_rules.py ... --deviation-csv live.csv --follow --refetch '15 min' --log walk.csv \\
+        --target-window 2026-12-01T07:00:00+01:00/2026-12-01T08:00:00+01:00 --drift-in-window '200 Wh'
 
 Every connection option can be given through the environment instead, as ``FLEXMEASURES_HOST``, ``FLEXMEASURES_EMAIL``,
 ``FLEXMEASURES_PASSWORD``, ``FLEXMEASURES_SENSOR`` and ``FLEXMEASURES_PRICE_SENSOR``.
@@ -63,6 +65,7 @@ import math
 import os
 import signal
 import sys
+import warnings
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +76,7 @@ import pandas as pd
 from flexmeasures_client import FlexMeasuresClient
 from flexmeasures_client.client import REACTION_MIN_SERVER_VERSION, convert_units
 from flexmeasures_client.reaction import (
+    SWITCHING_PROFILES,
     DriftGate,
     ExitGate,
     InvalidReactionError,
@@ -80,6 +84,7 @@ from flexmeasures_client.reaction import (
     ReactionSchedule,
     Smoother,
     react,
+    switching_profile,
     to_unit,
 )
 
@@ -97,6 +102,110 @@ DEFAULT_DRIFT_KWH = to_unit(DriftGate().threshold, "kWh")
 DEFAULT_TURNAROUND_S = 30.0
 DEFAULT_SAMPLE_S = 1.0
 DEFAULT_POLL_S = 1.0
+
+
+# Bare numbers in these options are still read in their old unit, for now; they go before this reaches the main branch.
+_LEGACY_UNITS = {
+    "window": "s",
+    "dwell": "s",
+    "turnaround": "s",
+    "sample": "s",
+    "poll": "s",
+    "mode_dwell": "s",
+    "drift_lead": "min",
+    "refetch": "min",
+}
+
+
+def _seconds_or_minutes(
+    parser: argparse.ArgumentParser, option: str, text: str, legacy: str
+) -> float:
+    """Return a duration option in its old unit, seconds or minutes, from a duration such as '21 s', '15 min' or 'PT15M'."""
+    try:
+        number = float(text)
+    except ValueError:
+        try:
+            seconds = pd.Timedelta(text).total_seconds()
+        except ValueError:
+            parser.error(
+                f"{option} {text!r} is not a duration such as '30 s' or '15 min'"
+            )
+        return seconds if legacy == "s" else seconds / 60
+    warnings.warn(
+        f"{option} {text} has no unit and is read in {legacy}; give it as '{text} {legacy}'. Bare numbers will be refused.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return number
+
+
+def _quantity(
+    parser: argparse.ArgumentParser, option: str, text: str, unit: str, legacy: str
+) -> float:
+    """Return a power or energy option as a number in ``unit``, from a quantity such as '230 W'; a bare number is read in ``legacy``, with a warning."""
+    try:
+        float(text)
+    except ValueError:
+        pass
+    else:
+        warnings.warn(
+            f"{option} {text} has no unit and is read in {legacy}; give it as '{text} {legacy}'. Bare numbers will be refused.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        text = f"{text} {legacy}"
+    try:
+        return to_unit(text, unit, option)
+    except ValueError as error:
+        parser.error(str(error))
+
+
+def _read_units(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Turn the options that carry a unit into the numbers the loop works with, in place.
+
+    Durations become seconds (minutes for --drift-lead and --refetch), powers the schedule's unit,
+    the exit gate's energy the schedule's unit times hours, the drift kWh, and states of charge kWh.
+    """
+    if args.unit not in ("W", "kW", "MW"):
+        parser.error(f"--unit should be W, kW or MW, but got {args.unit!r}")
+    for name, legacy in _LEGACY_UNITS.items():
+        value = getattr(args, name)
+        if value is not None:
+            setattr(
+                args,
+                name,
+                _seconds_or_minutes(
+                    parser, f"--{name.replace('_', '-')}", value, legacy
+                ),
+            )
+    args.tolerance = _quantity(
+        parser, "--tolerance", args.tolerance, args.unit, args.unit
+    )
+    args.mode_margin = _quantity(
+        parser, "--mode-margin", args.mode_margin, args.unit, args.unit
+    )
+    args.min_energy = _quantity(
+        parser, "--min-energy", args.min_energy, f"{args.unit}h", f"{args.unit}h"
+    )
+    args.drift = _quantity(parser, "--drift", args.drift, "kWh", "kWh")
+    if args.drift_in_window is not None:
+        args.drift_in_window = _quantity(
+            parser, "--drift-in-window", args.drift_in_window, "kWh", "kWh"
+        )
+    for name in ("soc_at_start", "soc_min", "soc_max"):
+        setattr(
+            args,
+            name,
+            _quantity(
+                parser, f"--{name.replace('_', '-')}", getattr(args, name), "kWh", "kWh"
+            ),
+        )
+    if args.switching_profile is not None and (
+        args.mode_dwell is not None or args.mode_margin != 0
+    ):
+        parser.error(
+            "--switching-profile sets the mode policy; leave out --mode-dwell and --mode-margin"
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -135,9 +244,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--power-capacity", default="7.4 kW", help="the device's power capacity"
     )
-    parser.add_argument("--soc-at-start", type=float, default=20.0)
-    parser.add_argument("--soc-min", type=float, default=10.0)
-    parser.add_argument("--soc-max", type=float, default=60.0)
+    parser.add_argument("--soc-at-start", default="20 kWh", help="such as '20 kWh'")
+    parser.add_argument("--soc-min", default="10 kWh", help="such as '10 kWh'")
+    parser.add_argument("--soc-max", default="60 kWh", help="such as '60 kWh'")
 
     deviation = parser.add_argument_group("the deviation at the meter")
     deviation.add_argument(
@@ -162,9 +271,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     deviation.add_argument(
         "--poll",
-        type=float,
-        default=DEFAULT_POLL_S,
-        help=f"seconds between reads of the followed recording (default: {DEFAULT_POLL_S:g})",
+        default=f"{DEFAULT_POLL_S:g} s",
+        help=f"time between reads of the followed recording, such as '1 s' (default: {DEFAULT_POLL_S:g} s)",
     )
     deviation.add_argument(
         "--until",
@@ -173,16 +281,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     deviation.add_argument(
         "--refetch",
-        type=float,
         default=None,
-        metavar="MINUTES",
-        help="while following, trigger and fetch a new schedule every so many minutes, with the same window and flex-model (default: never)",
+        help="while following, trigger and fetch a new schedule this often, such as '15 min', with the same window and flex-model (default: never)",
     )
     deviation.add_argument(
         "--sample",
-        type=float,
-        default=DEFAULT_SAMPLE_S,
-        help=f"seconds between the samples of the scripted deviation (default: {DEFAULT_SAMPLE_S:g})",
+        default=f"{DEFAULT_SAMPLE_S:g} s",
+        help=f"time between the samples of the scripted deviation (default: {DEFAULT_SAMPLE_S:g} s)",
     )
 
     parser.add_argument(
@@ -195,9 +300,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     knobs = parser.add_argument_group("the loop's knobs")
     knobs.add_argument(
         "--window",
-        type=float,
-        default=DEFAULT_WINDOW_S,
-        help=f"the smoother's mean, in seconds (default: {DEFAULT_WINDOW_S:g})",
+        default=f"{DEFAULT_WINDOW_S:g} s",
+        help=f"the smoother's mean, such as '5 s' (default: {DEFAULT_WINDOW_S:g} s)",
     )
     knobs.add_argument(
         "--median",
@@ -207,45 +311,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     knobs.add_argument(
         "--dwell",
-        type=float,
-        default=DEFAULT_DWELL_S,
-        help=f"the gate's dwell, in seconds: the slowest device's settle time plus one sample (default: {DEFAULT_DWELL_S:g})",
+        default=f"{DEFAULT_DWELL_S:g} s",
+        help=f"the gate's dwell, such as '21 s': the slowest device's settle time plus one sample (default: {DEFAULT_DWELL_S:g} s)",
     )
     knobs.add_argument(
         "--min-energy",
-        type=float,
-        default=DEFAULT_MIN_ENERGY,
-        help=f"energy past the band before a retrigger, in the schedule's unit times hours, kWh for kW (default: {DEFAULT_MIN_ENERGY:g})",
+        default=_GATE_DEFAULTS["min_energy"],
+        help=f"energy past the band before a retrigger, such as '100 Wh' (default: {_GATE_DEFAULTS['min_energy']})",
     )
     knobs.add_argument(
         "--tolerance",
-        type=float,
-        default=DEFAULT_TOLERANCE,
-        help=f"residuals within this magnitude count as inside the band, in the schedule's unit (default: {DEFAULT_TOLERANCE:g})",
+        default=_GATE_DEFAULTS["tolerance"],
+        help=f"residuals within this magnitude count as inside the band, such as '50 W' (default: {_GATE_DEFAULTS['tolerance']})",
     )
     knobs.add_argument(
         "--mode-dwell",
-        type=float,
         default=None,
-        help="seconds a raw setpoint must lie in another operation mode before the device switches to it (default: never within a slot)",
+        help="how long a raw setpoint must lie in another operation mode before the device switches to it, such as '30 s' (default: never within a slot)",
     )
     knobs.add_argument(
         "--mode-margin",
-        type=float,
-        default=0.0,
-        help="how far past the hole a raw setpoint must lie in another mode to count, in the schedule's unit (default: 0)",
+        default="0 W",
+        help="how far past the hole a raw setpoint must lie in another mode to count, such as '230 W' (default: 0 W)",
+    )
+    knobs.add_argument(
+        "--switching-profile",
+        default=None,
+        choices=sorted(SWITCHING_PROFILES),
+        help="set the mode policy from a switching profile instead of --mode-dwell and --mode-margin (default: neither, the policy holds the plan's mode)",
     )
     knobs.add_argument(
         "--drift",
-        type=float,
-        default=DEFAULT_DRIFT_KWH,
-        help=f"energy absorbed inside the band, away from the plan, before a retrigger, in kWh (default: {DEFAULT_DRIFT_KWH:g})",
+        default=DriftGate().threshold,
+        help=f"energy absorbed inside the band, away from the plan, before a retrigger, such as '500 Wh' (default: {DriftGate().threshold})",
     )
     knobs.add_argument(
         "--drift-lead",
-        type=float,
         default=None,
-        help="minutes before a target at which some drift already retriggers (default: none, the drift threshold alone)",
+        help="how long before a target some drift already retriggers, such as '30 min' (default: none, the drift threshold alone)",
     )
     knobs.add_argument(
         "--target-at",
@@ -264,18 +367,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     knobs.add_argument(
         "--drift-in-window",
-        type=float,
         default=None,
-        help="the drift threshold while inside a target window, in kWh (default: the --drift threshold)",
+        help="the drift threshold while inside a target window, such as '200 Wh' (default: the --drift threshold)",
     )
     knobs.add_argument(
         "--turnaround",
-        type=float,
-        default=DEFAULT_TURNAROUND_S,
-        help=f"seconds from a retrigger to the plan's arrival, after which the gate is reset (default: {DEFAULT_TURNAROUND_S:g})",
+        default=f"{DEFAULT_TURNAROUND_S:g} s",
+        help=f"time from a retrigger to the plan's arrival, after which the gate is reset (default: {DEFAULT_TURNAROUND_S:g} s)",
     )
 
     args = parser.parse_args(argv)
+    _read_units(parser, args)
     for name in ("email", "password", "sensor"):
         if getattr(args, name) is None:
             parser.error(f"--{name.replace('_', '-')} is required")
@@ -439,6 +541,7 @@ class Knobs:
     drift_lead: float | None = None
     targets: list[datetime | tuple[datetime, datetime]] = field(default_factory=list)
     drift_in_window: float | None = None
+    switching_profile: str | None = None
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Knobs:
@@ -455,6 +558,7 @@ class Knobs:
             drift_lead=args.drift_lead,
             targets=list(args.targets),
             drift_in_window=args.drift_in_window,
+            switching_profile=args.switching_profile,
         )
 
 
@@ -552,14 +656,18 @@ class Loop:
             targets=list(knobs.targets),
             threshold_in_window=knobs.drift_in_window,
         )
-        self.policy = ModePolicy(
-            dwell=(
-                None
-                if knobs.mode_dwell is None
-                else timedelta(seconds=knobs.mode_dwell)
-            ),
-            margin=f"{knobs.mode_margin} {schedule.unit}",
-            unit=schedule.unit,
+        self.policy = (
+            switching_profile(knobs.switching_profile).mode_policy(schedule.unit)
+            if knobs.switching_profile is not None
+            else ModePolicy(
+                dwell=(
+                    None
+                    if knobs.mode_dwell is None
+                    else timedelta(seconds=knobs.mode_dwell)
+                ),
+                margin=f"{knobs.mode_margin} {schedule.unit}",
+                unit=schedule.unit,
+            )
         )
         self._log = log
         self._writer = csv.writer(log) if log is not None else None
@@ -791,6 +899,7 @@ def print_summary(result: Walk, unit: str, knobs: Knobs) -> None:
         f"Knobs: window {knobs.window:g} s, median {knobs.median}, dwell {knobs.dwell:g} s,"
         f" min-energy {knobs.min_energy:g} {unit}h, tolerance {knobs.tolerance:g} {unit}, turnaround {knobs.turnaround:g} s,"
         f" mode-dwell {'hold' if knobs.mode_dwell is None else f'{knobs.mode_dwell:g} s'}, mode-margin {knobs.mode_margin:g} {unit},"
+        f" switching-profile {knobs.switching_profile or 'none'},"
         f" drift {knobs.drift:g} kWh, drift-lead {'none' if knobs.drift_lead is None else f'{knobs.drift_lead:g} min'},"
         f" drift-in-window {'none' if knobs.drift_in_window is None else f'{knobs.drift_in_window:g} kWh'},"
         f" targets {len(knobs.targets)}."
