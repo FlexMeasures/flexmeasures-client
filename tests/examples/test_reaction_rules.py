@@ -798,8 +798,11 @@ def test_options_carry_their_units_and_end_in_the_loops_units():
 
 
 def test_bare_numbers_still_work_for_now_with_a_warning():
-    with pytest.warns(FutureWarning, match="--dwell 21 has no unit and is read in s"):
+    with pytest.warns(FutureWarning) as record:
         args = example.parse_args(ARGS + ["--dwell", "21", "--tolerance", "0.05"])
+    messages = [str(warning.message) for warning in record]
+    assert any("--dwell 21 has no unit and is read in s" in m for m in messages)
+    assert any("--tolerance 0.05 has no unit and is read in kW" in m for m in messages)
     assert (args.dwell, args.tolerance) == pytest.approx((21.0, 0.05))
 
 

@@ -365,7 +365,14 @@ The other profiles in :data:`flexmeasures_client.reaction.SWITCHING_PROFILES` (`
 A profile has two halves. The device half, the least times on, off and between directions and whether the device may reverse without passing idle,
 is what S2 states in its FRBC transitions and timers, so with an S2 device it comes from those messages through ``with_device_limits``,
 which keeps the stricter of the two. The tuning half, the margin, the least gap and the ``deadband`` on commands within a mode (see ``needs_command``), has no S2 source.
-A device may refuse or delay a switch, so tell the policy what it actually runs at with ``realized(when, power)``.
+A device may refuse or delay a switch, so tell the policy what it actually does with ``realized(when, power)``, or better ``realized(when, mode=...)``
+with the operation mode the device reports (with S2, its active operation mode):
+within the profile's ``settle`` time of a switch a report of the old mode is ignored, since the device is still carrying the switch out;
+after it, the old mode means the switch was refused, and the policy returns to it and to its timing.
+Zero power in a powered mode counts as a pause (a full car), not as idle, unless the device reports idle as its mode.
+A timer the device is already running, such as an S2 timer that blocks leaving the current mode, goes to ``hold_until(moment)``.
+Modes are told apart by their range, not only by their side, so a charger that switches between one phase and three has two charging modes,
+and ``needs_command(previous, setpoint, unit, band=band)`` sends a command for a change between them however small.
 
 The helpers' powers and energies are best given with their unit, as strings: ``ModePolicy(margin="230 W", unit="kW")``,
 ``ExitGate(dwell=..., min_energy="100 Wh", tolerance="50 W", unit="kW")`` and ``DriftGate(threshold="500 Wh", unit="kW")``.

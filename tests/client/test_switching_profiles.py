@@ -175,3 +175,122 @@ def test_every_profile_makes_a_policy_and_unknown_names_are_listed():
         switching_profile("ev")
     with pytest.raises(ValueError, match="should be a power"):
         SwitchingProfile(name="wrong", margin="230 Wh")
+
+
+# Two charging modes, as a charger that switches between one phase and three.
+PHASES = [(-5.6, -1.4), (0.0, 0.0), (1.4, 3.7), (4.2, 11.0)]
+ONE_PHASE, THREE_PHASES = (1.4, 3.7), (4.2, 11.0)
+
+
+def test_a_waiting_reversal_passes_idle_even_when_direct_reversal_is_allowed():
+    mode = policy(min_reversal=timedelta(minutes=5))  # direct_reversal stays True
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), 3.0)
+    assert mode.current == CHARGING
+    assert mode.observe(at(10), -4.0) == 0.0  # not straight to discharging
+    assert (
+        mode.observe(at(200), -4.0) == 0.0
+    )  # still within five minutes of leaving the charging side
+    assert mode.observe(at(320), -4.0) == pytest.approx(-4.0)
+
+
+def test_the_v2g_profile_never_reverses_directly():
+    profile = switching_profile("v2g-charger")
+    assert profile.direct_reversal is False
+    mode = profile.mode_policy("kW")
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), 3.0)
+    assert mode.observe(at(130), -4.0) == 0.0
+
+
+def test_a_switch_still_settling_is_not_undone_by_a_late_report():
+    mode = policy(settle=timedelta(seconds=30), min_gap=timedelta(seconds=120))
+    mode.start_slot(0.0, BAND)
+    assert mode.observe(at(0), 3.0) == pytest.approx(3.0)
+    mode.realized(
+        at(10), power=0.0
+    )  # the meter still shows the device idle: it is ramping up
+    assert mode.current == CHARGING
+    assert mode.observe(at(20), 3.0) == pytest.approx(3.0)
+
+
+def test_a_refused_switch_returns_to_the_old_mode_and_its_timing():
+    mode = policy(settle=timedelta(seconds=30), min_gap=timedelta(seconds=120))
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), 3.0)
+    mode.realized(
+        at(40), power=0.0
+    )  # past the settle time, still idle: the device refused
+    assert mode.current == IDLE
+    # The refused switch did not restart the least gap, so the policy may ask again at once.
+    assert mode.observe(at(50), 3.0) == pytest.approx(3.0)
+
+
+def test_a_device_pausing_in_a_powered_mode_stays_in_it_unless_it_says_otherwise():
+    mode = policy()
+    mode.start_slot(3.0, BAND)
+    mode.realized(
+        at(0), power=0.0
+    )  # a full car draws nothing, but the charger is still in charging mode
+    assert mode.current == CHARGING
+    mode.realized(at(10), mode=(0.0, 0.0))  # the device reports idle explicitly
+    assert mode.current == IDLE
+
+
+def test_a_switch_the_device_makes_itself_is_followed():
+    mode = policy()
+    mode.start_slot(0.0, BAND)
+    mode.realized(at(0), power=2.0)
+    assert mode.current == CHARGING
+
+
+def test_two_modes_on_one_side_are_two_modes():
+    mode = policy()
+    mode.start_slot(2.0, PHASES)
+    assert mode.current == ONE_PHASE
+    assert mode.observe(at(0), 8.0) == pytest.approx(8.0)  # switches to three phases
+    assert mode.current == THREE_PHASES
+    mode.start_slot(
+        2.0, PHASES
+    )  # keeping the mode keeps three phases, not the first charging range
+    assert mode.current == THREE_PHASES
+    mode.realized(at(10), power=2.0)  # the charger fell back to one phase
+    assert mode.current == ONE_PHASE
+
+
+def test_a_new_mode_on_the_same_side_always_needs_a_command():
+    coarse = SwitchingProfile(name="coarse", deadband="1 kW")
+    # 600 W is within the deadband, but it moves the charger from one phase to three.
+    assert coarse.needs_command(3.6, 4.2, "kW", band=PHASES)
+    assert not coarse.needs_command(4.2, 4.8, "kW", band=PHASES)
+    assert not coarse.needs_command(
+        3.6, 4.2, "kW"
+    )  # without the band, only a change of side counts
+
+
+def test_a_running_device_timer_holds_the_mode():
+    mode = policy()
+    mode.start_slot(0.0, BAND)
+    mode.hold_until(at(60))
+    assert mode.observe(at(0), 3.0) == 0.0
+    assert mode.observe(at(60), 3.0) == pytest.approx(3.0)
+
+
+def test_a_forced_change_at_a_slot_start_is_counted_and_timed_from_the_next_sample():
+    mode = policy(min_reversal=timedelta(minutes=5), min_gap=timedelta(0))
+    mode.start_slot(3.0, BAND)
+    mode.observe(at(0), 3.0)
+    mode.start_slot(0.0, [(-5.6, -1.4), (0.0, 0.0)])  # no charging room left
+    assert mode.current == IDLE and mode.slot_start_changes == 1
+    assert mode.observe(at(10), -4.0) == 0.0
+    # Both clocks start at the slot's first sample, 10 s: discharging may start five minutes after it.
+    assert mode.observe(at(305), -4.0) == 0.0
+    assert mode.observe(at(310), -4.0) == pytest.approx(-4.0)
+
+
+def test_bands_given_as_lists_behave_as_tuples():
+    mode = policy()
+    mode.start_slot(0.0, [[-5.6, -1.4], [0.0, 0.0], [1.4, 5.6]])
+    mode.observe(at(0), 3.0)
+    mode.start_slot(0.0, [[-5.6, -1.4], [0.0, 0.0], [1.4, 5.6]])
+    assert mode.current == CHARGING and isinstance(mode.current, tuple)

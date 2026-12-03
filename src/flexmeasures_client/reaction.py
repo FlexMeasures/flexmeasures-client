@@ -403,6 +403,13 @@ def _side(r: Range | None) -> int:
     return 1 if low > 0 else -1
 
 
+def _same_mode(a: Range | None, b: Range | None) -> bool:
+    """Return whether two ranges are the same operation mode: on the same side of zero and overlapping, so that a mode survives a band whose edges moved."""
+    if a is None or b is None:
+        return False
+    return _side(a) == _side(b) and a[0] <= b[1] and b[0] <= a[1]
+
+
 def clip_to_band(
     value: float,
     band: Sequence[Range],
@@ -932,7 +939,10 @@ class ModePolicy:
     :param min_on:          The least time in a powered mode before leaving it.
     :param min_off:         The least time idle before starting.
     :param min_reversal:    The least time from leaving one direction to entering the other.
-    :param direct_reversal: Whether the device may switch between charging and discharging without passing idle.
+    :param direct_reversal: Whether the device may switch between charging and discharging without passing idle;
+                            with a ``min_reversal``, a reversal always passes idle.
+    :param settle:          How long after a switch the device's reports may still show the old mode: the command's latency plus the switch itself
+                            (with S2, the transition's ``transition_duration``); see :meth:`realized`.
     """
 
     dwell: timedelta | None = None
@@ -945,8 +955,10 @@ class ModePolicy:
     min_off: timedelta = timedelta(0)
     min_reversal: timedelta = timedelta(0)
     direct_reversal: bool = True
+    settle: timedelta = timedelta(0)
     current: Range | None = None
     switches: int = 0
+    slot_start_changes: int = 0
     _band: list[Range] = field(default_factory=list, repr=False)
     _plan_mode: Range | None = field(default=None, repr=False)
     _candidate: Range | None = field(default=None, repr=False)
@@ -956,6 +968,9 @@ class ModePolicy:
     _left_direction_at: datetime | None = field(default=None, repr=False)
     _last_seen: datetime | None = field(default=None, repr=False)
     _pending_change: bool = field(default=False, repr=False)
+    _pending_left: bool = field(default=False, repr=False)
+    _hold_until: datetime | None = field(default=None, repr=False)
+    _switching: tuple | None = field(default=None, repr=False)
     _margin: float = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -970,36 +985,95 @@ class ModePolicy:
             )
 
     def start_slot(self, p: float, band: Sequence[Range]) -> None:
-        """Begin a slot with its plan value ``p`` and band: the device takes the plan's mode, or keeps its own with ``at_slot_start="keep"``."""
-        self._band = sorted(band)
+        """Begin a slot with its plan value ``p`` and band: the device takes the plan's mode, or keeps its own with ``at_slot_start="keep"``.
+
+        Keeping needs a range in the new band that overlaps the current mode on the same side,
+        so a charger switched to three phases stays there while the new band still has a three-phase range.
+        Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another;
+        such a change is counted in ``slot_start_changes``, and a device that refuses it says so through :meth:`realized`.
+        """
+        self._band = sorted((float(low), float(high)) for low, high in band)
         self._plan_mode = _range_containing(self._band, p)
         previous = self.current
         kept = None
         if self.at_slot_start == "keep" and previous is not None:
-            kept = next((r for r in self._band if _side(r) == _side(previous)), None)
+            kept = next((r for r in self._band if _same_mode(r, previous)), None)
         self.current = kept if kept is not None else self._plan_mode
         if (
             previous is not None
             and self.current is not None
-            and _side(previous) != _side(self.current)
+            and not _same_mode(previous, self.current)
         ):
+            self.slot_start_changes += 1
+            self._switching = None
             self._note_change(previous, None)
         self._candidate = None
         self._candidate_since = None
 
-    def realized(self, when: datetime, power: float) -> None:
-        """Tell the policy the power the device actually runs at, for example from an S2 actuator status.
+    def hold_until(self, moment: datetime) -> None:
+        """Allow no switch the policy chooses before ``moment``, for example while an S2 timer that blocks the transitions out of the current mode runs."""
+        if self._hold_until is None or moment > self._hold_until:
+            self._hold_until = moment
 
-        A device may refuse or delay a switch (a running S2 timer, a slow contactor), so the mode it reports wins over the mode the policy chose.
+    def realized(
+        self, when: datetime, power: float | None = None, mode: Range | None = None
+    ) -> None:
+        """Tell the policy what the device actually does, so that the mode it is in wins over the mode the policy chose.
+
+        Give ``mode``, the range of the operation mode the device reports (with S2, the active operation mode), when it is known;
+        otherwise ``power``, from which the mode is inferred, except that zero power in a powered mode is taken as the device pausing in that mode
+        (a full car, or a car limiting its own current), not as a switch to idle.
+        Within ``settle`` of a switch the policy chose, reports still showing the old mode are ignored, since the device is still carrying the switch out.
+        After that, a report of the old mode means the device refused the switch: the policy returns to the old mode and to its timing.
+        Any other mode reported is a switch the device made itself, from which the timing limits count.
         """
-        actual = _range_containing(self._band, power) if self._band else None
-        if (
-            actual is not None
-            and self.current is not None
-            and _side(actual) != _side(self.current)
-        ):
-            previous, self.current = self.current, actual
-            self._note_change(previous, when)
+        if self.current is None or not self._band:
+            return
+        if mode is not None:
+            actual = next(
+                (
+                    r
+                    for r in self._band
+                    if _same_mode(r, (float(mode[0]), float(mode[1])))
+                ),
+                None,
+            )
+        elif power is not None:
+            actual = _range_containing(self._band, power)
+            if (
+                actual is not None
+                and _side(actual) == 0
+                and _side(self.current) != 0
+                and self._switching is None
+            ):
+                return
+        else:
+            raise ValueError("realized needs the power or the mode the device runs at")
+        if actual is None or _same_mode(actual, self.current):
+            if (
+                actual is not None
+                and self._switching is not None
+                and when >= self._switching[0]
+            ):
+                self._switching = None
+            return
+        if self._switching is not None:
+            deadline, previous, changed_at, left_direction, left_direction_at = (
+                self._switching
+            )
+            if when < deadline:
+                return
+            self._switching = None
+            if _same_mode(actual, previous):
+                self.current = previous
+                self._changed_at, self._left_direction, self._left_direction_at = (
+                    changed_at,
+                    left_direction,
+                    left_direction_at,
+                )
+                return
+        previous, self.current = self.current, actual
+        self._note_change(previous, when)
 
     def observe(self, when: datetime, raw: float) -> float:
         """Feed the raw setpoint of one sample, ``p - react * residual``, and return the setpoint to command.
@@ -1011,8 +1085,10 @@ class ModePolicy:
             raise ValueError("samples must be observed in order")
         self._last_seen = when
         if self._pending_change:
-            # A change at a slot start takes the time of the slot's first sample.
+            # A change at a slot start takes the time of the slot's first sample, for every timing limit alike.
             self._changed_at, self._pending_change = when, False
+            if self._pending_left:
+                self._left_direction_at, self._pending_left = when, False
         if not self._band:
             return raw
         if self.current is None:
@@ -1025,9 +1101,10 @@ class ModePolicy:
             target = self._mode_asked_for(raw)
         if (
             target is not None
-            and not self.direct_reversal
             and _side(target) == -_side(self.current) != 0
+            and (not self.direct_reversal or self.min_reversal > timedelta(0))
         ):
+            # A reversal that may not be direct, or that must wait, goes through idle first.
             target = next((r for r in self._band if _side(r) == 0), None)
         if target is None:
             self._candidate = None
@@ -1037,6 +1114,13 @@ class ModePolicy:
                 self._candidate, self._candidate_since = target, when
             if when - self._candidate_since >= self.dwell and self._timing_allows(when, target):  # type: ignore[operator]
                 previous, self.current = self.current, target
+                self._switching = (
+                    when + self.settle,
+                    previous,
+                    self._changed_at,
+                    self._left_direction,
+                    self._left_direction_at,
+                )
                 self.switches += 1
                 self._note_change(previous, when)
                 self._candidate = None
@@ -1046,9 +1130,10 @@ class ModePolicy:
 
     def _note_change(self, previous: Range, when: datetime | None) -> None:
         """Record a mode change, for the timing limits; ``when`` is None at a slot start, which takes the next sample's time."""
-        if _side(previous) != 0:
+        if _side(previous) != 0 and _side(previous) != _side(self.current):
             self._left_direction = _side(previous)
-            self._left_direction_at = when if when is not None else self._last_seen
+            self._left_direction_at = when
+            self._pending_left = when is None
         if when is None:
             self._pending_change = True
             self._changed_at = self._last_seen
@@ -1057,6 +1142,8 @@ class ModePolicy:
 
     def _timing_allows(self, when: datetime, target: Range) -> bool:
         """Return whether the timing limits let the device leave its current mode for ``target`` now."""
+        if self._hold_until is not None and when < self._hold_until:
+            return False
         if self._changed_at is None:
             return True
         in_mode = when - self._changed_at
@@ -1076,11 +1163,11 @@ class ModePolicy:
         """Return the mode other than the current one that the raw value counts for, rounding a hole to the plan's side, with the margin as hysteresis."""
         assert self.current is not None
         target = self._round_to_plan_side(raw)
-        if target is None or _side(target) == _side(self.current):
+        if target is None or _same_mode(target, self.current):
             return None
-        towards_current = 1.0 if _side(self.current) > _side(target) else -1.0
+        towards_current = 1.0 if self.current[0] > raw else -1.0
         held = self._round_to_plan_side(raw + towards_current * self._margin)
-        return target if held is not None and _side(held) == _side(target) else None
+        return target if held is not None and _same_mode(held, target) else None
 
     def _round_to_plan_side(self, raw: float) -> Range | None:
         """Return the mode a raw value lies in, or for a value in a hole the neighbour on the side of the plan's mode, as :func:`react` rounds it."""
@@ -1143,6 +1230,7 @@ class SwitchingProfile:
     :param min_off:         The least time idle before starting.
     :param min_reversal:    The least time from leaving one direction to entering the other.
     :param direct_reversal: Whether the device may switch between charging and discharging without passing idle.
+    :param settle:          How long after a switch the device's reports may still show the old mode (with S2, the transition's duration plus latency).
     :param margin:          The hysteresis around every edge of a hole, such as ``"230 W"``.
     :param min_gap:         The least time between two switches, whatever caused the previous one.
     :param deadband:        The least change within a mode worth a new command, such as ``"230 W"``.
@@ -1154,6 +1242,7 @@ class SwitchingProfile:
     min_off: timedelta = timedelta(0)
     min_reversal: timedelta = timedelta(0)
     direct_reversal: bool = True
+    settle: timedelta = timedelta(0)
     margin: str = "0 W"
     min_gap: timedelta = timedelta(0)
     deadband: str = "0 W"
@@ -1177,6 +1266,7 @@ class SwitchingProfile:
             min_off=self.min_off,
             min_reversal=self.min_reversal,
             direct_reversal=self.direct_reversal,
+            settle=self.settle,
         )
 
     def with_device_limits(
@@ -1185,11 +1275,15 @@ class SwitchingProfile:
         min_off: timedelta | None = None,
         min_reversal: timedelta | None = None,
         direct_reversal: bool | None = None,
+        settle: timedelta | None = None,
     ) -> SwitchingProfile:
         """Return this profile with the device half the device itself states, for example in S2 transitions and timers.
 
         Where both the profile and the device set a least time, the longer one holds, and reversing directly needs both to allow it;
         the device cannot be made to switch sooner than it says, and the profile's values stay a floor for a device that states less.
+        This takes limits per kind of switch only. S2 can say more, which a caller maps or passes on otherwise:
+        timers that differ per transition, which transitions exist at all, transitions for abnormal conditions only, and their costs.
+        Timers that are already running go to the policy itself, through :meth:`ModePolicy.hold_until`.
         """
         return SwitchingProfile(
             name=self.name,
@@ -1197,17 +1291,35 @@ class SwitchingProfile:
             min_off=max(self.min_off, min_off or timedelta(0)),
             min_reversal=max(self.min_reversal, min_reversal or timedelta(0)),
             direct_reversal=self.direct_reversal and (direct_reversal is not False),
+            settle=max(self.settle, settle or timedelta(0)),
             margin=self.margin,
             min_gap=self.min_gap,
             deadband=self.deadband,
             switches=self.switches,
         )
 
-    def needs_command(self, previous: float | None, setpoint: float, unit: str) -> bool:
-        """Return whether a new setpoint, in ``unit``, is worth a command after the ``previous`` one: a new mode, or a change of at least the deadband."""
-        if previous is None or _side((previous, previous)) != _side(
-            (setpoint, setpoint)
-        ):
+    def needs_command(
+        self,
+        previous: float | None,
+        setpoint: float,
+        unit: str,
+        band: Sequence[Range] | None = None,
+    ) -> bool:
+        """Return whether a new setpoint, in ``unit``, is worth a command after the ``previous`` one sent: a new mode, or a change of at least the deadband.
+
+        With the slot's ``band``, a new mode is a new range, so a switch between two charging modes (one phase and three) always goes out;
+        without it, only a change of side (charging, idle, discharging) counts as a new mode.
+        Pass the last setpoint actually sent as ``previous``, not the last one computed.
+        """
+        if previous is None:
+            return True
+        if band:
+            ranges = sorted((float(low), float(high)) for low, high in band)
+            if _range_containing(ranges, previous) != _range_containing(
+                ranges, setpoint
+            ):
+                return True
+        elif _side((previous, previous)) != _side((setpoint, setpoint)):
             return True
         return abs(setpoint - previous) >= to_unit(
             self.deadband, unit, f"SwitchingProfile({self.name!r}).deadband"
@@ -1218,20 +1330,24 @@ SWITCHING_PROFILES: dict[str, SwitchingProfile] = {
     profile.name: profile
     for profile in (
         # Fitted on 3.9 days of a one-directional dead-zone charger replayed under 1620 policies:
-        # about a quarter of the switches for about a tenth of the reacting energy not absorbed. 230 W is one ampere on one phase.
+        # about a quarter of the switches for about a tenth of the reacting energy not absorbed. 230 W is one ampere on one phase;
+        # the settle time is a placeholder for a command's latency plus the charger's ramp.
         SwitchingProfile(
             name="ev-charger",
             margin="230 W",
             min_gap=timedelta(seconds=120),
             deadband="230 W",
+            settle=timedelta(seconds=30),
         ),
-        # A starting point, not fitted: as the charger, and a contactor that reverses the current needs a longer pause.
+        # A starting point, not fitted: as the charger, and a contactor that reverses the current passes idle and needs a longer pause.
         SwitchingProfile(
             name="v2g-charger",
             margin="230 W",
             min_gap=timedelta(seconds=120),
             min_reversal=timedelta(minutes=5),
+            direct_reversal=False,
             deadband="230 W",
+            settle=timedelta(seconds=30),
         ),
         # A starting point: a battery inverter runs continuously through zero, so it has no modes to hold, only commands to spare.
         SwitchingProfile(name="battery-inverter", deadband="50 W"),
@@ -1241,6 +1357,7 @@ SWITCHING_PROFILES: dict[str, SwitchingProfile] = {
             margin="500 W",
             min_on=timedelta(minutes=5),
             min_off=timedelta(minutes=5),
+            settle=timedelta(seconds=30),
         ),
         # Curtailing PV has no switching cost.
         SwitchingProfile(name="curtailable-pv"),
