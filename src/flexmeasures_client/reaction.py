@@ -556,9 +556,9 @@ class ExitGate:
     inside the band resets the exit; the next excursion starts counting from zero.
 
     :param dwell:      The settle time of the slowest commanded device plus one sample.
-    :param min_energy: Energy past the band before a retrigger, such as ``"0.1 kWh"``;
+    :param min_energy: Energy past the band before a retrigger, such as ``"100 Wh"``;
                        a bare number is read in the residual's unit times hours (kWh for a residual in kW).
-    :param tolerance:  Residuals within this magnitude count as inside the band, such as ``"0.05 kW"``;
+    :param tolerance:  Residuals within this magnitude count as inside the band, such as ``"50 W"``;
                        a bare number is read in the residual's unit.
     :param unit:       The unit of the residuals fed to :meth:`observe`, normally the schedule's unit;
                        needed when ``min_energy`` or ``tolerance`` is given with a unit, as they are by default.
@@ -567,8 +567,8 @@ class ExitGate:
     """
 
     dwell: timedelta
-    min_energy: Quantity = "0.1 kWh"
-    tolerance: Quantity = "0.05 kW"
+    min_energy: Quantity = "100 Wh"
+    tolerance: Quantity = "50 W"
     unit: str | None = None
     exited_at: datetime | None = None
     energy_outside: float = 0.0
@@ -687,7 +687,7 @@ class DriftGate:
     the drift is held to ``threshold_in_window`` instead of ``threshold`` when that is set,
     since a device that may be asked to deliver at any moment has less room to drift.
     The threshold is best chosen relative to the room the device has left before its next target:
-    0.5 kWh is a first default, a few minutes of charging that a car can easily make up for.
+    500 Wh is a first default, a few minutes of charging that a car can easily make up for.
 
     After :meth:`request_sent` nothing fires until :meth:`plan_arrived`,
     which resets the drift to zero, because the new plan starts from the measured state of charge.
@@ -695,13 +695,13 @@ class DriftGate:
 
     The drift is kept in kWh whatever the unit of the powers fed to it.
 
-    :param threshold:               The drift that is worth a new plan, such as ``"0.5 kWh"``; a bare number is read in kWh.
+    :param threshold:               The drift that is worth a new plan, such as ``"500 Wh"``; a bare number is read in kWh.
     :param lead:                    How long before a target to fire when there is drift; ``None`` fires on the threshold alone.
-    :param min_drift_before_target: The drift needed to fire for a target, such as ``"0.05 kWh"``, so that a device on plan does not retrigger;
+    :param min_drift_before_target: The drift needed to fire for a target, such as ``"50 Wh"``, so that a device on plan does not retrigger;
                                     a bare number is read in kWh.
     :param targets:                 The device's targets, each a timezone-aware datetime or a ``(start, end)`` window of two;
                                     they are stored as windows, a moment ``t`` as ``(t, t)``.
-    :param threshold_in_window:     The drift that is worth a new plan while inside a target window, such as ``"0.1 kWh"``;
+    :param threshold_in_window:     The drift that is worth a new plan while inside a target window, such as ``"100 Wh"``;
                                     a bare number is read in kWh, and ``None`` keeps ``threshold``.
     :param unit:                    The unit of the powers fed to :meth:`observe`, normally the schedule's unit;
                                     ``None`` reads them in kW.
@@ -711,9 +711,9 @@ class DriftGate:
     and ``"drift before target"`` for a target within the lead; :meth:`plan_arrived` clears it.
     """
 
-    threshold: Quantity = 0.5
+    threshold: Quantity = "500 Wh"
     lead: timedelta | None = None
-    min_drift_before_target: Quantity = 0.05
+    min_drift_before_target: Quantity = "50 Wh"
     targets: list[datetime | TargetWindow] = field(default_factory=list)
     threshold_in_window: Quantity | None = None
     unit: str | None = None

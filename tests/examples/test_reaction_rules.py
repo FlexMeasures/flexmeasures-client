@@ -185,7 +185,7 @@ def test_the_knobs_default_to_the_classes_defaults():
     assert args.tolerance == example.to_unit(gate.tolerance, "kW")
     assert (args.dwell, args.turnaround, args.sample) == (21.0, 30.0, 1.0)
     assert args.mode_dwell is None and args.mode_margin == 0.0
-    assert args.drift == example.DriftGate().threshold == 0.5
+    assert args.drift == example.to_unit(example.DriftGate().threshold, "kWh") == 0.5
     assert args.drift_lead is None and args.targets == []
     knobs = example.Knobs.from_args(args)
     assert (knobs.drift, knobs.drift_lead, knobs.targets) == (0.5, None, [])

@@ -93,7 +93,7 @@ DEFAULT_DWELL_S = 21.0
 # The knobs are numbers in the schedule's unit (kW by default), so the gate's defaults are given here in kW and kWh.
 DEFAULT_MIN_ENERGY = to_unit(_GATE_DEFAULTS["min_energy"], "kWh")
 DEFAULT_TOLERANCE = to_unit(_GATE_DEFAULTS["tolerance"], "kW")
-DEFAULT_DRIFT_KWH = DriftGate().threshold
+DEFAULT_DRIFT_KWH = to_unit(DriftGate().threshold, "kWh")
 DEFAULT_TURNAROUND_S = 30.0
 DEFAULT_SAMPLE_S = 1.0
 DEFAULT_POLL_S = 1.0

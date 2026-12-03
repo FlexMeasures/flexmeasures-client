@@ -354,7 +354,7 @@ that is what the exit gate below is for, which the policy leaves unchanged.
 Deadbands on commands and the device's own settle time are left to the device drivers in the controller.
 
 The helpers' powers and energies are best given with their unit, as strings: ``ModePolicy(margin="230 W", unit="kW")``,
-``ExitGate(dwell=..., min_energy="0.1 kWh", tolerance="0.05 kW", unit="kW")`` and ``DriftGate(threshold="0.5 kWh", unit="kW")``.
+``ExitGate(dwell=..., min_energy="100 Wh", tolerance="50 W", unit="kW")`` and ``DriftGate(threshold="500 Wh", unit="kW")``.
 ``unit`` names the unit of the values the helper is fed, normally the schedule's unit, and each parameter is converted to it once, when the helper is made.
 The exit gate's defaults carry a unit too, so the gate needs its ``unit``.
 A quantity of the wrong kind, such as an energy for a tolerance, or a unit outside W, kW, MW, Wh, kWh and MWh, is refused with an error naming the parameter;
@@ -482,7 +482,7 @@ the exit gate asks whether the rule could not cope, the drift gate whether the d
 It integrates realised minus planned power (in its ``unit``, kW without one) since the last plan into a drift in kWh,
 and fires once the drift reaches ``threshold`` in either direction,
 or, given a ``lead``, when one of its ``targets`` is that close and the drift reaches ``min_drift_before_target``, at most once per target.
-Choose the threshold relative to the room the device has left before its next target; 0.5 kWh is a first default.
+Choose the threshold relative to the room the device has left before its next target; 500 Wh is a first default.
 A target is a moment or a window, given as a ``(start, end)`` pair, for a target that may fall due any time within it, such as a departure between 07:00 and 08:00;
 a moment is stored as a window of one moment.
 The lead counts towards the window's start, and a window is past only after its end, so a window that has started still fires once on some drift.
@@ -502,10 +502,10 @@ The exit gate also tells how long the current excursion has lasted, as ``outside
     from flexmeasures_client.reaction import DriftGate
 
     drift_gate = DriftGate(
-        threshold="0.5 kWh",
+        threshold="500 Wh",
         lead=timedelta(minutes=30),
         targets=[(earliest_departure, latest_departure)],
-        threshold_in_window="0.1 kWh",
+        threshold_in_window="100 Wh",
         unit="kW",  # the unit of the powers fed to observe
     )
 

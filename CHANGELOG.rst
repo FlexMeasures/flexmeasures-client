@@ -24,7 +24,7 @@ Added
 Fixed
 -----
 
-* The power and energy parameters of ``ModePolicy``, ``ExitGate`` and ``DriftGate`` take their unit, as in ``"230 W"`` or ``"0.1 kWh"``, converted once to the helper's new ``unit`` (the unit of the values it is fed) by the new ``to_unit``, which uses the client's own small table of W, kW, MW, Wh, kWh and MWh; a wrong kind or an unknown unit is refused, a bare number warns with an ``ImplicitUnitWarning``, and the exit gate's defaults are now ``"0.1 kWh"`` and ``"0.05 kW"``, so it needs its ``unit`` [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
+* The power and energy parameters of ``ModePolicy``, ``ExitGate`` and ``DriftGate`` take their unit, as in ``"230 W"`` or ``"0.1 kWh"``, converted once to the helper's new ``unit`` (the unit of the values it is fed) by the new ``to_unit``, which uses the client's own small table of W, kW, MW, Wh, kWh and MWh; a wrong kind or an unknown unit is refused, a bare number warns with an ``ImplicitUnitWarning``, the exit gate's defaults are now ``"100 Wh"`` and ``"50 W"``, so it needs its ``unit``, and the drift gate's are ``"500 Wh"`` and ``"50 Wh"`` [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
 * ``ensure_minimum_server_version`` compares release generations, as ``server_version_at_least`` does, so a release candidate such as ``1.2.0rc1`` or a development build meets a minimum of ``1.2.0`` instead of being refused as too old [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
 
 
