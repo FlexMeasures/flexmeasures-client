@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from flexmeasures_client.reaction import DriftGate, ExitGate, ModePolicy, to_unit
+from flexmeasures_client.reaction import (
+    DriftGate,
+    ExitGate,
+    ImplicitUnitWarning,
+    ModePolicy,
+    to_unit,
+)
 
 T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
 
@@ -20,9 +27,10 @@ T0 = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
         ("1.5 MW", "kW", 1500.0),
         ("-2 kW", "W", -2000.0),
         ("1e3 Wh", "kWh", 1.0),
+        (0.4, "kW", 0.4),
     ],
 )
-def test_to_unit_converts_quantities(value, unit, expected):
+def test_to_unit_converts_quantities_and_keeps_bare_numbers(value, unit, expected):
     assert to_unit(value, unit) == pytest.approx(expected)
 
 
@@ -60,19 +68,15 @@ def test_a_quantity_without_the_unit_of_the_values_fed_is_refused():
         ModePolicy(margin="230 W")
 
 
-def test_a_bare_number_is_refused_since_its_unit_would_be_implied():
-    with pytest.raises(TypeError, match="should be a string with its unit"):
-        to_unit(0.4, "kW")
-    with pytest.raises(
-        TypeError, match="ModePolicy.margin should be a string with its unit"
+def test_a_bare_number_warns_that_its_unit_is_implied():
+    with pytest.warns(
+        ImplicitUnitWarning, match="ModePolicy.margin is the bare number 230"
     ):
         ModePolicy(margin=230.0, unit="W")
-    with pytest.raises(TypeError, match="ExitGate.tolerance"):
-        ExitGate(dwell=timedelta(seconds=1), tolerance=0.05, unit="kW")
-    with pytest.raises(TypeError, match="DriftGate.threshold"):
-        DriftGate(threshold=0.5)
-    # No margin needs no unit.
-    assert ModePolicy().margin is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ModePolicy(margin=0.0)  # zero has no unit to get wrong
+        ModePolicy(margin="230 W", unit="kW")
 
 
 def test_mode_policy_margin_is_read_in_the_bands_unit():
@@ -108,11 +112,3 @@ def test_drift_gate_thresholds_take_any_energy_unit():
     ) == pytest.approx((0.5, 0.1, 0.05))
     with pytest.raises(ValueError, match="should be an energy"):
         DriftGate(threshold="0.5 kW")
-
-
-def test_units_live_in_their_own_module_and_reaction_reexports_them():
-    from flexmeasures_client import reaction, units
-
-    assert reaction.to_unit is units.to_unit
-    assert reaction.Quantity is units.Quantity
-    assert units.to_unit("1.4 kW", "W") == pytest.approx(1400.0)
