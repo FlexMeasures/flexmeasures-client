@@ -450,7 +450,7 @@ def test_a_lasting_excursion_switches_after_the_dwell_and_back_the_same_way():
 
 def test_the_margin_keeps_a_value_just_inside_another_mode_from_counting():
     two_modes = [(-7.4, -1.4), (1.4, 7.4)]
-    policy = ModePolicy(dwell=timedelta(seconds=2), margin=0.2)
+    policy = ModePolicy(dwell=timedelta(seconds=2), margin="0.2 kW", unit="kW")
     policy.start_slot(2.0, two_modes)
     # -1.5 is 0.1 past the hole into the discharging mode: not enough.
     assert _feed(policy, [-1.5] * 5) == [1.4] * 5
@@ -459,7 +459,7 @@ def test_the_margin_keeps_a_value_just_inside_another_mode_from_counting():
     assert _feed(policy, [-1.7] * 4, start=5) == [1.4, 1.4, -1.7, -1.7]
     assert policy.switches == 1
     # With idle in between, the same -1.5 counts for idle, which has no margin to be past.
-    policy = ModePolicy(dwell=timedelta(seconds=2), margin=0.2)
+    policy = ModePolicy(dwell=timedelta(seconds=2), margin="0.2 kW", unit="kW")
     policy.start_slot(2.0, THREE_MODES)
     assert _feed(policy, [-1.5] * 5) == [1.4, 1.4, 0.0, 0.0, 0.0]
     assert policy.current == (0.0, 0.0) and policy.switches == 1

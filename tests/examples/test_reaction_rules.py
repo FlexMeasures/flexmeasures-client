@@ -180,8 +180,9 @@ def test_the_knobs_default_to_the_classes_defaults():
     args = example.parse_args(ARGS)
     assert args.window == example.Smoother().window.total_seconds()
     assert args.median == example.Smoother().median_samples
-    assert args.min_energy == example.ExitGate(dwell=timedelta(0)).min_energy
-    assert args.tolerance == example.ExitGate(dwell=timedelta(0)).tolerance
+    gate = example.ExitGate(dwell=timedelta(0), unit="kW")
+    assert args.min_energy == example.to_unit(gate.min_energy, "kWh")
+    assert args.tolerance == example.to_unit(gate.tolerance, "kW")
     assert (args.dwell, args.turnaround, args.sample) == (21.0, 30.0, 1.0)
     assert args.mode_dwell is None and args.mode_margin == 0.0
     assert args.drift == example.DriftGate().threshold == 0.5

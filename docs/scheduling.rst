@@ -353,6 +353,16 @@ A lasting deviation the policy will not follow leaves a residual the device does
 that is what the exit gate below is for, which the policy leaves unchanged.
 Deadbands on commands and the device's own settle time are left to the device drivers in the controller.
 
+The helpers' powers and energies are best given with their unit, as strings: ``ModePolicy(margin="230 W", unit="kW")``,
+``ExitGate(dwell=..., min_energy="0.1 kWh", tolerance="0.05 kW", unit="kW")`` and ``DriftGate(threshold="0.5 kWh", unit="kW")``.
+``unit`` names the unit of the values the helper is fed, normally the schedule's unit, and each parameter is converted to it once, when the helper is made.
+The exit gate's defaults carry a unit too, so the gate needs its ``unit``.
+A quantity of the wrong kind, such as an energy for a tolerance, or a unit outside W, kW, MW, Wh, kWh and MWh, is refused with an error naming the parameter;
+units are case-sensitive, so that a megawatt is never read as a milliwatt.
+A bare number still works, in the unit of the values fed (and that unit times hours for an energy), but warns with an ``ImplicitUnitWarning``;
+the drift gate's thresholds are in kWh by contract, so a bare number there does not warn.
+:func:`flexmeasures_client.reaction.to_unit` does the conversion, with the client's own small table rather than a units library.
+
 Several reacting devices
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -469,7 +479,7 @@ once the state of charge has drifted by a set amount from the plan, and in any c
 
 That is :class:`flexmeasures_client.reaction.DriftGate`, a separate gate because it answers a different question:
 the exit gate asks whether the rule could not cope, the drift gate whether the device has left its plan.
-It integrates realised minus planned power (in kW) since the last plan into a drift in kWh,
+It integrates realised minus planned power (in its ``unit``, kW without one) since the last plan into a drift in kWh,
 and fires once the drift reaches ``threshold`` in either direction,
 or, given a ``lead``, when one of its ``targets`` is that close and the drift reaches ``min_drift_before_target``, at most once per target.
 Choose the threshold relative to the room the device has left before its next target; 0.5 kWh is a first default.
@@ -492,13 +502,14 @@ The exit gate also tells how long the current excursion has lasted, as ``outside
     from flexmeasures_client.reaction import DriftGate
 
     drift_gate = DriftGate(
-        threshold=0.5,
+        threshold="0.5 kWh",
         lead=timedelta(minutes=30),
         targets=[(earliest_departure, latest_departure)],
-        threshold_in_window=0.1,
+        threshold_in_window="0.1 kWh",
+        unit="kW",  # the unit of the powers fed to observe
     )
 
-    # Per sample, in kW, next to the exit gate:
+    # Per sample, in the schedule's unit (here kW), next to the exit gate:
     if exit_gate.observe(now, residual) or drift_gate.observe(now, setpoint, p):
         exit_gate.request_sent()
         drift_gate.request_sent()

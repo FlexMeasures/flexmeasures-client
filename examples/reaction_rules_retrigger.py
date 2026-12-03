@@ -114,8 +114,9 @@ def simulate() -> Trace:
     trace = Trace()
     gate = ExitGate(
         dwell=timedelta(seconds=DWELL_S),
-        min_energy=MIN_ENERGY_KWH,
-        tolerance=TOLERANCE_KW,
+        min_energy=f"{MIN_ENERGY_KWH} kWh",
+        tolerance=f"{TOLERANCE_KW} kW",
+        unit="kW",
     )
     rule, plan = OLD_RULE, OLD_PLAN_KW
     realized = plan

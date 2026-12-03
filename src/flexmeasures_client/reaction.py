@@ -17,11 +17,15 @@ Four helpers hold the little state a live controller needs between samples, and 
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
 :class:`Smoother` the window of recent samples, and :class:`ModePolicy` the operation mode the device is in.
 None of them does I/O.
+Their power and energy parameters take a unit, as in ``"230 W"`` or ``"0.1 kWh"`` (see :func:`to_unit`),
+converted once to the unit of the values they are fed.
 Deadbands on commands and the devices' own settle times belong to the device drivers in the controller.
 """
 
 from __future__ import annotations
 
+import re
+import warnings
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -44,12 +48,118 @@ __all__ = [
     "TargetWindow",
     "Smoother",
     "ModePolicy",
+    "Quantity",
+    "ImplicitUnitWarning",
+    "to_unit",
 ]
 
 Range = tuple[float, float]
 """One allowed range of a band, as ``(low, high)``; both sides are finite numbers."""
 
 Device = TypeVar("Device", bound=Hashable)
+
+
+Quantity = float | str
+"""A power or energy: a string with its unit, such as ``"230 W"`` or ``"0.1 kWh"``, or a bare number in an implied unit."""
+
+
+class ImplicitUnitWarning(UserWarning):
+    """Warns that a power or energy parameter was given as a bare number, so its unit is implied rather than stated."""
+
+
+_UNITS: dict[str, tuple[str, float]] = {
+    "W": ("power", 1.0),
+    "kW": ("power", 1e3),
+    "MW": ("power", 1e6),
+    "Wh": ("energy", 1.0),
+    "kWh": ("energy", 1e3),
+    "MWh": ("energy", 1e6),
+}
+_QUANTITY = re.compile(
+    r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z]+)\s*$"
+)
+_EXAMPLE = {"power": "230 W", "energy": "0.1 kWh"}
+
+
+def to_unit(value: Quantity, unit: str, name: str = "value") -> float:
+    """Return a power or energy as a number in ``unit``.
+
+    A string carries its own unit, such as ``"230 W"`` or ``"0.1 kWh"``; it is converted, and must be of the same kind as ``unit``:
+    a power for W, kW or MW, an energy for Wh, kWh or MWh.
+    Units are case-sensitive, so that a megawatt (MW) is never read as a milliwatt.
+    A bare number is taken to be in ``unit`` already and returned as is.
+    This is the client's own small conversion table, so that the client does not depend on a units library.
+
+    :param value: The quantity, as a string with its unit or as a bare number.
+    :param unit:  The unit to return the number in.
+    :param name:  The parameter's name, for the error message.
+    :raises ValueError: When the unit is unknown, or the quantity is of the wrong kind, such as an energy where a power is expected.
+    :raises TypeError:  When the value is neither a string nor a number.
+    """
+    if unit not in _UNITS:
+        raise ValueError(
+            f"Unsupported unit {unit!r} for {name}; use one of {', '.join(_UNITS)}."
+        )
+    kind, scale = _UNITS[unit]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise TypeError(
+            f"{name} should be a number or a string such as {_EXAMPLE[kind]!r}, but got {type(value).__name__}."
+        )
+    if not isinstance(value, str):
+        return float(value)
+    match = _QUANTITY.match(value)
+    if match is None:
+        raise ValueError(
+            f"Cannot read {name} {value!r} as a quantity such as {_EXAMPLE[kind]!r}."
+        )
+    number, given = match.groups()
+    if given not in _UNITS:
+        raise ValueError(
+            f"Unknown unit {given!r} in {name} {value!r}; use one of {', '.join(_UNITS)}."
+        )
+    given_kind, given_scale = _UNITS[given]
+    if given_kind != kind:
+        raise ValueError(
+            f"{name} should be {'a' if kind == 'power' else 'an'} {kind}, such as {_EXAMPLE[kind]!r}, but got {value!r}."
+        )
+    return float(number) * given_scale / scale
+
+
+def _resolve(
+    value: Quantity, unit: str | None, kind: str, owner: str, name: str
+) -> float:
+    """Return a parameter of a helper as a number in the unit of the values it is fed, or that unit times hours for an energy.
+
+    A string needs the helper's ``unit``; a bare number other than zero is used as is, with an :class:`ImplicitUnitWarning`.
+    """
+    if unit is not None and (unit not in _UNITS or _UNITS[unit][0] != "power"):
+        raise ValueError(
+            f"{owner}.unit should be a power unit (W, kW or MW), but got {unit!r}."
+        )
+    target = None if unit is None else (unit if kind == "power" else f"{unit}h")
+    if isinstance(value, str):
+        if target is None:
+            raise ValueError(
+                f"{owner}.{name} is given as {value!r}, so {owner} needs to know the unit of the values it is fed: "
+                f"pass unit=..., normally the schedule's unit."
+            )
+        return to_unit(value, target, f"{owner}.{name}")
+    number = to_unit(
+        value, target or ("kW" if kind == "power" else "kWh"), f"{owner}.{name}"
+    )
+    if number != 0:
+        implied = target or (
+            "the unit of the values it is fed"
+            if kind == "power"
+            else "the unit of the values it is fed, times hours"
+        )
+        warnings.warn(
+            f"{owner}.{name} is the bare number {number:g}, read in {implied}; "
+            f"give it with its unit, such as {_EXAMPLE[kind]!r}, to rule out a unit mistake.",
+            ImplicitUnitWarning,
+            stacklevel=4,
+        )
+    return number
 
 
 class InvalidReactionError(ValueError):
@@ -446,21 +556,35 @@ class ExitGate:
     inside the band resets the exit; the next excursion starts counting from zero.
 
     :param dwell:      The settle time of the slowest commanded device plus one sample.
-    :param min_energy: Energy past the band before a retrigger, in the residual's unit times hours
-                       (kWh for a residual in kW).
-    :param tolerance:  Residuals within this magnitude count as inside the band.
+    :param min_energy: Energy past the band before a retrigger, such as ``"0.1 kWh"``;
+                       a bare number is read in the residual's unit times hours (kWh for a residual in kW).
+    :param tolerance:  Residuals within this magnitude count as inside the band, such as ``"0.05 kW"``;
+                       a bare number is read in the residual's unit.
+    :param unit:       The unit of the residuals fed to :meth:`observe`, normally the schedule's unit;
+                       needed when ``min_energy`` or ``tolerance`` is given with a unit, as they are by default.
 
     When :meth:`observe` returns True, ``reason`` says why, ``"band exit"``; :meth:`plan_arrived` clears it.
     """
 
     dwell: timedelta
-    min_energy: float = 0.1
-    tolerance: float = 0.05
+    min_energy: Quantity = "0.1 kWh"
+    tolerance: Quantity = "0.05 kW"
+    unit: str | None = None
     exited_at: datetime | None = None
     energy_outside: float = 0.0
     in_flight: bool = False
     reason: str | None = None
     _last_seen: datetime | None = None
+    _min_energy: float = field(init=False, repr=False)
+    _tolerance: float = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._min_energy = _resolve(
+            self.min_energy, self.unit, "energy", "ExitGate", "min_energy"
+        )
+        self._tolerance = _resolve(
+            self.tolerance, self.unit, "power", "ExitGate", "tolerance"
+        )
 
     @property
     def outside_for(self) -> timedelta:
@@ -473,7 +597,7 @@ class ExitGate:
         """Feed one meter sample; return True when a retrigger is due now.
 
         :param when:     The sample's time; samples must be fed in order.
-        :param residual: What the chain left over, in the schedule's unit.
+        :param residual: What the chain left over, in the gate's ``unit``.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")
@@ -483,7 +607,7 @@ class ExitGate:
             else 0.0
         )
         self._last_seen = when
-        if abs(residual) <= self.tolerance:
+        if abs(residual) <= self._tolerance:
             self.exited_at = None
             self.energy_outside = 0.0
             return False
@@ -496,7 +620,7 @@ class ExitGate:
             return False
         if (
             when - self.exited_at >= self.dwell
-            and self.energy_outside >= self.min_energy
+            and self.energy_outside >= self._min_energy
         ):
             self.reason = "band exit"
             return True
@@ -569,32 +693,65 @@ class DriftGate:
     which resets the drift to zero, because the new plan starts from the measured state of charge.
     The drift keeps integrating while a request is in flight.
 
-    :param threshold:               The drift that is worth a new plan, in kWh.
+    The drift is kept in kWh whatever the unit of the powers fed to it.
+
+    :param threshold:               The drift that is worth a new plan, such as ``"0.5 kWh"``; a bare number is read in kWh.
     :param lead:                    How long before a target to fire when there is drift; ``None`` fires on the threshold alone.
-    :param min_drift_before_target: The drift needed to fire for a target, in kWh, so that a device on plan does not retrigger.
+    :param min_drift_before_target: The drift needed to fire for a target, such as ``"0.05 kWh"``, so that a device on plan does not retrigger;
+                                    a bare number is read in kWh.
     :param targets:                 The device's targets, each a timezone-aware datetime or a ``(start, end)`` window of two;
                                     they are stored as windows, a moment ``t`` as ``(t, t)``.
-    :param threshold_in_window:     The drift that is worth a new plan while inside a target window, in kWh;
-                                    ``None`` keeps ``threshold``.
+    :param threshold_in_window:     The drift that is worth a new plan while inside a target window, such as ``"0.1 kWh"``;
+                                    a bare number is read in kWh, and ``None`` keeps ``threshold``.
+    :param unit:                    The unit of the powers fed to :meth:`observe`, normally the schedule's unit;
+                                    ``None`` reads them in kW.
 
     When :meth:`observe` returns True, ``reason`` says why:
     ``"drift"`` for the threshold, ``"drift in target window"`` for the in-window threshold,
     and ``"drift before target"`` for a target within the lead; :meth:`plan_arrived` clears it.
     """
 
-    threshold: float = 0.5
+    threshold: Quantity = 0.5
     lead: timedelta | None = None
-    min_drift_before_target: float = 0.05
+    min_drift_before_target: Quantity = 0.05
     targets: list[datetime | TargetWindow] = field(default_factory=list)
-    threshold_in_window: float | None = None
+    threshold_in_window: Quantity | None = None
+    unit: str | None = None
     drift: float = 0.0
     in_flight: bool = False
     reason: str | None = None
     _last_seen: datetime | None = None
     _targets_done: set[TargetWindow] = field(default_factory=set)
+    _threshold: float = field(init=False, repr=False)
+    _min_drift_before_target: float = field(init=False, repr=False)
+    _threshold_in_window: float | None = field(init=False, repr=False)
+    _to_kw: float = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.targets = list(self.windows)
+        # The drift is in kWh by contract, so a bare number here states its unit and needs no warning.
+        self._threshold = to_unit(self.threshold, "kWh", "DriftGate.threshold")
+        self._min_drift_before_target = to_unit(
+            self.min_drift_before_target, "kWh", "DriftGate.min_drift_before_target"
+        )
+        self._threshold_in_window = (
+            None
+            if self.threshold_in_window is None
+            else to_unit(
+                self.threshold_in_window, "kWh", "DriftGate.threshold_in_window"
+            )
+        )
+        if self.unit is not None and (
+            self.unit not in _UNITS or _UNITS[self.unit][0] != "power"
+        ):
+            raise ValueError(
+                f"DriftGate.unit should be a power unit (W, kW or MW), but got {self.unit!r}."
+            )
+        self._to_kw = (
+            1.0
+            if self.unit is None
+            else to_unit(f"1 {self.unit}", "kW", "DriftGate.unit")
+        )
 
     @property
     def windows(self) -> list[TargetWindow]:
@@ -606,28 +763,28 @@ class DriftGate:
 
         The first sample only sets the clock;
         each later one adds ``(realized - planned)`` times the hours since the previous sample to the drift.
-        Powers are in kW, so that the drift is in kWh: the caller converts from the schedule's unit.
+        Powers are in the gate's ``unit``, or in kW without one; the drift is in kWh.
 
         :param when:     The sample's time, timezone-aware; samples must be fed in order.
-        :param realized: The power the device took, in kW, consumption positive (the commanded setpoint will do).
-        :param planned:  The plan value for the moment, in kW.
+        :param realized: The power the device took, consumption positive (the commanded setpoint will do).
+        :param planned:  The plan value for the moment.
         :raises ValueError: When the sample comes before the previous one.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")
         if self._last_seen is not None:
             hours = (when - self._last_seen).total_seconds() / 3600
-            self.drift += (realized - planned) * hours
+            self.drift += (realized - planned) * self._to_kw * hours
         self._last_seen = when
         if self.in_flight:
             return False
         due_targets = self._targets_within_lead(when)
-        threshold, in_window = self.threshold, False
-        if self.threshold_in_window is not None and self._in_window(when):
-            threshold, in_window = self.threshold_in_window, True
+        threshold, in_window = self._threshold, False
+        if self._threshold_in_window is not None and self._in_window(when):
+            threshold, in_window = self._threshold_in_window, True
         if abs(self.drift) >= threshold:
             self.reason = "drift in target window" if in_window else "drift"
-        elif due_targets and abs(self.drift) >= self.min_drift_before_target:
+        elif due_targets and abs(self.drift) >= self._min_drift_before_target:
             self.reason = "drift before target"
         else:
             return False
@@ -740,16 +897,23 @@ class ModePolicy:
     that is what the :class:`ExitGate` is for, which is unchanged by this policy.
 
     :param dwell:  How long the raw value must lie in another mode before the policy switches to it; ``None`` never switches.
-    :param margin: How far past the hole the raw value must lie to count, in the band's unit, clamped to the mode's width.
+    :param margin: How far past the hole the raw value must lie to count, such as ``"230 W"``, clamped to the mode's width;
+                   a bare number is read in the band's unit.
+    :param unit:   The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
     """
 
     dwell: timedelta | None = None
-    margin: float = 0.0
+    margin: Quantity = 0.0
+    unit: str | None = None
     current: Range | None = None
     switches: int = 0
     _band: list[Range] = field(default_factory=list)
     _candidate: Range | None = None
     _candidate_since: datetime | None = None
+    _margin: float = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._margin = _resolve(self.margin, self.unit, "power", "ModePolicy", "margin")
 
     def start_slot(self, p: float, band: Sequence[Range]) -> None:
         """Begin a slot: the device is in the mode that contains the plan value ``p``."""
@@ -799,7 +963,7 @@ class ModePolicy:
         for low, high in self._band:
             if (low, high) == self.current or low == high or not low <= raw <= high:
                 continue
-            margin = min(self.margin, high - low)
+            margin = min(self._margin, high - low)
             if (below and raw <= high - margin) or (not below and raw >= low + margin):
                 return (low, high)
         points = [

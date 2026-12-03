@@ -80,6 +80,7 @@ from flexmeasures_client.reaction import (
     ReactionSchedule,
     Smoother,
     react,
+    to_unit,
 )
 
 NO_RULES = 2
@@ -89,8 +90,9 @@ DEFAULT_WINDOW_S = Smoother().window.total_seconds()
 DEFAULT_MEDIAN = Smoother().median_samples
 # The gate has no default dwell, as the controller measures it: a 20 s settle time plus one sample, as in the retrigger example.
 DEFAULT_DWELL_S = 21.0
-DEFAULT_MIN_ENERGY = _GATE_DEFAULTS["min_energy"]
-DEFAULT_TOLERANCE = _GATE_DEFAULTS["tolerance"]
+# The knobs are numbers in the schedule's unit (kW by default), so the gate's defaults are given here in kW and kWh.
+DEFAULT_MIN_ENERGY = to_unit(_GATE_DEFAULTS["min_energy"], "kWh")
+DEFAULT_TOLERANCE = to_unit(_GATE_DEFAULTS["tolerance"], "kW")
 DEFAULT_DRIFT_KWH = DriftGate().threshold
 DEFAULT_TURNAROUND_S = 30.0
 DEFAULT_SAMPLE_S = 1.0
@@ -536,8 +538,9 @@ class Loop:
         )
         self.gate = ExitGate(
             dwell=timedelta(seconds=knobs.dwell),
-            min_energy=knobs.min_energy,
-            tolerance=knobs.tolerance,
+            min_energy=f"{knobs.min_energy} {schedule.unit}h",
+            tolerance=f"{knobs.tolerance} {schedule.unit}",
+            unit=schedule.unit,
         )
         self.drift_gate = DriftGate(
             threshold=knobs.drift,
@@ -555,7 +558,8 @@ class Loop:
                 if knobs.mode_dwell is None
                 else timedelta(seconds=knobs.mode_dwell)
             ),
-            margin=knobs.mode_margin,
+            margin=f"{knobs.mode_margin} {schedule.unit}",
+            unit=schedule.unit,
         )
         self._log = log
         self._writer = csv.writer(log) if log is not None else None
