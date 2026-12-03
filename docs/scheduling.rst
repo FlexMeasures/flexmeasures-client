@@ -353,6 +353,20 @@ A lasting deviation the policy will not follow leaves a residual the device does
 that is what the exit gate below is for, which the policy leaves unchanged.
 Deadbands on commands and the device's own settle time are left to the device drivers in the controller.
 
+Rather than tuning the policy by hand, start from a switching profile for the kind of device:
+``switching_profile("ev-charger").mode_policy(unit="kW")`` gives a policy that rounds a value in a hole to the plan's side,
+switches only when the raw value lies at least the margin past an edge (a hysteresis on both sides),
+leaves at least ``min_gap`` between any two switches, and keeps its mode at a slot start while the new band allows it,
+so that a switch just before a slot start is not undone just after it.
+Replayed on four days of a one-directional dead-zone charger, the ``ev-charger`` profile (230 W, 120 s) switched about a quarter as often as the plain rule,
+for about a tenth of the reacting energy not absorbed;
+holding the plan's mode for the whole slot (``hold-plan-mode``, the policy's default) switched least but left most of the energy unabsorbed.
+The other profiles in :data:`flexmeasures_client.reaction.SWITCHING_PROFILES` (``v2g-charger``, ``battery-inverter``, ``on-off`` and ``curtailable-pv``) are starting points, not fitted on data.
+A profile has two halves. The device half, the least times on, off and between directions and whether the device may reverse without passing idle,
+is what S2 states in its FRBC transitions and timers, so with an S2 device it comes from those messages through ``with_device_limits``,
+which keeps the stricter of the two. The tuning half, the margin, the least gap and the ``deadband`` on commands within a mode (see ``needs_command``), has no S2 source.
+A device may refuse or delay a switch, so tell the policy what it actually runs at with ``realized(when, power)``.
+
 The helpers' powers and energies are best given with their unit, as strings: ``ModePolicy(margin="230 W", unit="kW")``,
 ``ExitGate(dwell=..., min_energy="100 Wh", tolerance="50 W", unit="kW")`` and ``DriftGate(threshold="500 Wh", unit="kW")``.
 ``unit`` names the unit of the values the helper is fed, normally the schedule's unit, and each parameter is converted to it once, when the helper is made.

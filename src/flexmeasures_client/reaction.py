@@ -48,6 +48,9 @@ __all__ = [
     "TargetWindow",
     "Smoother",
     "ModePolicy",
+    "SwitchingProfile",
+    "SWITCHING_PROFILES",
+    "switching_profile",
     "Quantity",
     "ImplicitUnitWarning",
     "to_unit",
@@ -388,6 +391,16 @@ def _range_containing(band: Sequence[Range], value: float) -> Range | None:
         if low <= value <= high:
             return (low, high)
     return None
+
+
+def _side(r: Range | None) -> int:
+    """Return the side of zero a mode lies on: -1 for discharging, 1 for charging, 0 for a mode that holds zero (idle)."""
+    if r is None:
+        return 0
+    low, high = r
+    if low <= 0 <= high:
+        return 0
+    return 1 if low > 0 else -1
 
 
 def clip_to_band(
@@ -879,7 +892,7 @@ class ModePolicy:
 
     A device with operation modes has a band with holes. Which mode the device is in is state,
     so it lives here next to :class:`ExitGate` and :class:`Smoother`: call :meth:`start_slot` when a slot begins,
-    which puts the device in the mode that contains the plan value, and :meth:`observe` for every sample.
+    and :meth:`observe` for every sample; :meth:`realized` corrects the mode when the device reports another one.
 
     Switching modes is the slow, wearing transition on a real charger (a contactor reversing the direction of the current,
     or stopping and starting it), so by default the policy never switches within a slot: it holds the plan's mode,
@@ -889,38 +902,104 @@ class ModePolicy:
 
     With a ``dwell``, the policy switches once the raw value has lain inside another mode, at least ``margin`` past the hole,
     for at least that long; switching back obeys the same dwell and margin.
-    A raw value counts as inside a single-value mode such as idle (``[0, 0]``) when it lies on that value or beyond it,
+    With ``rounding="current"``, the default, a raw value counts as inside a single-value mode such as idle (``[0, 0]``) when it lies on that value or beyond it,
     seen from the current mode, and the margin does not apply to it, since there is nothing to be past;
     a raw value that also lies inside a wider mode past the margin counts for that wider mode.
+    With ``rounding="plan"``, a raw value in a hole counts for the side of the plan's mode, as :func:`react` rounds it,
+    and a switch needs the raw value to count for the new mode still when moved ``margin`` towards the current one: a hysteresis around every edge.
+
+    By default a slot start puts the device in the plan's mode (``at_slot_start="plan"``);
+    with ``at_slot_start="keep"`` it stays in its mode while the new band still has a mode on the same side (discharging, idle or charging),
+    so that a switch just before a slot start is not undone just after it.
+    A band without the current mode's side forces the plan's mode, whatever the timing limits below say.
+
+    Timing limits, on top of the dwell, all measured from mode changes of any cause, a slot start's included:
+    ``min_gap`` between any two switches, ``min_on`` in a powered mode before leaving it, ``min_off`` idle before starting,
+    and ``min_reversal`` from leaving one direction to entering the other.
+    Without ``direct_reversal`` a switch between charging and discharging goes through idle first.
+    These are the limits S2 expresses as FRBC transitions and timers; :class:`SwitchingProfile` keeps them together with the tuning.
 
     A lasting deviation the policy will not follow leaves a residual that the device does not absorb;
     that is what the :class:`ExitGate` is for, which is unchanged by this policy.
 
-    :param dwell:  How long the raw value must lie in another mode before the policy switches to it; ``None`` never switches.
-    :param margin: How far past the hole the raw value must lie to count, such as ``"230 W"``, clamped to the mode's width;
-                   a bare number is read in the band's unit.
-    :param unit:   The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
+    :param dwell:           How long the raw value must lie in another mode before the policy switches to it; ``None`` never switches.
+    :param margin:          How far past the hole the raw value must lie to count, such as ``"230 W"``, clamped to the mode's width;
+                            a bare number is read in the band's unit.
+    :param unit:            The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
+    :param rounding:        ``"current"`` or ``"plan"``: which side of a hole a raw value counts for, see above.
+    :param at_slot_start:   ``"plan"`` or ``"keep"``: the mode at a slot start, see above.
+    :param min_gap:         The least time between two switches.
+    :param min_on:          The least time in a powered mode before leaving it.
+    :param min_off:         The least time idle before starting.
+    :param min_reversal:    The least time from leaving one direction to entering the other.
+    :param direct_reversal: Whether the device may switch between charging and discharging without passing idle.
     """
 
     dwell: timedelta | None = None
     margin: Quantity = 0.0
     unit: str | None = None
+    rounding: str = "current"
+    at_slot_start: str = "plan"
+    min_gap: timedelta = timedelta(0)
+    min_on: timedelta = timedelta(0)
+    min_off: timedelta = timedelta(0)
+    min_reversal: timedelta = timedelta(0)
+    direct_reversal: bool = True
     current: Range | None = None
     switches: int = 0
-    _band: list[Range] = field(default_factory=list)
-    _candidate: Range | None = None
-    _candidate_since: datetime | None = None
+    _band: list[Range] = field(default_factory=list, repr=False)
+    _plan_mode: Range | None = field(default=None, repr=False)
+    _candidate: Range | None = field(default=None, repr=False)
+    _candidate_since: datetime | None = field(default=None, repr=False)
+    _changed_at: datetime | None = field(default=None, repr=False)
+    _left_direction: int = field(default=0, repr=False)
+    _left_direction_at: datetime | None = field(default=None, repr=False)
+    _last_seen: datetime | None = field(default=None, repr=False)
+    _pending_change: bool = field(default=False, repr=False)
     _margin: float = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._margin = _resolve(self.margin, self.unit, "power", "ModePolicy", "margin")
+        if self.rounding not in ("current", "plan"):
+            raise ValueError(
+                f"ModePolicy.rounding should be 'current' or 'plan', but got {self.rounding!r}."
+            )
+        if self.at_slot_start not in ("plan", "keep"):
+            raise ValueError(
+                f"ModePolicy.at_slot_start should be 'plan' or 'keep', but got {self.at_slot_start!r}."
+            )
 
     def start_slot(self, p: float, band: Sequence[Range]) -> None:
-        """Begin a slot: the device is in the mode that contains the plan value ``p``."""
+        """Begin a slot with its plan value ``p`` and band: the device takes the plan's mode, or keeps its own with ``at_slot_start="keep"``."""
         self._band = sorted(band)
-        self.current = _range_containing(self._band, p)
+        self._plan_mode = _range_containing(self._band, p)
+        previous = self.current
+        kept = None
+        if self.at_slot_start == "keep" and previous is not None:
+            kept = next((r for r in self._band if _side(r) == _side(previous)), None)
+        self.current = kept if kept is not None else self._plan_mode
+        if (
+            previous is not None
+            and self.current is not None
+            and _side(previous) != _side(self.current)
+        ):
+            self._note_change(previous, None)
         self._candidate = None
         self._candidate_since = None
+
+    def realized(self, when: datetime, power: float) -> None:
+        """Tell the policy the power the device actually runs at, for example from an S2 actuator status.
+
+        A device may refuse or delay a switch (a running S2 timer, a slow contactor), so the mode it reports wins over the mode the policy chose.
+        """
+        actual = _range_containing(self._band, power) if self._band else None
+        if (
+            actual is not None
+            and self.current is not None
+            and _side(actual) != _side(self.current)
+        ):
+            previous, self.current = self.current, actual
+            self._note_change(previous, when)
 
     def observe(self, when: datetime, raw: float) -> float:
         """Feed the raw setpoint of one sample, ``p - react * residual``, and return the setpoint to command.
@@ -928,25 +1007,95 @@ class ModePolicy:
         :param when: The sample's time; samples must be fed in order.
         :param raw:  The continuous answer of the rule, before rounding to the band.
         """
-        if self._candidate_since is not None and when < self._candidate_since:
+        if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")
+        self._last_seen = when
+        if self._pending_change:
+            # A change at a slot start takes the time of the slot's first sample.
+            self._changed_at, self._pending_change = when, False
         if not self._band:
             return raw
         if self.current is None:
             return clip_to_band(raw, self._band)
-        target = self._mode_asked_for(raw) if self.dwell is not None else None
+        if self.dwell is None:
+            target = None
+        elif self.rounding == "plan":
+            target = self._mode_by_plan_side(raw)
+        else:
+            target = self._mode_asked_for(raw)
+        if (
+            target is not None
+            and not self.direct_reversal
+            and _side(target) == -_side(self.current) != 0
+        ):
+            target = next((r for r in self._band if _side(r) == 0), None)
         if target is None:
             self._candidate = None
             self._candidate_since = None
-        elif self._candidate != target:
-            self._candidate, self._candidate_since = target, when
-        elif when - self._candidate_since >= self.dwell:  # type: ignore[operator]
-            self.current = target
-            self.switches += 1
-            self._candidate = None
-            self._candidate_since = None
+        else:
+            if self._candidate != target:
+                self._candidate, self._candidate_since = target, when
+            if when - self._candidate_since >= self.dwell and self._timing_allows(when, target):  # type: ignore[operator]
+                previous, self.current = self.current, target
+                self.switches += 1
+                self._note_change(previous, when)
+                self._candidate = None
+                self._candidate_since = None
         low, high = self.current
         return min(max(raw, low), high)
+
+    def _note_change(self, previous: Range, when: datetime | None) -> None:
+        """Record a mode change, for the timing limits; ``when`` is None at a slot start, which takes the next sample's time."""
+        if _side(previous) != 0:
+            self._left_direction = _side(previous)
+            self._left_direction_at = when if when is not None else self._last_seen
+        if when is None:
+            self._pending_change = True
+            self._changed_at = self._last_seen
+        else:
+            self._changed_at = when
+
+    def _timing_allows(self, when: datetime, target: Range) -> bool:
+        """Return whether the timing limits let the device leave its current mode for ``target`` now."""
+        if self._changed_at is None:
+            return True
+        in_mode = when - self._changed_at
+        needed = max(self.min_gap, self.min_on if _side(self.current) != 0 else self.min_off)  # type: ignore[arg-type]
+        if in_mode < needed:
+            return False
+        reversing = _side(target) != 0 and _side(target) == -self._left_direction
+        if (
+            reversing
+            and self._left_direction_at is not None
+            and when - self._left_direction_at < self.min_reversal
+        ):
+            return False
+        return True
+
+    def _mode_by_plan_side(self, raw: float) -> Range | None:
+        """Return the mode other than the current one that the raw value counts for, rounding a hole to the plan's side, with the margin as hysteresis."""
+        assert self.current is not None
+        target = self._round_to_plan_side(raw)
+        if target is None or _side(target) == _side(self.current):
+            return None
+        towards_current = 1.0 if _side(self.current) > _side(target) else -1.0
+        held = self._round_to_plan_side(raw + towards_current * self._margin)
+        return target if held is not None and _side(held) == _side(target) else None
+
+    def _round_to_plan_side(self, raw: float) -> Range | None:
+        """Return the mode a raw value lies in, or for a value in a hole the neighbour on the side of the plan's mode, as :func:`react` rounds it."""
+        inside = _range_containing(self._band, raw)
+        if inside is not None:
+            return inside
+        below = [r for r in self._band if r[1] < raw]
+        above = [r for r in self._band if r[0] > raw]
+        if not below or not above:
+            return (above or below)[0] if not below else below[-1]
+        lower, upper = below[-1], above[0]
+        plan = self._plan_mode
+        if plan is None:
+            return lower if raw - lower[1] < upper[0] - raw else upper
+        return lower if plan[1] <= lower[1] else upper
 
     def _mode_asked_for(self, raw: float) -> Range | None:
         """Return the mode other than the current one that the raw value counts as inside, if any.
@@ -975,3 +1124,141 @@ class ModePolicy:
         if not points:
             return None
         return min(points, key=lambda point: abs(point[0] - raw))
+
+
+@dataclass(frozen=True)
+class SwitchingProfile:
+    """How a kind of device may switch operation modes, and how eagerly it should; a factory for its :class:`ModePolicy`.
+
+    A profile has two halves.
+    The device half says what the device allows: the least time in a powered mode (``min_on``), idle (``min_off``),
+    and from one direction to the other (``min_reversal``), and whether it may reverse without passing idle (``direct_reversal``).
+    S2 sends these as FRBC transitions and timers, so with an S2 device they come from its messages: see :meth:`with_device_limits`.
+    The tuning half has no S2 source and stays with the profile: the hysteresis ``margin`` against meter noise,
+    the least time between any two switches (``min_gap``), and the ``deadband`` on commands within a mode (see :meth:`needs_command`).
+    The operation modes themselves come with the band, which FlexMeasures builds from the device's modes.
+
+    :param name:            The profile's name.
+    :param min_on:          The least time in a powered mode before leaving it.
+    :param min_off:         The least time idle before starting.
+    :param min_reversal:    The least time from leaving one direction to entering the other.
+    :param direct_reversal: Whether the device may switch between charging and discharging without passing idle.
+    :param margin:          The hysteresis around every edge of a hole, such as ``"230 W"``.
+    :param min_gap:         The least time between two switches, whatever caused the previous one.
+    :param deadband:        The least change within a mode worth a new command, such as ``"230 W"``.
+    :param switches:        Whether the policy switches modes within a slot at all; ``False`` holds the plan's mode for the slot.
+    """
+
+    name: str
+    min_on: timedelta = timedelta(0)
+    min_off: timedelta = timedelta(0)
+    min_reversal: timedelta = timedelta(0)
+    direct_reversal: bool = True
+    margin: str = "0 W"
+    min_gap: timedelta = timedelta(0)
+    deadband: str = "0 W"
+    switches: bool = True
+
+    def __post_init__(self) -> None:
+        to_unit(self.margin, "W", f"SwitchingProfile({self.name!r}).margin")
+        to_unit(self.deadband, "W", f"SwitchingProfile({self.name!r}).deadband")
+
+    def mode_policy(self, unit: str) -> ModePolicy:
+        """Return a fresh :class:`ModePolicy` for one device, fed raw setpoints and bands in ``unit``, normally the schedule's unit."""
+        return ModePolicy(
+            dwell=timedelta(0) if self.switches else None,
+            margin=self.margin,
+            unit=unit,
+            rounding="plan",
+            # A policy that never switches within a slot must take the plan's mode at each slot start, or it would never follow the plan.
+            at_slot_start="keep" if self.switches else "plan",
+            min_gap=self.min_gap,
+            min_on=self.min_on,
+            min_off=self.min_off,
+            min_reversal=self.min_reversal,
+            direct_reversal=self.direct_reversal,
+        )
+
+    def with_device_limits(
+        self,
+        min_on: timedelta | None = None,
+        min_off: timedelta | None = None,
+        min_reversal: timedelta | None = None,
+        direct_reversal: bool | None = None,
+    ) -> SwitchingProfile:
+        """Return this profile with the device half the device itself states, for example in S2 transitions and timers.
+
+        Where both the profile and the device set a least time, the longer one holds, and reversing directly needs both to allow it;
+        the device cannot be made to switch sooner than it says, and the profile's values stay a floor for a device that states less.
+        """
+        return SwitchingProfile(
+            name=self.name,
+            min_on=max(self.min_on, min_on or timedelta(0)),
+            min_off=max(self.min_off, min_off or timedelta(0)),
+            min_reversal=max(self.min_reversal, min_reversal or timedelta(0)),
+            direct_reversal=self.direct_reversal and (direct_reversal is not False),
+            margin=self.margin,
+            min_gap=self.min_gap,
+            deadband=self.deadband,
+            switches=self.switches,
+        )
+
+    def needs_command(self, previous: float | None, setpoint: float, unit: str) -> bool:
+        """Return whether a new setpoint, in ``unit``, is worth a command after the ``previous`` one: a new mode, or a change of at least the deadband."""
+        if previous is None or _side((previous, previous)) != _side(
+            (setpoint, setpoint)
+        ):
+            return True
+        return abs(setpoint - previous) >= to_unit(
+            self.deadband, unit, f"SwitchingProfile({self.name!r}).deadband"
+        )
+
+
+SWITCHING_PROFILES: dict[str, SwitchingProfile] = {
+    profile.name: profile
+    for profile in (
+        # Fitted on 3.9 days of a one-directional dead-zone charger replayed under 1620 policies:
+        # about a quarter of the switches for about a tenth of the reacting energy not absorbed. 230 W is one ampere on one phase.
+        SwitchingProfile(
+            name="ev-charger",
+            margin="230 W",
+            min_gap=timedelta(seconds=120),
+            deadband="230 W",
+        ),
+        # A starting point, not fitted: as the charger, and a contactor that reverses the current needs a longer pause.
+        SwitchingProfile(
+            name="v2g-charger",
+            margin="230 W",
+            min_gap=timedelta(seconds=120),
+            min_reversal=timedelta(minutes=5),
+            deadband="230 W",
+        ),
+        # A starting point: a battery inverter runs continuously through zero, so it has no modes to hold, only commands to spare.
+        SwitchingProfile(name="battery-inverter", deadband="50 W"),
+        # A starting point: a compressor wears with every start, so it keeps a few minutes on and off, with a wide margin.
+        SwitchingProfile(
+            name="on-off",
+            margin="500 W",
+            min_on=timedelta(minutes=5),
+            min_off=timedelta(minutes=5),
+        ),
+        # Curtailing PV has no switching cost.
+        SwitchingProfile(name="curtailable-pv"),
+        # The plan's mode for the whole slot, as the policy did before profiles; it switches least and absorbs least.
+        SwitchingProfile(name="hold-plan-mode", switches=False),
+    )
+}
+"""Named switching profiles, by kind of device; only ``ev-charger`` is fitted on data, the others are starting points to override."""
+
+
+def switching_profile(name: str) -> SwitchingProfile:
+    """Return the named switching profile from :data:`SWITCHING_PROFILES`.
+
+    :raises KeyError: When there is no profile by that name, naming the ones there are.
+    """
+    try:
+        return SWITCHING_PROFILES[name]
+    except KeyError:
+        raise KeyError(
+            f"No switching profile {name!r}; choose one of {', '.join(SWITCHING_PROFILES)}."
+        ) from None
