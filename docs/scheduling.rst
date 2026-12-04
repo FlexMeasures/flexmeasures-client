@@ -382,8 +382,7 @@ The helpers' powers and energies are best given with their unit, as strings: ``M
 The exit gate's defaults carry a unit too, so the gate needs its ``unit``.
 A quantity of the wrong kind, such as an energy for a tolerance, or a unit outside W, kW, MW, Wh, kWh and MWh, is refused with an error naming the parameter;
 units are case-sensitive, so that a megawatt is never read as a milliwatt.
-A bare number still works, in the unit of the values fed (and that unit times hours for an energy), but warns with an ``ImplicitUnitWarning``;
-the drift gate's thresholds are in kWh by contract, so a bare number there does not warn.
+A bare number is refused, since its unit would only be implied.
 :func:`flexmeasures_client.reaction.to_unit` does the conversion, with the client's own small table rather than a units library.
 
 Several reacting devices

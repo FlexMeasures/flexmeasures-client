@@ -26,7 +26,7 @@ def _feed(
 
 
 def test_a_short_absorption_below_the_threshold_fires_nothing():
-    gate = DriftGate(threshold=0.5)
+    gate = DriftGate(threshold="0.5 kWh")
     # A sunny spell absorbed at 3 kW for five minutes is 0.25 kWh, half the threshold.
     assert _feed(gate, [PLAN] + [PLAN + 3.0] * 300 + [PLAN] * 60) == []
     assert gate.drift == pytest.approx(0.25)
@@ -34,14 +34,14 @@ def test_a_short_absorption_below_the_threshold_fires_nothing():
 
 
 def test_a_sustained_absorption_fires_once_when_the_drift_reaches_the_threshold():
-    gate = DriftGate(threshold=0.5)
+    gate = DriftGate(threshold="0.5 kWh")
     # The first sample sets the clock; 3 kW more than planned reaches 0.5 kWh after 600 s.
     assert _feed(gate, [PLAN + 3.0] * 1200) == [600]
     assert gate.drift == pytest.approx(3.0 * 1199 / 3600)
 
 
 def test_drift_in_opposite_directions_cancels():
-    gate = DriftGate(threshold=0.5)
+    gate = DriftGate(threshold="0.5 kWh")
     # 0.4 kWh taken in, then 0.4 kWh held back, then 0.4 kWh taken in again: never 0.5 kWh away from the plan.
     absorbed = [PLAN + 3.0] * 480
     held_back = [PLAN - 3.0] * 480
@@ -50,7 +50,7 @@ def test_drift_in_opposite_directions_cancels():
 
 
 def test_nothing_fires_while_in_flight_and_the_plan_resets_the_drift():
-    gate = DriftGate(threshold=0.5)
+    gate = DriftGate(threshold="0.5 kWh")
     assert _feed(gate, [PLAN + 3.0] * 1200) == [600]
     assert gate.in_flight
     # The drift keeps growing, but one request is in flight.
@@ -121,21 +121,25 @@ def test_a_target_window_that_has_started_is_not_past():
 
 def test_inside_a_target_window_the_tighter_threshold_fires():
     window = (T0 + timedelta(minutes=20), T0 + timedelta(minutes=30))
-    gate = DriftGate(threshold=0.5, threshold_in_window=0.1, targets=[window])
+    gate = DriftGate(
+        threshold="0.5 kWh", threshold_in_window="0.1 kWh", targets=[window]
+    )
     # 0.12 kWh of drift in the first ten minutes, outside the window: below the threshold of 0.5 kWh, so nothing fires until the window starts.
     assert _feed(gate, [PLAN + 0.7] * 601 + [PLAN] * 1199) == [20 * 60]
 
 
 def test_outside_a_target_window_the_tighter_threshold_does_not_fire():
     window = (T0 + timedelta(minutes=1), T0 + timedelta(minutes=5))
-    gate = DriftGate(threshold=0.5, threshold_in_window=0.1, targets=[window])
+    gate = DriftGate(
+        threshold="0.5 kWh", threshold_in_window="0.1 kWh", targets=[window]
+    )
     # The same 0.12 kWh of drift, reached at ten minutes, after the window ended.
     assert _feed(gate, [PLAN + 0.7] * 601 + [PLAN] * 1199) == []
     assert gate.drift == pytest.approx(0.7 * 600 / 3600)
 
 
 def test_the_reason_says_drift_and_the_plan_clears_it():
-    gate = DriftGate(threshold=0.5)
+    gate = DriftGate(threshold="0.5 kWh")
     assert gate.reason is None
     assert _feed(gate, [PLAN + 3.0] * 1200) == [600]
     assert gate.reason == "drift"
@@ -151,6 +155,8 @@ def test_the_reason_says_drift_before_target():
 
 def test_the_reason_says_drift_in_target_window():
     window = (T0 + timedelta(minutes=20), T0 + timedelta(minutes=30))
-    gate = DriftGate(threshold=0.5, threshold_in_window=0.1, targets=[window])
+    gate = DriftGate(
+        threshold="0.5 kWh", threshold_in_window="0.1 kWh", targets=[window]
+    )
     assert _feed(gate, [PLAN + 0.7] * 601 + [PLAN] * 1199) == [20 * 60]
     assert gate.reason == "drift in target window"

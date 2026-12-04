@@ -17,7 +17,7 @@ Four helpers hold the little state a live controller needs between samples, and 
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
 :class:`Smoother` the window of recent samples, and :class:`ModePolicy` the operation mode the device is in.
 None of them does I/O.
-Their power and energy parameters take a unit, as in ``"230 W"`` or ``"0.1 kWh"`` (see :func:`to_unit`),
+Their power and energy parameters carry a unit, as in ``"230 W"`` or ``"0.1 kWh"`` (see :func:`to_unit`),
 converted once to the unit of the values they are fed.
 Deadbands on commands and the devices' own settle times belong to the device drivers in the controller.
 """
@@ -25,7 +25,6 @@ Deadbands on commands and the devices' own settle times belong to the device dri
 from __future__ import annotations
 
 import re
-import warnings
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -52,7 +51,6 @@ __all__ = [
     "SWITCHING_PROFILES",
     "switching_profile",
     "Quantity",
-    "ImplicitUnitWarning",
     "to_unit",
 ]
 
@@ -62,12 +60,8 @@ Range = tuple[float, float]
 Device = TypeVar("Device", bound=Hashable)
 
 
-Quantity = float | str
-"""A power or energy: a string with its unit, such as ``"230 W"`` or ``"0.1 kWh"``, or a bare number in an implied unit."""
-
-
-class ImplicitUnitWarning(UserWarning):
-    """Warns that a power or energy parameter was given as a bare number, so its unit is implied rather than stated."""
+Quantity = str
+"""A power or energy, as a string with its unit, such as ``"230 W"`` or ``"0.1 kWh"``."""
 
 
 _UNITS: dict[str, tuple[str, float]] = {
@@ -90,26 +84,23 @@ def to_unit(value: Quantity, unit: str, name: str = "value") -> float:
     A string carries its own unit, such as ``"230 W"`` or ``"0.1 kWh"``; it is converted, and must be of the same kind as ``unit``:
     a power for W, kW or MW, an energy for Wh, kWh or MWh.
     Units are case-sensitive, so that a megawatt (MW) is never read as a milliwatt.
-    A bare number is taken to be in ``unit`` already and returned as is.
     This is the client's own small conversion table, so that the client does not depend on a units library.
 
-    :param value: The quantity, as a string with its unit or as a bare number.
+    :param value: The quantity, as a string with its unit.
     :param unit:  The unit to return the number in.
     :param name:  The parameter's name, for the error message.
     :raises ValueError: When the unit is unknown, or the quantity is of the wrong kind, such as an energy where a power is expected.
-    :raises TypeError:  When the value is neither a string nor a number.
+    :raises TypeError:  When the value is not a string, such as a bare number, whose unit would be implied.
     """
     if unit not in _UNITS:
         raise ValueError(
             f"Unsupported unit {unit!r} for {name}; use one of {', '.join(_UNITS)}."
         )
     kind, scale = _UNITS[unit]
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise TypeError(
-            f"{name} should be a number or a string such as {_EXAMPLE[kind]!r}, but got {type(value).__name__}."
-        )
     if not isinstance(value, str):
-        return float(value)
+        raise TypeError(
+            f"{name} should be a string with its unit, such as {_EXAMPLE[kind]!r}, but got {value!r}."
+        )
     match = _QUANTITY.match(value)
     if match is None:
         raise ValueError(
@@ -129,40 +120,28 @@ def to_unit(value: Quantity, unit: str, name: str = "value") -> float:
 
 
 def _resolve(
-    value: Quantity, unit: str | None, kind: str, owner: str, name: str
+    value: Quantity | None, unit: str | None, kind: str, owner: str, name: str
 ) -> float:
     """Return a parameter of a helper as a number in the unit of the values it is fed, or that unit times hours for an energy.
 
-    A string needs the helper's ``unit``; a bare number other than zero is used as is, with an :class:`ImplicitUnitWarning`.
+    The parameter is a string with its unit, converted with the helper's ``unit``; ``None`` is zero, which needs no unit.
     """
     if unit is not None and (unit not in _UNITS or _UNITS[unit][0] != "power"):
         raise ValueError(
             f"{owner}.unit should be a power unit (W, kW or MW), but got {unit!r}."
         )
-    target = None if unit is None else (unit if kind == "power" else f"{unit}h")
-    if isinstance(value, str):
-        if target is None:
-            raise ValueError(
-                f"{owner}.{name} is given as {value!r}, so {owner} needs to know the unit of the values it is fed: "
-                f"pass unit=..., normally the schedule's unit."
-            )
-        return to_unit(value, target, f"{owner}.{name}")
-    number = to_unit(
-        value, target or ("kW" if kind == "power" else "kWh"), f"{owner}.{name}"
-    )
-    if number != 0:
-        implied = target or (
-            "the unit of the values it is fed"
-            if kind == "power"
-            else "the unit of the values it is fed, times hours"
+    if value is None:
+        return 0.0
+    if not isinstance(value, str):
+        raise TypeError(
+            f"{owner}.{name} should be a string with its unit, such as {_EXAMPLE[kind]!r}, but got {value!r}."
         )
-        warnings.warn(
-            f"{owner}.{name} is the bare number {number:g}, read in {implied}; "
-            f"give it with its unit, such as {_EXAMPLE[kind]!r}, to rule out a unit mistake.",
-            ImplicitUnitWarning,
-            stacklevel=4,
+    if unit is None:
+        raise ValueError(
+            f"{owner}.{name} is given as {value!r}, so {owner} needs to know the unit of the values it is fed: "
+            f"pass unit=..., normally the schedule's unit."
         )
-    return number
+    return to_unit(value, unit if kind == "power" else f"{unit}h", f"{owner}.{name}")
 
 
 class InvalidReactionError(ValueError):
@@ -576,12 +555,10 @@ class ExitGate:
     inside the band resets the exit; the next excursion starts counting from zero.
 
     :param dwell:      The settle time of the slowest commanded device plus one sample.
-    :param min_energy: Energy past the band before a retrigger, such as ``"100 Wh"``;
-                       a bare number is read in the residual's unit times hours (kWh for a residual in kW).
-    :param tolerance:  Residuals within this magnitude count as inside the band, such as ``"50 W"``;
-                       a bare number is read in the residual's unit.
+    :param min_energy: Energy past the band before a retrigger, such as ``"100 Wh"``.
+    :param tolerance:  Residuals within this magnitude count as inside the band, such as ``"50 W"``.
     :param unit:       The unit of the residuals fed to :meth:`observe`, normally the schedule's unit;
-                       needed when ``min_energy`` or ``tolerance`` is given with a unit, as they are by default.
+                       needed, since ``min_energy`` and ``tolerance`` carry a unit.
 
     When :meth:`observe` returns True, ``reason`` says why, ``"band exit"``; :meth:`plan_arrived` clears it.
     """
@@ -715,14 +692,13 @@ class DriftGate:
 
     The drift is kept in kWh whatever the unit of the powers fed to it.
 
-    :param threshold:               The drift that is worth a new plan, such as ``"500 Wh"``; a bare number is read in kWh.
+    :param threshold:               The drift that is worth a new plan, such as ``"500 Wh"``.
     :param lead:                    How long before a target to fire when there is drift; ``None`` fires on the threshold alone.
-    :param min_drift_before_target: The drift needed to fire for a target, such as ``"50 Wh"``, so that a device on plan does not retrigger;
-                                    a bare number is read in kWh.
+    :param min_drift_before_target: The drift needed to fire for a target, such as ``"50 Wh"``, so that a device on plan does not retrigger.
     :param targets:                 The device's targets, each a timezone-aware datetime or a ``(start, end)`` window of two;
                                     they are stored as windows, a moment ``t`` as ``(t, t)``.
     :param threshold_in_window:     The drift that is worth a new plan while inside a target window, such as ``"100 Wh"``;
-                                    a bare number is read in kWh, and ``None`` keeps ``threshold``.
+                                    ``None`` keeps ``threshold``.
     :param unit:                    The unit of the powers fed to :meth:`observe`, normally the schedule's unit;
                                     ``None`` reads them in kW.
 
@@ -749,7 +725,6 @@ class DriftGate:
 
     def __post_init__(self) -> None:
         self.targets = list(self.windows)
-        # The drift is in kWh by contract, so a bare number here states its unit and needs no warning.
         self._threshold = to_unit(self.threshold, "kWh", "DriftGate.threshold")
         self._min_drift_before_target = to_unit(
             self.min_drift_before_target, "kWh", "DriftGate.min_drift_before_target"
@@ -931,7 +906,7 @@ class ModePolicy:
 
     :param dwell:           How long the raw value must lie in another mode before the policy switches to it; ``None`` never switches.
     :param margin:          How far past the hole the raw value must lie to count, such as ``"230 W"``, clamped to the mode's width;
-                            a bare number is read in the band's unit.
+                            ``None`` is no margin.
     :param unit:            The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
     :param rounding:        ``"current"`` or ``"plan"``: which side of a hole a raw value counts for, see above.
     :param at_slot_start:   ``"plan"`` or ``"keep"``: the mode at a slot start, see above.
@@ -946,7 +921,7 @@ class ModePolicy:
     """
 
     dwell: timedelta | None = None
-    margin: Quantity = 0.0
+    margin: Quantity | None = None
     unit: str | None = None
     rounding: str = "current"
     at_slot_start: str = "plan"

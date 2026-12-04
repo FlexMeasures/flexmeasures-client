@@ -27,7 +27,7 @@ with the same window and flex-model (a scheduling job's schedule never changes, 
 and tells both gates that the plan arrived once it is in use.
 The loop's knobs are options, with the defaults of the classes; each option that has a unit takes it, as in ``--dwell '21 s'`` or ``--tolerance '50 W'``,
 and ``--switching-profile`` sets the mode policy from a named profile (see ``SWITCHING_PROFILES``).
-A bare number is still read in the option's old unit, with a warning, for now.
+A number without its unit is refused.
 
 Every retrigger is printed as it happens, with its reason: ``band exit``, ``drift``, ``drift in target window`` or ``drift before target``.
 With ``--log PATH`` every sample becomes one row of a CSV, flushed at once, with the columns of :data:`LOG_COLUMNS`:
@@ -65,7 +65,6 @@ import math
 import os
 import signal
 import sys
-import warnings
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -104,8 +103,8 @@ DEFAULT_SAMPLE_S = 1.0
 DEFAULT_POLL_S = 1.0
 
 
-# Bare numbers in these options are still read in their old unit, for now; they go before this reaches the main branch.
-_LEGACY_UNITS = {
+# The unit the loop works in, per duration option: seconds, or minutes for --drift-lead and --refetch.
+_DURATION_UNITS = {
     "window": "s",
     "dwell": "s",
     "turnaround": "s",
@@ -118,42 +117,32 @@ _LEGACY_UNITS = {
 
 
 def _seconds_or_minutes(
-    parser: argparse.ArgumentParser, option: str, text: str, legacy: str
+    parser: argparse.ArgumentParser, option: str, text: str, unit: str
 ) -> float:
-    """Return a duration option in its old unit, seconds or minutes, from a duration such as '21 s', '15 min' or 'PT15M'."""
-    try:
-        number = float(text)
-    except ValueError:
-        try:
-            seconds = pd.Timedelta(text).total_seconds()
-        except ValueError:
-            parser.error(
-                f"{option} {text!r} is not a duration such as '30 s' or '15 min'"
-            )
-        return seconds if legacy == "s" else seconds / 60
-    warnings.warn(
-        f"{option} {text} has no unit and is read in {legacy}; give it as '{text} {legacy}'. Bare numbers will be refused.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    return number
-
-
-def _quantity(
-    parser: argparse.ArgumentParser, option: str, text: str, unit: str, legacy: str
-) -> float:
-    """Return a power or energy option as a number in ``unit``, from a quantity such as '230 W'; a bare number is read in ``legacy``, with a warning."""
+    """Return a duration option in seconds or minutes, from a duration with its unit, such as '21 s', '15 min' or 'PT15M'."""
     try:
         float(text)
     except ValueError:
         pass
     else:
-        warnings.warn(
-            f"{option} {text} has no unit and is read in {legacy}; give it as '{text} {legacy}'. Bare numbers will be refused.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        text = f"{text} {legacy}"
+        parser.error(f"{option} {text} needs a unit, such as '{text} {unit}'")
+    try:
+        seconds = pd.Timedelta(text).total_seconds()
+    except ValueError:
+        parser.error(f"{option} {text!r} is not a duration such as '30 s' or '15 min'")
+    return seconds if unit == "s" else seconds / 60
+
+
+def _quantity(
+    parser: argparse.ArgumentParser, option: str, text: str, unit: str
+) -> float:
+    """Return a power or energy option as a number in ``unit``, from a quantity with its unit, such as '230 W'."""
+    try:
+        float(text)
+    except ValueError:
+        pass
+    else:
+        parser.error(f"{option} {text} needs a unit, such as '{text} {unit}'")
     try:
         return to_unit(text, unit, option)
     except ValueError as error:
@@ -168,36 +157,30 @@ def _read_units(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
     """
     if args.unit not in ("W", "kW", "MW"):
         parser.error(f"--unit should be W, kW or MW, but got {args.unit!r}")
-    for name, legacy in _LEGACY_UNITS.items():
+    for name, unit in _DURATION_UNITS.items():
         value = getattr(args, name)
         if value is not None:
             setattr(
                 args,
                 name,
-                _seconds_or_minutes(
-                    parser, f"--{name.replace('_', '-')}", value, legacy
-                ),
+                _seconds_or_minutes(parser, f"--{name.replace('_', '-')}", value, unit),
             )
-    args.tolerance = _quantity(
-        parser, "--tolerance", args.tolerance, args.unit, args.unit
-    )
-    args.mode_margin = _quantity(
-        parser, "--mode-margin", args.mode_margin, args.unit, args.unit
-    )
+    args.tolerance = _quantity(parser, "--tolerance", args.tolerance, args.unit)
+    args.mode_margin = _quantity(parser, "--mode-margin", args.mode_margin, args.unit)
     args.min_energy = _quantity(
-        parser, "--min-energy", args.min_energy, f"{args.unit}h", f"{args.unit}h"
+        parser, "--min-energy", args.min_energy, f"{args.unit}h"
     )
-    args.drift = _quantity(parser, "--drift", args.drift, "kWh", "kWh")
+    args.drift = _quantity(parser, "--drift", args.drift, "kWh")
     if args.drift_in_window is not None:
         args.drift_in_window = _quantity(
-            parser, "--drift-in-window", args.drift_in_window, "kWh", "kWh"
+            parser, "--drift-in-window", args.drift_in_window, "kWh"
         )
     for name in ("soc_at_start", "soc_min", "soc_max"):
         setattr(
             args,
             name,
             _quantity(
-                parser, f"--{name.replace('_', '-')}", getattr(args, name), "kWh", "kWh"
+                parser, f"--{name.replace('_', '-')}", getattr(args, name), "kWh"
             ),
         )
     if args.switching_profile is not None and (
@@ -647,14 +630,18 @@ class Loop:
             unit=schedule.unit,
         )
         self.drift_gate = DriftGate(
-            threshold=knobs.drift,
+            threshold=f"{knobs.drift} kWh",
             lead=(
                 None
                 if knobs.drift_lead is None
                 else timedelta(minutes=knobs.drift_lead)
             ),
             targets=list(knobs.targets),
-            threshold_in_window=knobs.drift_in_window,
+            threshold_in_window=(
+                None
+                if knobs.drift_in_window is None
+                else f"{knobs.drift_in_window} kWh"
+            ),
         )
         self.policy = (
             switching_profile(knobs.switching_profile).mode_policy(schedule.unit)

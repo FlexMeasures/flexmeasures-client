@@ -562,7 +562,7 @@ def test_target_windows_are_parsed_and_reach_the_drift_gate():
         ReactionSchedule.from_schedule(served_schedule(with_rules=True)), knobs
     )
     assert loop.drift_gate.targets == [(START + timedelta(minutes=30),) * 2, window]
-    assert loop.drift_gate.threshold_in_window == 0.1
+    assert loop.drift_gate.threshold_in_window == "0.1 kWh"
     for bad in (
         "2026-11-30T01:00:00+01:00",
         "2026-11-30T01:30:00+01:00/2026-11-30T01:00:00+01:00",
@@ -797,13 +797,14 @@ def test_options_carry_their_units_and_end_in_the_loops_units():
     ) == pytest.approx((21.0, 60.0, 0.5, 20.0))
 
 
-def test_bare_numbers_still_work_for_now_with_a_warning():
-    with pytest.warns(FutureWarning) as record:
-        args = example.parse_args(ARGS + ["--dwell", "21", "--tolerance", "0.05"])
-    messages = [str(warning.message) for warning in record]
-    assert any("--dwell 21 has no unit and is read in s" in m for m in messages)
-    assert any("--tolerance 0.05 has no unit and is read in kW" in m for m in messages)
-    assert (args.dwell, args.tolerance) == pytest.approx((21.0, 0.05))
+def test_bare_numbers_are_refused(capsys):
+    for extra, message in (
+        (["--dwell", "21"], "--dwell 21 needs a unit, such as '21 s'"),
+        (["--tolerance", "0.05"], "--tolerance 0.05 needs a unit, such as '0.05 kW'"),
+    ):
+        with pytest.raises(SystemExit):
+            example.parse_args(ARGS + extra)
+        assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
