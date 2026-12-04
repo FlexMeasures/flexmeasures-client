@@ -504,8 +504,9 @@ and trigger the schedule:
     schedule = await client.trigger_and_get_schedule(...)
 
 The forecasts are recorded as usual, so the plan stays traceable to them.
-The refresh never holds the schedule back for long and never fails it: a forecast beyond the client's trigger budget is skipped
-(set ``budget`` to the server's limit on forecast triggers), and one that fails or takes longer than ``timeout`` is reported per sensor.
+The refresh never holds the schedule back for long and never fails it. A server limits triggers per account, schedules and forecasts together
+(FlexMeasures: 10 per 5 minutes by default), so the client counts the triggers it made and skips a forecast that would use the last one, which is left for the schedule
+(set ``budget`` to the server's trigger limit), as it skips one the server refuses for its limit; one that fails or takes longer than ``timeout`` is reported per sensor.
 Leave out sensors whose measurements follow their own forecast, such as a simulated panel, since that would feed the forecast back into itself.
 On a staging server, re-running the forecaster with the last 15 minutes of measurements cut the error of the next 30 minutes of a house's load by about a third.
 

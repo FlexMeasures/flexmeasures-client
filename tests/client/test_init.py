@@ -111,7 +111,7 @@ async def test__init__(
     init_dict.pop("session")
     init_dict.pop("logger")
     init_dict.pop("_sensor_asset_id_cache")
-    init_dict.pop("_forecast_trigger_times")
+    init_dict.pop("_trigger_times")
     assert init_dict == assert_dict
 
 
