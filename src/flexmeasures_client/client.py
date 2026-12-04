@@ -213,6 +213,10 @@ class FlexMeasuresClient:
     _sensor_asset_id_cache: dict[int, int] = field(
         default_factory=dict, init=False, repr=False
     )
+    # When this client triggered forecasts, for the budget of refresh_forecasts().
+    _forecast_trigger_times: list[float] = field(
+        default_factory=list, init=False, repr=False
+    )
 
     def __post_init__(
         self,
@@ -2263,6 +2267,85 @@ class FlexMeasuresClient:
                 f"Expected a job status string, but got {type(response.get('status'))}",
             )
         return response
+
+    async def refresh_forecasts(
+        self,
+        sensor_ids: list[int],
+        horizon: str | timedelta = timedelta(hours=2),
+        timeout: float = 60.0,
+        budget: int = 10,
+        budget_period: float = 300.0,
+    ) -> dict[int, str]:
+        """Forecast the given sensors afresh from now, and wait for the forecasts to be recorded, before a schedule is triggered.
+
+        A schedule rests on the forecasts recorded for its inflexible sensors, such as a house's load,
+        and a new plan made from the same forecasts is the same plan.
+        Forecasting them again just before a trigger lets the plan take the latest measurements into account,
+        so post those first, for example with :meth:`post_measurements`.
+        The forecasts are recorded on the sensors as usual, under the forecaster's own source, so the plan stays traceable.
+
+        A refresh never holds a schedule back for long, and never fails it:
+        a sensor whose forecast would exceed this client's trigger budget is skipped (a server limits how often forecasts may be triggered),
+        a forecast that fails is reported and left, and whatever is not done within ``timeout`` is reported as timed out.
+        Trigger the schedule afterwards in any case, for example with :meth:`trigger_and_get_schedule`.
+
+        Do not refresh sensors whose measurements depend on their own forecasts,
+        such as a simulated panel that follows the latest forecast of its production; that would feed the forecast back into itself.
+
+        :param sensor_ids:    The sensors to forecast, normally the inflexible sensors in the flex-context.
+        :param horizon:       How far ahead to forecast, from now.
+        :param timeout:       Seconds to wait for all forecasts together.
+        :param budget:        How many forecasts this client may trigger within ``budget_period``; set it to the server's limit.
+        :param budget_period: The period of the budget, in seconds.
+        :returns:             Per sensor, ``"refreshed"``, ``"skipped: budget"``, ``"failed: <reason>"`` or ``"timed out"``.
+        """
+        outcomes: dict[int, str] = {}
+        now = time.monotonic()
+        self._forecast_trigger_times[:] = [
+            t for t in self._forecast_trigger_times if now - t < budget_period
+        ]
+        jobs: dict[int, str] = {}
+        for sensor_id in sensor_ids:
+            if len(self._forecast_trigger_times) >= budget:
+                outcomes[sensor_id] = "skipped: budget"
+                continue
+            self._forecast_trigger_times.append(time.monotonic())
+            try:
+                jobs[sensor_id] = await self.trigger_forecast(
+                    sensor_id=sensor_id, duration=horizon
+                )
+            except (
+                ValueError,
+                ContentTypeError,
+                ClientError,
+                asyncio.TimeoutError,
+            ) as error:
+                outcomes[sensor_id] = f"failed: {error}"
+
+        async def wait(sensor_id: int, job_id: str) -> None:
+            try:
+                if self._supports_job_status_api():
+                    await self.wait_for_job(job_id=job_id, timeout=timeout)
+                else:
+                    await self.get_forecast(sensor_id=sensor_id, forecast_id=job_id)
+                outcomes[sensor_id] = "refreshed"
+            except (JobFailedError, ValueError, ContentTypeError, ClientError) as error:
+                outcomes[sensor_id] = f"failed: {error}"
+            except (JobTimeoutError, asyncio.TimeoutError):
+                outcomes[sensor_id] = "timed out"
+
+        waits = [
+            asyncio.ensure_future(wait(sensor_id, job_id))
+            for sensor_id, job_id in jobs.items()
+        ]
+        if waits:
+            done, pending = await asyncio.wait(waits, timeout=timeout)
+            for task in pending:
+                task.cancel()
+        for sensor_id in jobs:
+            outcomes.setdefault(sensor_id, "timed out")
+        self.logger.info(f"Forecasts refreshed before scheduling: {outcomes}")
+        return {sensor_id: outcomes[sensor_id] for sensor_id in sensor_ids}
 
     async def wait_for_job(
         self,

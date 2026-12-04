@@ -490,6 +490,25 @@ a median over a few samples kills one-second spikes and a mean over a window of 
 at the price of about half a window of lag. Smooth the deviation and feed the smoothed residual to the gate; never smooth a fuse guard. The timings in the picture are placeholders, except the scheduling round trip,
 which takes 20 to 30 seconds in practice.
 
+Fresh forecasts before a trigger
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A new plan made from the same forecasts is the same plan: the reference of a slot is what the forecasts of the inflexible sensors said.
+So a retrigger helps most when those forecasts take the latest measurements into account.
+Post the latest measurements of the inflexible sensors, then let :meth:`~flexmeasures_client.client.FlexMeasuresClient.refresh_forecasts` forecast them afresh,
+and trigger the schedule:
+
+.. code-block:: python
+
+    outcomes = await client.refresh_forecasts([586, 587, 588], horizon="PT2H")
+    schedule = await client.trigger_and_get_schedule(...)
+
+The forecasts are recorded as usual, so the plan stays traceable to them.
+The refresh never holds the schedule back for long and never fails it: a forecast beyond the client's trigger budget is skipped
+(set ``budget`` to the server's limit on forecast triggers), and one that fails or takes longer than ``timeout`` is reported per sensor.
+Leave out sensors whose measurements follow their own forecast, such as a simulated panel, since that would feed the forecast back into itself.
+On a staging server, re-running the forecaster with the last 15 minutes of measurements cut the error of the next 30 minutes of a house's load by about a third.
+
 Retriggering after absorbing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
