@@ -42,6 +42,11 @@ Changed
 * The HEMS tutorial keeps no credentials in its files. It asks for them, or reuses a refresh token stored in the system keyring [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
 * The HEMS tutorial's synthetic solar data has one value per quarter hour instead of repeating one hourly value, and a fast cloud ripple makes consecutive quarter hours differ. The weather station's ``irradiation``, ``irradiation-forecast`` and ``cloud-coverage`` sensors now use ``PT15M``, like the other HEMS sensors, and the synthetic weather forecasts follow the same resolution [`#300 <https://github.com/FlexMeasures/flexmeasures-client/pull/300>`__]
 
+Added
+-----
+
+* ``flexmeasures_client.connectors.daemon`` is the shared base for a connector's long-lived daemon, so that a connector box needs this client but no FlexMeasures server: settings from a config mapping with command line precedence, logged with their credentials redacted; a stop event set by SIGTERM; reconnecting with backoff; a health file for a health check; and a ``ConnectorDaemon`` base class which ties these together. It needs nothing beyond the standard library [`#NNN <https://github.com/FlexMeasures/flexmeasures-client/pull/NNN>`__]
+
 Fixed
 -----
 
