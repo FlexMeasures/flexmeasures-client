@@ -1,0 +1,559 @@
+"""The host an adapter runs in: it keeps the adapter's devices in FlexMeasures, and passes on what they report.
+
+Adapters never talk to FlexMeasures directly; the host does, through a :class:`~flexmeasures_client.client.FlexMeasuresClient`.
+Each device gets its own asset, found again by the adapter's name and the device's key, so that registering a device twice changes nothing.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from logging import Logger, getLogger
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+import pandas as pd
+
+from flexmeasures_client.adapters.base import (
+    Adapter,
+    DeviceHandle,
+    DeviceInfo,
+    Limit,
+    _require_aware,
+)
+from flexmeasures_client.units import POWER_UNITS, Quantity, as_quantity, to_unit
+
+if TYPE_CHECKING:
+    from flexmeasures_client.client import FlexMeasuresClient
+
+__all__ = [
+    "AdapterHost",
+    "ADAPTER_ATTRIBUTE",
+    "DEVICE_KEY_ATTRIBUTE",
+    "DEFAULT_ASSET_TYPES",
+    "SENSOR_ROLES",
+]
+
+_LOGGER = getLogger(__name__)
+
+ADAPTER_ATTRIBUTE = "adapter"
+"""The asset attribute holding the name of the adapter a device's asset belongs to."""
+DEVICE_KEY_ATTRIBUTE = "adapter-device-key"
+"""The asset attribute holding the device's key within its adapter."""
+
+DEFAULT_ASSET_TYPES: Mapping[str, str] = MappingProxyType(
+    {
+        "ev-charger": "one-way_evse",
+        "v2g-charger": "two-way_evse",
+        "battery-inverter": "battery",
+        "curtailable-pv": "solar",
+        "on-off": "process",
+    }
+)
+"""The FlexMeasures asset type per kind of device, among the asset types FlexMeasures creates by default."""
+
+SENSOR_ROLES: tuple[str, ...] = ("power", "measured power", "power forecast")
+"""The sensors each device gets, by name: planned power at the host's resolution, instantaneous measurements, and the device's own forecast."""
+
+MeterListener = Callable[[datetime, Quantity], Awaitable[None]]
+SiteLimitListener = Callable[[Quantity, datetime, datetime], Awaitable[None]]
+
+
+def _iso_duration(duration: timedelta) -> str:
+    """Return a duration as a short ISO 8601 string, such as ``"PT15M"``."""
+    seconds = int(duration.total_seconds())
+    if seconds != duration.total_seconds() or seconds < 0:
+        raise ValueError(
+            f"A sensor resolution should be a whole number of seconds, but got {duration}."
+        )
+    if seconds and seconds % 3600 == 0:
+        return f"PT{seconds // 3600}H"
+    if seconds % 60 == 0:
+        return f"PT{seconds // 60}M"
+    return f"PT{seconds}S"
+
+
+def _attributes(asset: Mapping) -> dict:
+    attributes = asset.get("attributes")
+    return dict(attributes) if isinstance(attributes, Mapping) else {}
+
+
+class AdapterHost:
+    """Runs one adapter on top of a :class:`FlexMeasuresClient`, and keeps its devices in FlexMeasures.
+
+    :param client:                  The client to reach FlexMeasures with.
+    :param parent_asset_id:         The asset (such as the site) under which device assets are created; top-level assets when ``None``.
+    :param account_id:              The organisation account to create device assets in; the current user's when ``None``.
+    :param sensor_unit:             The power unit of the device sensors, and of the values posted to them.
+    :param resolution:              The resolution of the devices' planned power and forecast sensors; forecasts are resampled to it.
+    :param sensor_timezone:         The timezone given to new sensors.
+    :param asset_types:             The FlexMeasures asset type per kind of device; defaults to :data:`DEFAULT_ASSET_TYPES`.
+    :param default_asset_type:      The asset type for a kind of device missing from ``asset_types``.
+    :param site_meter_sensor_id:    An instantaneous sensor to record the site meter's samples on, if any.
+    :param site_capacity_sensor_id: The sensor holding the site's grid limit in the flex-context, if any.
+    :param site_limit_horizon:      How long a grid limit set without an end lasts on that sensor.
+    :param now:                     The clock, for belief times; UTC wall time by default.
+    :param logger:                  Where to log to.
+    """
+
+    def __init__(
+        self,
+        client: FlexMeasuresClient,
+        *,
+        parent_asset_id: int | None = None,
+        account_id: int | None = None,
+        sensor_unit: str = "kW",
+        resolution: timedelta = timedelta(minutes=15),
+        sensor_timezone: str = "UTC",
+        asset_types: Mapping[str, str] | None = None,
+        default_asset_type: str = "process",
+        site_meter_sensor_id: int | None = None,
+        site_capacity_sensor_id: int | None = None,
+        site_limit_horizon: timedelta = timedelta(days=7),
+        now: Callable[[], datetime] | None = None,
+        logger: Logger | None = None,
+    ):
+        if sensor_unit not in POWER_UNITS:
+            raise ValueError(
+                f"sensor_unit should be one of {', '.join(POWER_UNITS)}, but got {sensor_unit!r}."
+            )
+        if resolution <= timedelta(0):
+            raise ValueError(f"resolution should be positive, but got {resolution}.")
+        self.client = client
+        self.parent_asset_id = parent_asset_id
+        self.account_id = account_id
+        self.sensor_unit = sensor_unit
+        self.resolution = resolution
+        self.sensor_timezone = sensor_timezone
+        self.asset_types = dict(
+            DEFAULT_ASSET_TYPES if asset_types is None else asset_types
+        )
+        self.default_asset_type = default_asset_type
+        self.site_meter_sensor_id = site_meter_sensor_id
+        self.site_capacity_sensor_id = site_capacity_sensor_id
+        self.site_limit_horizon = site_limit_horizon
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self.logger = logger or _LOGGER
+        self._adapter: Adapter | None = None
+        self._devices: dict[str, DeviceHandle] = {}
+        self._meter_listeners: list[MeterListener] = []
+        self._site_limit_listeners: list[SiteLimitListener] = []
+        self.last_meter: tuple[datetime, Quantity] | None = None
+        self.site_limit: tuple[Quantity, datetime, datetime] | None = None
+
+    # The adapter's lifetime
+
+    @property
+    def adapter(self) -> Adapter | None:
+        """The adapter running in this host, if any."""
+        return self._adapter
+
+    @property
+    def devices(self) -> Mapping[str, DeviceHandle]:
+        """The registered devices, by key, as a read-only view."""
+        return MappingProxyType(self._devices)
+
+    async def start(self, adapter: Adapter) -> None:
+        """Start an adapter in this host, which then registers its devices.
+
+        :raises RuntimeError: When an adapter is already running in this host.
+        :raises TypeError:    When the adapter lacks a name or a safe limit.
+        """
+        if self._adapter is not None:
+            raise RuntimeError(
+                f"Adapter {self._adapter.name!r} is already running in this host; stop it first."
+            )
+        name = getattr(adapter, "name", None)
+        if not isinstance(name, str) or not name:
+            raise TypeError(f"An adapter needs a name, but {adapter!r} has {name!r}.")
+        to_unit(getattr(adapter, "safe_limit", None), "W", f"{name}.safe_limit")  # type: ignore[arg-type]
+        self._adapter = adapter
+        try:
+            await adapter.start(self)
+        except BaseException:
+            self._adapter = None
+            self._devices.clear()
+            raise
+
+    async def stop(self) -> None:
+        """Stop the running adapter, and forget its devices (their assets stay in FlexMeasures)."""
+        adapter, self._adapter = self._adapter, None
+        try:
+            if adapter is not None:
+                await adapter.stop()
+        finally:
+            self._devices.clear()
+
+    def _require_adapter(self) -> Adapter:
+        if self._adapter is None:
+            raise RuntimeError("No adapter is running in this host; call start first.")
+        return self._adapter
+
+    def _require_device(self, key: str) -> DeviceHandle:
+        try:
+            return self._devices[key]
+        except KeyError:
+            raise KeyError(f"No device {key!r} is registered with this host.") from None
+
+    # Listeners, for the control loop
+
+    def on_meter(self, listener: MeterListener) -> None:
+        """Call ``listener(when, power)`` with every site meter sample, after it is recorded."""
+        self._meter_listeners.append(listener)
+
+    def on_site_limit(self, listener: SiteLimitListener) -> None:
+        """Call ``listener(power, start, end)`` with every change of the site's grid limit, after it is recorded."""
+        self._site_limit_listeners.append(listener)
+
+    # Devices
+
+    async def register_device(self, info: DeviceInfo) -> DeviceHandle:
+        """Find or create the device's asset and sensors in FlexMeasures, and return its handle.
+
+        The asset is found by the adapter's name and the device's key in its attributes, so registering again finds the same asset.
+        Its name is set when it is created only, so a name an operator gives it later stays.
+        Its attributes are updated with the device's details, keeping attributes set by others,
+        and its flex-model with the device's consumption and production capacity.
+        """
+        adapter = self._require_adapter()
+        if not isinstance(info, DeviceInfo):
+            raise TypeError(f"Expected a DeviceInfo, but got {info!r}.")
+        known = self._devices.get(info.key)
+        if known is not None and known.info == info:
+            return known
+        asset_id = await self._ensure_asset(adapter.name, info)
+        sensors = await self._ensure_sensors(asset_id)
+        handle = DeviceHandle(
+            info=info, asset_id=asset_id, sensors=MappingProxyType(sensors)
+        )
+        self._devices[info.key] = handle
+        self.logger.info(
+            f"Registered device {info.key!r} of adapter {adapter.name!r} as asset {asset_id}."
+        )
+        return handle
+
+    async def unregister_device(self, key: str) -> None:
+        """Forget a device; its asset, sensors and data stay in FlexMeasures.
+
+        :raises KeyError: When no device by that key is registered.
+        """
+        self._require_device(key)
+        del self._devices[key]
+
+    def _wanted_attributes(self, adapter_name: str, info: DeviceInfo) -> dict:
+        return {
+            **dict(info.attributes),
+            ADAPTER_ATTRIBUTE: adapter_name,
+            DEVICE_KEY_ATTRIBUTE: info.key,
+            "device-kind": info.kind,
+            "device-control": info.control,
+            "device-capacity": list(info.capacity),
+        }
+
+    def _wanted_flex_model(self, info: DeviceInfo) -> dict:
+        low, high = info.capacity_in(self.sensor_unit)
+        return {
+            "consumption-capacity": as_quantity(max(high, 0.0), self.sensor_unit),
+            "production-capacity": as_quantity(max(-low, 0.0), self.sensor_unit),
+        }
+
+    async def _ensure_asset(self, adapter_name: str, info: DeviceInfo) -> int:
+        assets = await self.client.get_assets(parse_json_fields=True)
+        mine = sorted(
+            (
+                asset
+                for asset in assets
+                if _attributes(asset).get(ADAPTER_ATTRIBUTE) == adapter_name
+                and _attributes(asset).get(DEVICE_KEY_ATTRIBUTE) == info.key
+            ),
+            key=lambda asset: asset["id"],
+        )
+        attributes = self._wanted_attributes(adapter_name, info)
+        flex_model = self._wanted_flex_model(info)
+        if not mine:
+            name = info.name
+            siblings = {
+                asset.get("name")
+                for asset in assets
+                if asset.get("parent_asset_id") == self.parent_asset_id
+            }
+            if name in siblings:
+                # Another asset under the same parent has this name already, and FlexMeasures keeps names unique per parent.
+                name = f"{info.name} ({info.key})"
+            asset = await self.client.add_asset(
+                name=name,
+                account_id=await self._account_id(),
+                generic_asset_type_id=await self._asset_type_id(info.kind),
+                parent_asset_id=self.parent_asset_id,
+                attributes=attributes,
+                flex_model=flex_model,
+            )
+            return asset["id"]
+        if len(mine) > 1:
+            self.logger.warning(
+                f"Assets {[asset['id'] for asset in mine]} all belong to device {info.key!r} of adapter {adapter_name!r}; using the first."
+            )
+        asset = mine[0]
+        updates: dict[str, Any] = {}
+        merged_attributes = {**_attributes(asset), **attributes}
+        if merged_attributes != _attributes(asset):
+            updates["attributes"] = merged_attributes
+        existing_flex_model = asset.get("flex_model")
+        existing_flex_model = (
+            dict(existing_flex_model)
+            if isinstance(existing_flex_model, Mapping)
+            else {}
+        )
+        merged_flex_model = {**existing_flex_model, **flex_model}
+        if merged_flex_model != existing_flex_model:
+            updates["flex_model"] = merged_flex_model
+        if updates:
+            await self.client.update_asset(
+                asset["id"], updates=updates, parse_json_fields=True
+            )
+        return asset["id"]
+
+    async def _account_id(self) -> int:
+        if self.account_id is None:
+            account = await self.client.get_account()
+            if not account:
+                raise ValueError(
+                    "FlexMeasures returned no organisation account to create device assets in."
+                )
+            self.account_id = account["id"]
+        return self.account_id
+
+    async def _asset_type_id(self, kind: str) -> int:
+        wanted = self.asset_types.get(kind, self.default_asset_type)
+        asset_types = await self.client.get_asset_types()
+        for asset_type in asset_types:
+            if asset_type.get("name") == wanted:
+                return asset_type["id"]
+        if not asset_types:
+            raise ValueError(
+                "FlexMeasures lists no asset types to create a device asset with."
+            )
+        fallback = min(asset_types, key=lambda asset_type: asset_type["id"])
+        self.logger.warning(
+            f"FlexMeasures has no asset type named {wanted!r} for devices of kind {kind!r}; using {fallback.get('name')!r}."
+        )
+        return fallback["id"]
+
+    async def _ensure_sensors(self, asset_id: int) -> dict[str, int]:
+        existing = await self.client.get_sensors(
+            asset_id=asset_id, parse_json_fields=True
+        )
+        by_name = {
+            sensor["name"]: sensor["id"]
+            for sensor in existing
+            if sensor.get("generic_asset_id", asset_id) == asset_id
+        }
+        resolutions = {
+            "power": self.resolution,
+            "measured power": timedelta(0),
+            "power forecast": self.resolution,
+        }
+        sensors = {}
+        for role in SENSOR_ROLES:
+            if role not in by_name:
+                sensor = await self.client.add_sensor(
+                    name=role,
+                    event_resolution=_iso_duration(resolutions[role]),
+                    unit=self.sensor_unit,
+                    generic_asset_id=asset_id,
+                    timezone=self.sensor_timezone,
+                )
+                by_name[role] = sensor["id"]
+            sensors[role] = by_name[role]
+        return sensors
+
+    # What devices report
+
+    async def post_measurement(self, key: str, when: datetime, power: Quantity) -> None:
+        """Record a device's measured power at one moment, as an instantaneous value believed at that moment.
+
+        :raises KeyError: When no device by that key is registered.
+        """
+        handle = self._require_device(key)
+        _require_aware(when, "when")
+        value = to_unit(power, self.sensor_unit, "power")
+        await self.client.post_sensor_data(
+            handle.sensors["measured power"],
+            start=when,
+            duration=timedelta(0),
+            values=[value],
+            unit=self.sensor_unit,
+            prior=when,
+            await_ingestion=False,
+        )
+
+    async def post_forecast(
+        self,
+        key: str,
+        start: datetime,
+        durations: Sequence[timedelta],
+        values: Sequence[Quantity],
+    ) -> int:
+        """Record a device's own forecast of its power, believed now.
+
+        The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
+        It is resampled to the host's resolution, as the duration-weighted mean over each slot it covers completely;
+        slots it covers only partly are left out.
+
+        :returns:           The number of slots recorded.
+        :raises KeyError:   When no device by that key is registered.
+        :raises ValueError: When durations and values differ in number, or a duration is not positive.
+        """
+        handle = self._require_device(key)
+        _require_aware(start, "start")
+        if len(durations) != len(values):
+            raise ValueError(
+                f"A forecast needs as many durations as values, but got {len(durations)} and {len(values)}."
+            )
+        numbers = [
+            to_unit(v, self.sensor_unit, f"values[{i}]") for i, v in enumerate(values)
+        ]
+        segments = []
+        edge = pd.Timestamp(start)
+        for i, duration in enumerate(durations):
+            if duration <= timedelta(0):
+                raise ValueError(
+                    f"durations[{i}] should be positive, but got {duration}."
+                )
+            segments.append((edge, edge + duration, numbers[i]))
+            edge = edge + duration
+        if not segments:
+            return 0
+        resolution = pd.Timedelta(self.resolution)
+        first = pd.Timestamp(start).ceil(resolution)
+        end = segments[-1][1]
+        slot_values = []
+        slot = first
+        index = 0
+        while slot + resolution <= end:
+            slot_end = slot + resolution
+            total = 0.0
+            while segments[index][1] <= slot:
+                index += 1
+            i = index
+            while i < len(segments) and segments[i][0] < slot_end:
+                seg_start, seg_end, number = segments[i]
+                overlap = min(seg_end, slot_end) - max(seg_start, slot)
+                total += number * (overlap / resolution)
+                i += 1
+            slot_values.append(total)
+            slot = slot_end
+        if not slot_values:
+            self.logger.debug(
+                f"The forecast for device {key!r} covers no {resolution} slot completely; nothing recorded."
+            )
+            return 0
+        await self.client.post_sensor_data(
+            handle.sensors["power forecast"],
+            start=first.to_pydatetime(),
+            duration=resolution.to_pytimedelta() * len(slot_values),
+            values=slot_values,
+            unit=self.sensor_unit,
+            prior=self._now(),
+        )
+        return len(slot_values)
+
+    async def observe_meter(self, when: datetime, power: Quantity) -> None:
+        """Take a sample of the site meter, which drives the control loop.
+
+        It is recorded on ``site_meter_sensor_id`` (an instantaneous sensor) if one is set, and then passed to the listeners added with :meth:`on_meter`.
+        """
+        _require_aware(when, "when")
+        value = to_unit(power, self.sensor_unit, "power")
+        self.last_meter = (when, power)
+        if self.site_meter_sensor_id is not None:
+            await self.client.post_sensor_data(
+                self.site_meter_sensor_id,
+                start=when,
+                duration=timedelta(0),
+                values=[value],
+                unit=self.sensor_unit,
+                prior=when,
+                await_ingestion=False,
+            )
+        for listener in list(self._meter_listeners):
+            await listener(when, power)
+
+    async def set_site_limit(
+        self, power: Quantity, start: datetime, end: datetime | None = None
+    ) -> None:
+        """Set the site's grid limit from ``start`` until ``end``, or for ``site_limit_horizon`` when no end is given.
+
+        It is recorded on ``site_capacity_sensor_id`` if one is set, and then passed to the listeners added with :meth:`on_site_limit`.
+        Retriggering the schedule and clipping devices until it arrives is the control loop's part.
+        """
+        _require_aware(start, "start")
+        if end is None:
+            end = start + self.site_limit_horizon
+        _require_aware(end, "end")
+        if end <= start:
+            raise ValueError(f"end should be after start, but got {start} to {end}.")
+        value = to_unit(power, self.sensor_unit, "power")
+        self.site_limit = (power, start, end)
+        if self.site_capacity_sensor_id is not None:
+            await self.client.post_sensor_data(
+                self.site_capacity_sensor_id,
+                start=start,
+                duration=end - start,
+                values=[value],
+                unit=self.sensor_unit,
+                prior=self._now(),
+            )
+        for listener in list(self._site_limit_listeners):
+            await listener(power, start, end)
+
+    # What the host asks of devices
+
+    async def apply(self, key: str, limits: Sequence[Limit]) -> None:
+        """Have the adapter replace what a device holds with these limits.
+
+        :raises KeyError:   When no device by that key is registered.
+        :raises ValueError: When there are no limits, or they are out of order or overlap.
+        """
+        adapter = self._require_adapter()
+        self._require_device(key)
+        limits = list(limits)
+        if not limits:
+            raise ValueError(
+                "Pass at least one limit; to fall back on a device's safe limit, apply failsafe_limit(...)."
+            )
+        for limit in limits:
+            if not isinstance(limit, Limit):
+                raise TypeError(f"Expected a Limit, but got {limit!r}.")
+        for earlier, later in zip(limits, limits[1:]):
+            if later.start < earlier.end:
+                raise ValueError(
+                    f"Limits should be in order of time without overlap, but one ending {earlier.end} is followed by one starting {later.start}."
+                )
+        await adapter.apply(key, limits)
+
+    def safe_limit(self, key: str) -> Quantity:
+        """Return the device's safe limit: its own, or else its adapter's."""
+        handle = self._require_device(key)
+        if handle.info.safe_limit is not None:
+            return handle.info.safe_limit
+        return self._require_adapter().safe_limit
+
+    def failsafe_limit(self, key: str, start: datetime, end: datetime) -> Limit:
+        """Return the limit a device falls back on when no fresh plan is there.
+
+        Consumption is capped at the device's safe limit, within its capacity; production is left free down to its capacity.
+
+        :raises KeyError: When no device by that key is registered.
+        """
+        handle = self._require_device(key)
+        low, high = handle.info.capacity_in("W")
+        safe = to_unit(self.safe_limit(key), "W", "safe_limit")
+        upper = min(max(safe, low), high)
+        return Limit(
+            start=start,
+            end=end,
+            lower=as_quantity(low, "W"),
+            upper=as_quantity(upper, "W"),
+            reason="failsafe",
+        )

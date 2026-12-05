@@ -22,10 +22,18 @@ from flexmeasures_client.adapters.discovery import (
     available,
     load,
 )
+from flexmeasures_client.adapters.host import (
+    ADAPTER_ATTRIBUTE,
+    DEFAULT_ASSET_TYPES,
+    DEVICE_KEY_ATTRIBUTE,
+    SENSOR_ROLES,
+    AdapterHost,
+)
 from flexmeasures_client.units import Quantity
 
 __all__ = [
     "Adapter",
+    "AdapterHost",
     "AdapterNotFoundError",
     "Control",
     "CONTROLS",
@@ -36,6 +44,10 @@ __all__ = [
     "LIMIT_REASONS",
     "Quantity",
     "ENTRY_POINT_GROUP",
+    "ADAPTER_ATTRIBUTE",
+    "DEVICE_KEY_ATTRIBUTE",
+    "DEFAULT_ASSET_TYPES",
+    "SENSOR_ROLES",
     "available",
     "load",
 ]

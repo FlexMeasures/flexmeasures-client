@@ -1,0 +1,359 @@
+"""The adapter host, against a stand-in for the client's methods it calls."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Limit
+
+T0 = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+EV = DeviceInfo(
+    key="ev-1", name="Charger", kind="ev-charger", capacity=("0 W", "11 kW")
+)
+PV = DeviceInfo(
+    key="pv-1", name="Roof", kind="curtailable-pv", capacity=("-5 kW", "0 W")
+)
+
+
+class StubClient:
+    """Keeps assets and sensors in memory, and records what is posted."""
+
+    def __init__(self):
+        self.assets: dict[int, dict] = {}
+        self.sensors: dict[int, dict] = {}
+        self.posts: list[dict] = []
+        self.calls: list[str] = []
+        self._next_id = 100
+
+    def _id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    async def get_assets(self, parse_json_fields=None):
+        self.calls.append("get_assets")
+        return [dict(asset) for asset in self.assets.values()]
+
+    async def get_account(self):
+        return {"id": 1, "name": "Test organisation"}
+
+    async def get_asset_types(self):
+        return [
+            {"id": 1, "name": "solar"},
+            {"id": 2, "name": "one-way_evse"},
+            {"id": 3, "name": "process"},
+        ]
+
+    async def add_asset(
+        self,
+        name,
+        account_id,
+        generic_asset_type_id,
+        parent_asset_id=None,
+        attributes=None,
+        flex_model=None,
+    ):
+        self.calls.append("add_asset")
+        asset = dict(
+            id=self._id(),
+            name=name,
+            account_id=account_id,
+            generic_asset_type_id=generic_asset_type_id,
+            parent_asset_id=parent_asset_id,
+            attributes=dict(attributes or {}),
+            flex_model=dict(flex_model or {}),
+        )
+        self.assets[asset["id"]] = asset
+        return asset
+
+    async def update_asset(self, asset_id, updates, parse_json_fields=None):
+        self.calls.append("update_asset")
+        self.assets[asset_id].update(updates)
+        return self.assets[asset_id]
+
+    async def get_sensors(self, asset_id=None, parse_json_fields=None):
+        return [s for s in self.sensors.values() if s["generic_asset_id"] == asset_id]
+
+    async def add_sensor(
+        self,
+        name,
+        event_resolution,
+        unit,
+        generic_asset_id,
+        timezone=None,
+        attributes=None,
+    ):
+        self.calls.append("add_sensor")
+        sensor = dict(
+            id=self._id(),
+            name=name,
+            event_resolution=event_resolution,
+            unit=unit,
+            generic_asset_id=generic_asset_id,
+            timezone=timezone,
+        )
+        self.sensors[sensor["id"]] = sensor
+        return sensor
+
+    async def post_sensor_data(self, sensor_id, **kwargs):
+        self.posts.append(dict(sensor_id=sensor_id, **kwargs))
+        return {}, 200
+
+
+class RecordingAdapter:
+    name = "recording"
+    safe_limit = "1.4 kW"
+
+    def __init__(self, devices=(EV,)):
+        self.devices = devices
+        self.applied: list[tuple[str, list[Limit]]] = []
+        self.stopped = False
+
+    async def start(self, host):
+        for info in self.devices:
+            await host.register_device(info)
+
+    async def apply(self, device, limits):
+        self.applied.append((device, list(limits)))
+
+    async def stop(self):
+        self.stopped = True
+
+
+@pytest.fixture
+def client():
+    return StubClient()
+
+
+@pytest.fixture
+def host(client):
+    return AdapterHost(client, parent_asset_id=7, now=lambda: T0)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_register_creates_asset_and_sensors(client, host):
+    await host.start(RecordingAdapter())
+    handle = host.devices["ev-1"]
+    asset = client.assets[handle.asset_id]
+    assert asset["name"] == "Charger"
+    assert asset["parent_asset_id"] == 7
+    assert asset["generic_asset_type_id"] == 2
+    assert asset["attributes"]["adapter"] == "recording"
+    assert asset["attributes"]["adapter-device-key"] == "ev-1"
+    assert asset["flex_model"] == {
+        "consumption-capacity": "11 kW",
+        "production-capacity": "0 kW",
+    }
+    sensors = {
+        client.sensors[i]["name"]: client.sensors[i] for i in handle.sensors.values()
+    }
+    assert sensors["power"]["event_resolution"] == "PT15M"
+    assert sensors["measured power"]["event_resolution"] == "PT0M"
+    assert sensors["power forecast"]["unit"] == "kW"
+
+
+@pytest.mark.asyncio
+async def test_register_is_idempotent_across_restarts(client, host):
+    await host.start(RecordingAdapter())
+    first = host.devices["ev-1"]
+    calls = len(client.calls)
+    # Registering the same device again in the same run asks nothing of FlexMeasures.
+    assert await host.register_device(EV) is first
+    assert len(client.calls) == calls
+    await host.stop()
+    host_again = AdapterHost(client, parent_asset_id=7)  # type: ignore[arg-type]
+    await host_again.start(RecordingAdapter())
+    again = host_again.devices["ev-1"]
+    assert again.asset_id == first.asset_id
+    assert dict(again.sensors) == dict(first.sensors)
+    assert client.calls.count("add_asset") == 1
+    assert client.calls.count("add_sensor") == 3
+    assert "update_asset" not in client.calls
+
+
+@pytest.mark.asyncio
+async def test_register_keeps_operator_attributes_and_refreshes_details(client, host):
+    await host.start(RecordingAdapter())
+    asset = client.assets[host.devices["ev-1"].asset_id]
+    asset["attributes"]["note"] = "set by an operator"
+    asset["name"] = "Renamed by an operator"
+    changed = DeviceInfo(
+        key="ev-1", name="Charger", kind="ev-charger", capacity=("0 W", "7.4 kW")
+    )
+    await host.register_device(changed)
+    assert asset["attributes"]["note"] == "set by an operator"
+    assert asset["attributes"]["device-capacity"] == ["0 W", "7.4 kW"]
+    assert asset["flex_model"]["consumption-capacity"] == "7.4 kW"
+    assert asset["name"] == "Renamed by an operator"
+
+
+@pytest.mark.asyncio
+async def test_register_makes_a_taken_name_unique(client, host):
+    await client.add_asset("Charger", 1, 2, parent_asset_id=7)
+    await host.start(RecordingAdapter())
+    assert client.assets[host.devices["ev-1"].asset_id]["name"] == "Charger (ev-1)"
+
+
+@pytest.mark.asyncio
+async def test_register_needs_a_running_adapter(host):
+    with pytest.raises(RuntimeError, match="start first"):
+        await host.register_device(EV)
+
+
+@pytest.mark.asyncio
+async def test_measurements_are_instantaneous_in_the_sensor_unit(client, host):
+    await host.start(RecordingAdapter())
+    await host.post_measurement("ev-1", T0, "3700 W")
+    (post,) = client.posts
+    assert post["sensor_id"] == host.devices["ev-1"].sensors["measured power"]
+    assert post["values"] == [3.7]
+    assert post["unit"] == "kW"
+    assert post["duration"] == timedelta(0)
+    assert post["start"] == post["prior"] == T0
+    with pytest.raises(TypeError, match="string with its unit"):
+        await host.post_measurement("ev-1", T0, 3700)  # type: ignore[arg-type]
+    with pytest.raises(KeyError, match="pv-1"):
+        await host.post_measurement("pv-1", T0, "1 kW")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await host.post_measurement("ev-1", T0.replace(tzinfo=None), "1 kW")
+
+
+@pytest.mark.asyncio
+async def test_forecasts_are_resampled_to_whole_slots(client, host):
+    await host.start(RecordingAdapter())
+    # From 12:05, 10 minutes at 2 kW, then 20 minutes at 5 kW, then 15 minutes at 1 kW: ends at 12:50.
+    slots = await host.post_forecast(
+        "ev-1",
+        T0 + timedelta(minutes=5),
+        [timedelta(minutes=10), timedelta(minutes=20), timedelta(minutes=15)],
+        ["2 kW", "5000 W", "1 kW"],
+    )
+    # Only 12:15-12:30 and 12:30-12:45 are covered completely.
+    assert slots == 2
+    (post,) = client.posts
+    assert post["sensor_id"] == host.devices["ev-1"].sensors["power forecast"]
+    assert post["start"] == T0 + timedelta(minutes=15)
+    assert post["duration"] == timedelta(minutes=30)
+    # 12:30-12:45 is 5 minutes at 5 kW and 10 minutes at 1 kW.
+    assert post["values"] == pytest.approx([5.0, (5 * 5 + 10 * 1) / 15])
+    assert post["prior"] == T0
+
+
+@pytest.mark.asyncio
+async def test_forecast_without_a_whole_slot_posts_nothing(client, host):
+    await host.start(RecordingAdapter())
+    assert (
+        await host.post_forecast(
+            "ev-1", T0 + timedelta(minutes=1), [timedelta(minutes=20)], ["1 kW"]
+        )
+        == 0
+    )
+    assert client.posts == []
+    with pytest.raises(ValueError, match="as many durations"):
+        await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], [])
+    with pytest.raises(ValueError, match="positive"):
+        await host.post_forecast("ev-1", T0, [timedelta(0)], ["1 kW"])
+
+
+@pytest.mark.asyncio
+async def test_meter_samples_reach_listeners_and_sensor(client):
+    host = AdapterHost(client, site_meter_sensor_id=42)  # type: ignore[arg-type]
+    seen = []
+
+    async def listener(when, power):
+        seen.append((when, power))
+
+    host.on_meter(listener)
+    await host.observe_meter(T0, "4.2 kW")
+    assert seen == [(T0, "4.2 kW")]
+    assert host.last_meter == (T0, "4.2 kW")
+    assert client.posts[0]["sensor_id"] == 42
+    assert client.posts[0]["values"] == [4.2]
+
+
+@pytest.mark.asyncio
+async def test_site_limit_is_posted_and_announced(client):
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0, site_limit_horizon=timedelta(days=1))  # type: ignore[arg-type]
+    seen = []
+
+    async def listener(power, start, end):
+        seen.append((power, start, end))
+
+    host.on_site_limit(listener)
+    await host.set_site_limit("6 kW", T0)
+    assert seen == [("6 kW", T0, T0 + timedelta(days=1))]
+    (post,) = client.posts
+    assert post["sensor_id"] == 43
+    assert post["values"] == [6.0]
+    assert post["duration"] == timedelta(days=1)
+    with pytest.raises(TypeError):
+        await host.set_site_limit(6000, T0)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_apply_validates_and_forwards(host):
+    adapter = RecordingAdapter()
+    await host.start(adapter)
+    limits = [
+        Limit(T0, T0 + timedelta(minutes=15), "0 W", "3.7 kW"),
+        Limit(T0 + timedelta(minutes=15), T0 + timedelta(minutes=30), "0 W", "11 kW"),
+    ]
+    await host.apply("ev-1", limits)
+    assert adapter.applied == [("ev-1", limits)]
+    with pytest.raises(ValueError, match="without overlap"):
+        await host.apply("ev-1", limits[::-1])
+    with pytest.raises(ValueError, match="at least one"):
+        await host.apply("ev-1", [])
+    with pytest.raises(KeyError):
+        await host.apply("pv-1", limits)
+
+
+@pytest.mark.asyncio
+async def test_failsafe_limit_caps_consumption_within_capacity(host):
+    await host.start(RecordingAdapter(devices=(EV, PV)))
+    ev = host.failsafe_limit("ev-1", T0, T0 + timedelta(hours=1))
+    assert ev.bounds("W") == (0.0, 1400.0)
+    assert ev.reason == "failsafe"
+    # A PV system consumes nothing, so its safe limit leaves it free to produce.
+    assert host.failsafe_limit("pv-1", T0, T0 + timedelta(hours=1)).bounds("W") == (
+        -5000.0,
+        0.0,
+    )
+    own = DeviceInfo(
+        key="ev-2",
+        name="Other",
+        kind="ev-charger",
+        capacity=("0 W", "11 kW"),
+        safe_limit="4.2 kW",
+    )
+    await host.register_device(own)
+    assert host.failsafe_limit("ev-2", T0, T0 + timedelta(hours=1)).bounds("kW") == (
+        0.0,
+        4.2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_and_stop(host):
+    adapter = RecordingAdapter()
+    await host.start(adapter)
+    with pytest.raises(RuntimeError, match="already running"):
+        await host.start(RecordingAdapter())
+    await host.stop()
+    assert adapter.stopped
+    assert host.adapter is None
+    assert dict(host.devices) == {}
+
+    class Nameless(RecordingAdapter):
+        name = ""
+
+    with pytest.raises(TypeError, match="needs a name"):
+        await host.start(Nameless())
+
+    class BareSafeLimit(RecordingAdapter):
+        safe_limit = 1400  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match="string with its unit"):
+        await host.start(BareSafeLimit())
+    assert host.adapter is None
