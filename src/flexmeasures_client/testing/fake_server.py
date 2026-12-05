@@ -21,6 +21,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from flexmeasures_client.adapters.quantities import POWER_UNITS, as_quantity, to_unit
+from flexmeasures_client.reaction import convert_reaction_units
 
 __all__ = ["FakeFlexMeasures", "SensorPost", "DEFAULT_ASSET_TYPE_NAMES"]
 
@@ -470,7 +471,11 @@ class FakeFlexMeasures:
                 status=400,
             )
         unit = request.query.get("unit", schedule.unit)
-        values = [to_unit(as_quantity(v, schedule.unit), unit) for v in schedule.values]
+
+        def convert(numbers: list[float]) -> list[float]:
+            return [to_unit(as_quantity(v, schedule.unit), unit) for v in numbers]
+
+        values = convert(schedule.values)
         body: dict[str, Any] = dict(
             values=values,
             start=schedule.start.isoformat(),
@@ -478,7 +483,8 @@ class FakeFlexMeasures:
             unit=unit,
         )
         if schedule.reaction is not None:
-            body["reaction"] = schedule.reaction
+            # As FlexMeasures does, the rules come in the unit of the values.
+            body["reaction"] = convert_reaction_units(schedule.reaction, convert)
         return web.json_response(body)
 
     async def _job(self, request: web.Request) -> web.Response:

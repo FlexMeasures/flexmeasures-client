@@ -72,7 +72,11 @@ async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_cli
     )
     schedule = await fm_client.get_schedule(sensor["id"], job, unit="W")
     assert schedule["values"] == [1000.0, 2000.0]
-    assert schedule["reaction"] == rules
+    # The rules are converted along with the values.
+    assert (
+        schedule["reaction"]
+        == [{"reference": 500.0, "react": 1.0, "band": [[-5000.0, 5000.0]]}] * 2
+    )
     assert fm_fake.triggers[0][:2] == ("asset", asset["id"])
 
 
