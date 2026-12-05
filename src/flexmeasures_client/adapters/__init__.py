@@ -9,6 +9,7 @@ The importable test harness in :mod:`flexmeasures_client.testing` checks an adap
 from flexmeasures_client.adapters.base import (
     CONTROLS,
     LIMIT_REASONS,
+    SITE_LIMIT_DIRECTIONS,
     Adapter,
     Control,
     DeviceHandle,
@@ -16,6 +17,7 @@ from flexmeasures_client.adapters.base import (
     Limit,
     LimitReason,
     SafeLimit,
+    SiteLimitDirection,
 )
 from flexmeasures_client.adapters.discovery import (
     ENTRY_POINT_GROUP,
@@ -43,6 +45,8 @@ __all__ = [
     "Limit",
     "LimitReason",
     "SafeLimit",
+    "SiteLimitDirection",
+    "SITE_LIMIT_DIRECTIONS",
     "LIMIT_REASONS",
     "Quantity",
     "ENTRY_POINT_GROUP",

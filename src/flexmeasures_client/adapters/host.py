@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 
 from flexmeasures_client.adapters.base import (
+    SITE_LIMIT_DIRECTIONS,
     Adapter,
     DeviceHandle,
     DeviceInfo,
     Limit,
     SafeLimit,
+    SiteLimitDirection,
     _require_aware,
     check_safe_limit,
 )
@@ -63,7 +65,9 @@ SENSOR_ROLES: tuple[str, ...] = ("power", "measured power", "power forecast")
 """The sensors each device gets, by name: planned power at the host's resolution, instantaneous measurements, and the device's own forecast."""
 
 MeterListener = Callable[[datetime, Quantity], Awaitable[None]]
-SiteLimitListener = Callable[[Quantity, datetime, datetime], Awaitable[None]]
+SiteLimitListener = Callable[
+    [Quantity, datetime, datetime, SiteLimitDirection], Awaitable[None]
+]
 
 
 def _iso_duration(duration: timedelta) -> str:
@@ -97,7 +101,9 @@ class AdapterHost:
     :param asset_types:             The FlexMeasures asset type per kind of device; defaults to :data:`DEFAULT_ASSET_TYPES`.
     :param default_asset_type:      The asset type for a kind of device missing from ``asset_types``.
     :param site_meter_sensor_id:    An instantaneous sensor to record the site meter's samples on, if any.
-    :param site_capacity_sensor_id: The sensor holding the site's grid limit in the flex-context, if any.
+    :param site_capacity_sensor_id: The sensor holding the site's grid limit on consumption in the flex-context (its ``site-consumption-capacity``), if any.
+    :param site_production_capacity_sensor_id: The sensor holding the site's grid limit on production (feed-in) in the flex-context (its ``site-production-capacity``), if any.
+    :param site_power_capacity_sensor_id: The sensor holding the site's symmetric grid limit in the flex-context (its ``site-power-capacity``), if any.
     :param site_limit_horizon:      How long a grid limit set without an end lasts on that sensor.
     :param now:                     The clock, for belief times; UTC wall time by default.
     :param logger:                  Where to log to.
@@ -116,6 +122,8 @@ class AdapterHost:
         default_asset_type: str = "process",
         site_meter_sensor_id: int | None = None,
         site_capacity_sensor_id: int | None = None,
+        site_production_capacity_sensor_id: int | None = None,
+        site_power_capacity_sensor_id: int | None = None,
         site_limit_horizon: timedelta = timedelta(days=7),
         now: Callable[[], datetime] | None = None,
         logger: Logger | None = None,
@@ -138,6 +146,8 @@ class AdapterHost:
         self.default_asset_type = default_asset_type
         self.site_meter_sensor_id = site_meter_sensor_id
         self.site_capacity_sensor_id = site_capacity_sensor_id
+        self.site_production_capacity_sensor_id = site_production_capacity_sensor_id
+        self.site_power_capacity_sensor_id = site_power_capacity_sensor_id
         self.site_limit_horizon = site_limit_horizon
         self._now = now or (lambda: datetime.now(timezone.utc))
         self.logger = logger or _LOGGER
@@ -148,9 +158,11 @@ class AdapterHost:
         self.last_meter: tuple[datetime, Quantity] | None = None
         #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
+        #: The latest grid limit set, as ``(power, start, end)``, in any direction.
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
-        #: Whether the latest grid limit still has to reach FlexMeasures, as recording it failed.
-        self.site_limit_unrecorded = False
+        #: The latest grid limit set per direction, as ``(power, start, end)``.
+        self.site_limits: dict[str, tuple[Quantity, datetime, datetime]] = {}
+        self._unrecorded: set[str] = set()
 
     # The adapter's lifetime
 
@@ -213,7 +225,7 @@ class AdapterHost:
         self._meter_listeners.append(listener)
 
     def on_site_limit(self, listener: SiteLimitListener) -> None:
-        """Call ``listener(power, start, end)`` with every change of the site's grid limit, after it is recorded."""
+        """Call ``listener(power, start, end, direction)`` with every change of the site's grid limit, after it is recorded."""
         self._site_limit_listeners.append(listener)
 
     # Devices
@@ -499,51 +511,87 @@ class AdapterHost:
             for listener in list(self._meter_listeners):
                 await listener(when, power)
 
+    def site_capacity_sensor(self, direction: SiteLimitDirection) -> int | None:
+        """Return the flex-context sensor that holds the site's grid limit in a direction, if any."""
+        return {
+            "consumption": self.site_capacity_sensor_id,
+            "production": self.site_production_capacity_sensor_id,
+            "both": self.site_power_capacity_sensor_id,
+        }[direction]
+
+    @property
+    def site_limit_unrecorded(self) -> bool:
+        """Whether a grid limit still has to reach FlexMeasures, as recording it failed."""
+        return bool(self._unrecorded)
+
     async def set_site_limit(
-        self, power: Quantity, start: datetime, end: datetime | None = None
+        self,
+        power: Quantity,
+        start: datetime,
+        end: datetime | None = None,
+        *,
+        direction: SiteLimitDirection = "consumption",
     ) -> None:
         """Set the site's grid limit from ``start`` until ``end``, or for ``site_limit_horizon`` when no end is given.
 
-        It is recorded on ``site_capacity_sensor_id`` if one is set, and then passed to the listeners added with :meth:`on_site_limit`.
+        The limit is a positive power, such as ``"8 kW"``, on consumption (import) by default,
+        on production (feed-in) with ``direction="production"``, and on both alike with ``direction="both"``.
+        It is recorded on the flex-context sensor for that direction (see :meth:`site_capacity_sensor`) if one is set,
+        and then passed to the listeners added with :meth:`on_site_limit`.
         The listeners get the change even when recording it fails, so that devices are clipped locally whether FlexMeasures can be reached or not;
         the failure is raised after them.
         Retriggering the schedule and clipping devices until it arrives is the control loop's part.
+
+        :raises ValueError: For an unknown direction, a negative limit, or an end before the start.
         """
+        if direction not in SITE_LIMIT_DIRECTIONS:
+            raise ValueError(
+                f"direction should be one of {', '.join(SITE_LIMIT_DIRECTIONS)}, but got {direction!r}."
+            )
         _require_aware(start, "start")
         if end is None:
             end = start + self.site_limit_horizon
         _require_aware(end, "end")
         if end <= start:
             raise ValueError(f"end should be after start, but got {start} to {end}.")
-        to_unit(power, self.sensor_unit, "power")
+        if to_unit(power, self.sensor_unit, "power") < 0:
+            raise ValueError(
+                f"A grid limit is a positive power in its direction, but got {power!r}."
+            )
         self.site_limit = (power, start, end)
-        self.site_limit_unrecorded = self.site_capacity_sensor_id is not None
+        self.site_limits[direction] = (power, start, end)
+        if self.site_capacity_sensor(direction) is not None:
+            self._unrecorded.add(direction)
         try:
             await self.record_site_limit()
         finally:
             for listener in list(self._site_limit_listeners):
-                await listener(power, start, end)
+                await listener(power, start, end, direction)
 
     async def record_site_limit(self) -> bool:
-        """Post the latest grid limit to ``site_capacity_sensor_id``, unless it is recorded already; returns whether it was posted now.
+        """Post the latest grid limit per direction to its flex-context sensor, unless it is recorded already; returns whether any was posted now.
 
         A control loop calls this before each scheduling request, so that a limit set while FlexMeasures could not be reached is recorded once it can,
         and the schedule takes it into account.
         """
-        if not self.site_limit_unrecorded or self.site_limit is None:
-            return False
-        assert self.site_capacity_sensor_id is not None
-        power, start, end = self.site_limit
-        await self.client.post_sensor_data(
-            self.site_capacity_sensor_id,
-            start=start,
-            duration=end - start,
-            values=[to_unit(power, self.sensor_unit, "power")],
-            unit=self.sensor_unit,
-            prior=self._now(),
-        )
-        self.site_limit_unrecorded = False
-        return True
+        posted = False
+        for direction in SITE_LIMIT_DIRECTIONS:
+            if direction not in self._unrecorded:
+                continue
+            sensor_id = self.site_capacity_sensor(direction)  # type: ignore[arg-type]
+            assert sensor_id is not None
+            power, start, end = self.site_limits[direction]
+            await self.client.post_sensor_data(
+                sensor_id,
+                start=start,
+                duration=end - start,
+                values=[to_unit(power, self.sensor_unit, "power")],
+                unit=self.sensor_unit,
+                prior=self._now(),
+            )
+            self._unrecorded.discard(direction)
+            posted = True
+        return posted
 
     # What the host asks of devices
 

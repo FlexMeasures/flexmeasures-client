@@ -277,12 +277,12 @@ async def test_site_limit_is_posted_and_announced(client):
     host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0, site_limit_horizon=timedelta(days=1))  # type: ignore[arg-type]
     seen = []
 
-    async def listener(power, start, end):
-        seen.append((power, start, end))
+    async def listener(power, start, end, direction):
+        seen.append((power, start, end, direction))
 
     host.on_site_limit(listener)
     await host.set_site_limit("6 kW", T0)
-    assert seen == [("6 kW", T0, T0 + timedelta(days=1))]
+    assert seen == [("6 kW", T0, T0 + timedelta(days=1), "consumption")]
     (post,) = client.posts
     assert post["sensor_id"] == 43
     assert post["values"] == [6.0]
@@ -307,7 +307,7 @@ async def test_meter_samples_and_site_limits_reach_listeners_when_flexmeasures_i
     async def on_meter(when, power):
         seen.append(("meter", power))
 
-    async def on_limit(power, start, end):
+    async def on_limit(power, start, end, direction):
         seen.append(("limit", power))
 
     host.on_meter(on_meter)
