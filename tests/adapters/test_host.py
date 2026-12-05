@@ -291,6 +291,48 @@ async def test_site_limit_is_posted_and_announced(client):
         await host.set_site_limit(6000, T0)  # type: ignore[arg-type]
 
 
+class UnreachableClient(StubClient):
+    """A client whose posts fail, as when FlexMeasures cannot be reached."""
+
+    async def post_sensor_data(self, sensor_id, **kwargs):
+        raise ConnectionError("FlexMeasures cannot be reached.")
+
+
+@pytest.mark.asyncio
+async def test_meter_samples_and_site_limits_reach_listeners_when_flexmeasures_is_unreachable():
+    """Local control must not wait for FlexMeasures: the listeners run, and the failure to record is raised after them."""
+    host = AdapterHost(UnreachableClient(), site_meter_sensor_id=42, site_capacity_sensor_id=43)  # type: ignore[arg-type]
+    seen = []
+
+    async def on_meter(when, power):
+        seen.append(("meter", power))
+
+    async def on_limit(power, start, end):
+        seen.append(("limit", power))
+
+    host.on_meter(on_meter)
+    host.on_site_limit(on_limit)
+    with pytest.raises(ConnectionError):
+        await host.observe_meter(T0, "4.2 kW")
+    with pytest.raises(ConnectionError):
+        await host.set_site_limit("6 kW", T0)
+    assert seen == [("meter", "4.2 kW"), ("limit", "6 kW")]
+
+
+@pytest.mark.asyncio
+async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
+    host = AdapterHost(client)  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    await host.post_measurement("ev-1", T0, "3 kW")
+    # An older sample arriving late does not replace a newer one.
+    await host.post_measurement("ev-1", T0 - timedelta(seconds=5), "1 kW")
+    assert host.last_measurements["ev-1"] == (T0, "3 kW")
+    host.client = UnreachableClient()  # type: ignore[assignment]
+    with pytest.raises(ConnectionError):
+        await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
+    assert host.last_measurements["ev-1"] == (T0 + timedelta(seconds=5), "4 kW")
+
+
 @pytest.mark.asyncio
 async def test_apply_validates_and_forwards(host):
     adapter = RecordingAdapter()

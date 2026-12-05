@@ -146,6 +146,8 @@ class AdapterHost:
         self._meter_listeners: list[MeterListener] = []
         self._site_limit_listeners: list[SiteLimitListener] = []
         self.last_meter: tuple[datetime, Quantity] | None = None
+        #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
+        self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
 
     # The adapter's lifetime
@@ -379,11 +381,16 @@ class AdapterHost:
     async def post_measurement(self, key: str, when: datetime, power: Quantity) -> None:
         """Record a device's measured power at one moment, as an instantaneous value believed at that moment.
 
+        It is kept in :attr:`last_measurements` first, for the control loop, so that a FlexMeasures that cannot be reached does not hide it.
+
         :raises KeyError: When no device by that key is registered.
         """
         handle = self._require_device(key)
         _require_aware(when, "when")
         value = to_unit(power, self.sensor_unit, "power")
+        previous = self.last_measurements.get(key)
+        if previous is None or previous[0] <= when:
+            self.last_measurements[key] = (when, power)
         await self.client.post_sensor_data(
             handle.sensors["measured power"],
             start=when,
@@ -469,22 +476,26 @@ class AdapterHost:
         """Take a sample of the site meter, which drives the control loop.
 
         It is recorded on ``site_meter_sensor_id`` (an instantaneous sensor) if one is set, and then passed to the listeners added with :meth:`on_meter`.
+        The listeners get the sample even when recording it fails, since local control must not wait for FlexMeasures;
+        the failure is raised after them.
         """
         _require_aware(when, "when")
         value = to_unit(power, self.sensor_unit, "power")
         self.last_meter = (when, power)
-        if self.site_meter_sensor_id is not None:
-            await self.client.post_sensor_data(
-                self.site_meter_sensor_id,
-                start=when,
-                duration=timedelta(0),
-                values=[value],
-                unit=self.sensor_unit,
-                prior=when,
-                await_ingestion=False,
-            )
-        for listener in list(self._meter_listeners):
-            await listener(when, power)
+        try:
+            if self.site_meter_sensor_id is not None:
+                await self.client.post_sensor_data(
+                    self.site_meter_sensor_id,
+                    start=when,
+                    duration=timedelta(0),
+                    values=[value],
+                    unit=self.sensor_unit,
+                    prior=when,
+                    await_ingestion=False,
+                )
+        finally:
+            for listener in list(self._meter_listeners):
+                await listener(when, power)
 
     async def set_site_limit(
         self, power: Quantity, start: datetime, end: datetime | None = None
@@ -492,6 +503,8 @@ class AdapterHost:
         """Set the site's grid limit from ``start`` until ``end``, or for ``site_limit_horizon`` when no end is given.
 
         It is recorded on ``site_capacity_sensor_id`` if one is set, and then passed to the listeners added with :meth:`on_site_limit`.
+        The listeners get the change even when recording it fails, so that devices are clipped locally whether FlexMeasures can be reached or not;
+        the failure is raised after them.
         Retriggering the schedule and clipping devices until it arrives is the control loop's part.
         """
         _require_aware(start, "start")
@@ -502,17 +515,19 @@ class AdapterHost:
             raise ValueError(f"end should be after start, but got {start} to {end}.")
         value = to_unit(power, self.sensor_unit, "power")
         self.site_limit = (power, start, end)
-        if self.site_capacity_sensor_id is not None:
-            await self.client.post_sensor_data(
-                self.site_capacity_sensor_id,
-                start=start,
-                duration=end - start,
-                values=[value],
-                unit=self.sensor_unit,
-                prior=self._now(),
-            )
-        for listener in list(self._site_limit_listeners):
-            await listener(power, start, end)
+        try:
+            if self.site_capacity_sensor_id is not None:
+                await self.client.post_sensor_data(
+                    self.site_capacity_sensor_id,
+                    start=start,
+                    duration=end - start,
+                    values=[value],
+                    unit=self.sensor_unit,
+                    prior=self._now(),
+                )
+        finally:
+            for listener in list(self._site_limit_listeners):
+                await listener(power, start, end)
 
     # What the host asks of devices
 
