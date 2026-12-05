@@ -81,6 +81,31 @@ async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_cli
 
 
 @pytest.mark.asyncio
+async def test_a_planner_seeds_the_schedule_each_trigger_gets(fm_fake, fm_client):
+    asset = fm_fake.add_asset("Battery")
+    sensor = fm_fake.add_sensor("power", asset["id"])
+    triggered = []
+
+    def planner(kind, id, payload):
+        triggered.append((kind, id))
+        fm_fake.seed_schedule(
+            sensor["id"], T0, timedelta(minutes=15), [float(len(triggered))]
+        )
+
+    fm_fake.planner = planner
+    for expected in (1000.0, 2000.0):
+        job = await fm_client.trigger_schedule(
+            asset_id=asset["id"],
+            start=T0,
+            duration="PT15M",
+            flex_model=[{"sensor": sensor["id"]}],
+        )
+        schedule = await fm_client.get_schedule(sensor["id"], job, unit="W")
+        assert schedule["values"] == [expected]
+    assert triggered == [("asset", asset["id"])] * 2
+
+
+@pytest.mark.asyncio
 async def test_fake_server_refuses_unauthenticated_requests():
     async with FakeFlexMeasures() as fm:
         client = fm.client(password="wrong")

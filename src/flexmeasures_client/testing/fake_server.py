@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -97,6 +97,9 @@ class FakeFlexMeasures:
     asset_types: Sequence[str] = DEFAULT_ASSET_TYPE_NAMES
     #: Whether the server is down: every request is answered with 503 Service Unavailable.
     offline: bool = False
+    #: Called with ``(kind, id, payload)`` on each scheduling trigger, before its job is made,
+    #: so that a test can seed the schedules that trigger gets, as a scheduler would compute them (see :meth:`seed_schedule`).
+    planner: Callable[[str, int, dict], None] | None = None
     assets: dict[int, dict] = field(default_factory=dict, init=False)
     sensors: dict[int, dict] = field(default_factory=dict, init=False)
     posts: list[SensorPost] = field(default_factory=list, init=False)
@@ -448,14 +451,20 @@ class FakeFlexMeasures:
 
     async def _trigger_asset(self, request: web.Request) -> web.Response:
         asset = self._lookup(self.assets, request, "asset")
-        self.triggers.append(("asset", asset["id"], await request.json()))
+        payload = await request.json()
+        self.triggers.append(("asset", asset["id"], payload))
+        if self.planner is not None:
+            self.planner("asset", asset["id"], payload)
         return web.json_response(
             {"schedule": self._new_job(), "message": "Request has been processed."}
         )
 
     async def _trigger_sensor(self, request: web.Request) -> web.Response:
         sensor = self._lookup(self.sensors, request, "sensor")
-        self.triggers.append(("sensor", sensor["id"], await request.json()))
+        payload = await request.json()
+        self.triggers.append(("sensor", sensor["id"], payload))
+        if self.planner is not None:
+            self.planner("sensor", sensor["id"], payload)
         return web.json_response(
             {"schedule": self._new_job(), "message": "Request has been processed."}
         )
