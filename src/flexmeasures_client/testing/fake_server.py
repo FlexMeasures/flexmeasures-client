@@ -275,6 +275,7 @@ class FakeFlexMeasures:
         app.router.add_post(f"{v3}/sensors", self._create_sensor)
         app.router.add_get(f"{v3}/sensors/{{id}}", self._get_sensor)
         app.router.add_post(f"{v3}/sensors/{{id}}/data", self._post_data)
+        app.router.add_get(f"{v3}/sensors/{{id}}/data", self._get_data)
         app.router.add_post(
             f"{v3}/sensors/{{id}}/schedules/trigger", self._trigger_sensor
         )
@@ -442,6 +443,43 @@ class FakeFlexMeasures:
         )
         return web.json_response(
             {"message": "Request has been processed.", "status": "PROCESSED"}
+        )
+
+    async def _get_data(self, request: web.Request) -> web.Response:
+        """Serve a sensor's data per slot: the value of the latest post covering the slot's start, or null."""
+        sensor = self._lookup(self.sensors, request, "sensor")
+        unit = request.query.get("unit", sensor["unit"])
+        if unit not in POWER_UNITS:
+            return web.json_response(
+                {"message": f"Unit {unit!r} is not a power unit."}, status=422
+            )
+        start = pd.Timestamp(request.query["start"]).to_pydatetime()
+        duration = pd.Timedelta(request.query["duration"]).to_pytimedelta()
+        resolution = pd.Timedelta(request.query["resolution"]).to_pytimedelta()
+        posts = self.posts_to(sensor["id"])
+        values: list[float | None] = []
+        moment = start
+        while moment < start + duration:
+            value = None
+            for post in posts:
+                if (
+                    not post.start
+                    <= moment
+                    < post.start + max(post.duration, timedelta(microseconds=1))
+                ):
+                    continue
+                step = post.duration / len(post.values)
+                index = int((moment - post.start) / step) if step else 0
+                value = post.values_in(unit)[index]
+            values.append(value)
+            moment += resolution
+        return web.json_response(
+            {
+                "values": values,
+                "start": start.isoformat(),
+                "duration": pd.Timedelta(duration).isoformat(),
+                "unit": unit,
+            }
         )
 
     def _new_job(self) -> str:
