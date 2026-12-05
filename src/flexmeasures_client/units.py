@@ -90,7 +90,8 @@ def as_quantity(number: float, unit: str) -> Quantity:
     """
     if unit not in _UNITS:
         raise ValueError(f"Unsupported unit {unit!r}; use one of {', '.join(_UNITS)}.")
-    return f"{float(number):.12g} {unit}"
+    # Adding zero turns a negative zero into zero, so that no "-0 W" is written.
+    return f"{float(number) + 0.0:.12g} {unit}"
 
 
 def is_power(value: object) -> bool:

@@ -44,6 +44,7 @@ def test_to_unit_refuses_wrong_quantities(value, unit, match):
 
 def test_as_quantity_round_trips():
     assert as_quantity(11, "kW") == "11 kW"
+    assert as_quantity(-0.0, "W") == "0 W"
     assert to_unit(as_quantity(1234567.25, "W"), "W") == 1234567.25
     with pytest.raises(ValueError):
         as_quantity(1, "A")
