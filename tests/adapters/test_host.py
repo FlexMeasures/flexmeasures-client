@@ -320,6 +320,22 @@ async def test_meter_samples_and_site_limits_reach_listeners_when_flexmeasures_i
 
 
 @pytest.mark.asyncio
+async def test_a_site_limit_that_could_not_be_recorded_is_recorded_later(client):
+    host = AdapterHost(UnreachableClient(), site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    with pytest.raises(ConnectionError):
+        await host.set_site_limit("6 kW", T0, T0 + timedelta(hours=1))
+    assert host.site_limit_unrecorded
+    host.client = client  # type: ignore[assignment]
+    assert await host.record_site_limit()
+    (post,) = client.posts
+    assert (post["sensor_id"], post["start"], post["values"]) == (43, T0, [6.0])
+    assert not host.site_limit_unrecorded
+    # Once recorded, it is not posted again.
+    assert not await host.record_site_limit()
+    assert len(client.posts) == 1
+
+
+@pytest.mark.asyncio
 async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     host = AdapterHost(client)  # type: ignore[arg-type]
     await host.start(RecordingAdapter())

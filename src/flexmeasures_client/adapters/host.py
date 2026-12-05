@@ -149,6 +149,8 @@ class AdapterHost:
         #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
+        #: Whether the latest grid limit still has to reach FlexMeasures, as recording it failed.
+        self.site_limit_unrecorded = False
 
     # The adapter's lifetime
 
@@ -513,21 +515,35 @@ class AdapterHost:
         _require_aware(end, "end")
         if end <= start:
             raise ValueError(f"end should be after start, but got {start} to {end}.")
-        value = to_unit(power, self.sensor_unit, "power")
+        to_unit(power, self.sensor_unit, "power")
         self.site_limit = (power, start, end)
+        self.site_limit_unrecorded = self.site_capacity_sensor_id is not None
         try:
-            if self.site_capacity_sensor_id is not None:
-                await self.client.post_sensor_data(
-                    self.site_capacity_sensor_id,
-                    start=start,
-                    duration=end - start,
-                    values=[value],
-                    unit=self.sensor_unit,
-                    prior=self._now(),
-                )
+            await self.record_site_limit()
         finally:
             for listener in list(self._site_limit_listeners):
                 await listener(power, start, end)
+
+    async def record_site_limit(self) -> bool:
+        """Post the latest grid limit to ``site_capacity_sensor_id``, unless it is recorded already; returns whether it was posted now.
+
+        A control loop calls this before each scheduling request, so that a limit set while FlexMeasures could not be reached is recorded once it can,
+        and the schedule takes it into account.
+        """
+        if not self.site_limit_unrecorded or self.site_limit is None:
+            return False
+        assert self.site_capacity_sensor_id is not None
+        power, start, end = self.site_limit
+        await self.client.post_sensor_data(
+            self.site_capacity_sensor_id,
+            start=start,
+            duration=end - start,
+            values=[to_unit(power, self.sensor_unit, "power")],
+            unit=self.sensor_unit,
+            prior=self._now(),
+        )
+        self.site_limit_unrecorded = False
+        return True
 
     # What the host asks of devices
 
