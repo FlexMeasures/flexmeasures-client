@@ -2,7 +2,7 @@
 
 An adapter connects one kind of device protocol to FlexMeasures.
 It talks to its devices, and to FlexMeasures only through the :class:`~flexmeasures_client.adapters.host.AdapterHost` it is started with.
-All powers are quantity strings with their unit, such as ``"11 kW"`` (see :mod:`flexmeasures_client.adapters.quantities`);
+All powers are quantity strings with their unit, such as ``"11 kW"`` (see :mod:`flexmeasures_client.units`);
 consumption is positive and production negative.
 """
 
@@ -14,7 +14,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
-from flexmeasures_client.adapters.quantities import Quantity, to_unit
+from flexmeasures_client.units import Quantity, to_unit
 
 if TYPE_CHECKING:
     from flexmeasures_client.adapters.host import AdapterHost

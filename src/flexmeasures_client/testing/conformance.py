@@ -29,8 +29,8 @@ import pytest_asyncio
 
 from flexmeasures_client.adapters.base import Adapter, Limit, check_safe_limit
 from flexmeasures_client.adapters.host import SENSOR_ROLES, AdapterHost
-from flexmeasures_client.adapters.quantities import as_quantity
 from flexmeasures_client.testing.fake_server import FakeFlexMeasures
+from flexmeasures_client.units import as_quantity
 
 __all__ = ["AdapterConformance", "eventually"]
 

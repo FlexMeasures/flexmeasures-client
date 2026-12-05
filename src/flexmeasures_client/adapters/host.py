@@ -25,12 +25,7 @@ from flexmeasures_client.adapters.base import (
     _require_aware,
     check_safe_limit,
 )
-from flexmeasures_client.adapters.quantities import (
-    POWER_UNITS,
-    Quantity,
-    as_quantity,
-    to_unit,
-)
+from flexmeasures_client.units import POWER_UNITS, Quantity, as_quantity, to_unit
 
 if TYPE_CHECKING:
     from flexmeasures_client.client import FlexMeasuresClient
