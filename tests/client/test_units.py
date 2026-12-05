@@ -108,3 +108,11 @@ def test_drift_gate_thresholds_take_any_energy_unit():
     ) == pytest.approx((0.5, 0.1, 0.05))
     with pytest.raises(ValueError, match="should be an energy"):
         DriftGate(threshold="0.5 kW")
+
+
+def test_units_live_in_their_own_module_and_reaction_reexports_them():
+    from flexmeasures_client import reaction, units
+
+    assert reaction.to_unit is units.to_unit
+    assert reaction.Quantity is units.Quantity
+    assert units.to_unit("1.4 kW", "W") == pytest.approx(1400.0)
