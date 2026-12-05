@@ -29,7 +29,7 @@ from flexmeasures_client.adapters.host import (
     SENSOR_ROLES,
     AdapterHost,
 )
-from flexmeasures_client.units import Quantity
+from flexmeasures_client.adapters.quantities import Quantity
 
 __all__ = [
     "Adapter",

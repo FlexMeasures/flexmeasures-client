@@ -12,8 +12,8 @@ from logging import getLogger
 from typing import TYPE_CHECKING, ClassVar
 
 from flexmeasures_client.adapters.base import DeviceInfo, Limit
+from flexmeasures_client.adapters.quantities import Quantity, as_quantity, to_unit
 from flexmeasures_client.exceptions import ContentTypeError
-from flexmeasures_client.units import Quantity, as_quantity, to_unit
 
 if TYPE_CHECKING:
     from flexmeasures_client.adapters.host import AdapterHost

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Union
 
-from flexmeasures_client.units import Quantity, as_quantity, to_unit
+from flexmeasures_client.adapters.quantities import Quantity, as_quantity, to_unit
 
 if TYPE_CHECKING:
     from flexmeasures_client.adapters.host import AdapterHost

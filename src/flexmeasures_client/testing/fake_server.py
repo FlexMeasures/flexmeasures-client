@@ -20,7 +20,7 @@ import pandas as pd
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from flexmeasures_client.units import POWER_UNITS, as_quantity, to_unit
+from flexmeasures_client.adapters.quantities import POWER_UNITS, as_quantity, to_unit
 
 __all__ = ["FakeFlexMeasures", "SensorPost", "DEFAULT_ASSET_TYPE_NAMES"]
 

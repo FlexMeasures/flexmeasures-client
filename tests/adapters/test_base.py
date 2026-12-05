@@ -102,7 +102,11 @@ def test_adapter_protocol_is_structural():
 def registered(monkeypatch):
     """Pretend installed packages register these entry points."""
     points = [
-        EntryPoint("mine", "flexmeasures_client.units:as_quantity", ENTRY_POINT_GROUP),
+        EntryPoint(
+            "mine",
+            "flexmeasures_client.adapters.quantities:as_quantity",
+            ENTRY_POINT_GROUP,
+        ),
         EntryPoint("twice", "package_a:Adapter", ENTRY_POINT_GROUP),
         EntryPoint("twice", "package_b:Adapter", ENTRY_POINT_GROUP),
     ]
@@ -119,7 +123,7 @@ def test_available_lists_unambiguous_adapters(registered):
 
 
 def test_load_imports_the_registered_object(registered):
-    from flexmeasures_client.units import as_quantity
+    from flexmeasures_client.adapters.quantities import as_quantity
 
     assert load("mine") is as_quantity
 
