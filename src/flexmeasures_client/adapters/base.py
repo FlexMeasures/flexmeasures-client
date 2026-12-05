@@ -28,6 +28,8 @@ __all__ = [
     "LimitReason",
     "CONTROLS",
     "LIMIT_REASONS",
+    "SafeLimit",
+    "check_safe_limit",
 ]
 
 Control = Literal["limits", "profile"]
@@ -37,6 +39,27 @@ CONTROLS: tuple[str, ...] = ("limits", "profile")
 LimitReason = Literal["plan", "react", "grid-limit", "failsafe"]
 """Why a limit was set: the schedule's plan, a live reaction to the meter, a change of the site's grid limit, or the failsafe when no fresh plan is there."""
 LIMIT_REASONS: tuple[str, ...] = ("plan", "react", "grid-limit", "failsafe")
+
+
+SafeLimit = tuple[Quantity, Quantity]
+"""The lowest and highest power a device may run at when no fresh plan is there, such as ``("0 W", "1.4 kW")``."""
+
+
+def check_safe_limit(value: object, name: str) -> SafeLimit:
+    """Return a safe limit as a ``(lower, upper)`` tuple of quantity strings, after checking it.
+
+    :raises TypeError:  When it is no pair, or a side is not a string with its unit.
+    :raises ValueError: When a side is not a power, or lower exceeds upper.
+    """
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise TypeError(
+            f"{name} should be a (lower, upper) pair of powers, such as ('0 W', '1.4 kW'), but got {value!r}."
+        )
+    lower = to_unit(value[0], "W", f"{name}[0]")
+    upper = to_unit(value[1], "W", f"{name}[1]")
+    if lower > upper:
+        raise ValueError(f"{name} should run from lower to upper, but got {value!r}.")
+    return (value[0], value[1])
 
 
 def _require_aware(moment: datetime, name: str) -> None:
@@ -56,7 +79,8 @@ class DeviceInfo:
                        named after the switching profiles of the reaction rules, and mapped to a FlexMeasures asset type by the host.
     :param capacity:   The lowest and highest power the device can run at, such as ``("0 W", "11 kW")``.
     :param control:    Whether the device is steered by power limits or follows a profile.
-    :param safe_limit: The highest power the device may consume when no fresh plan is there, overriding the adapter's ``safe_limit``.
+    :param safe_limit: The lowest and highest power the device may run at when no fresh plan is there, such as ``("0 W", "1.4 kW")``,
+                       overriding the adapter's ``safe_limit``.
     :param attributes: Further details of the device, kept in its asset's attributes.
     """
 
@@ -65,7 +89,7 @@ class DeviceInfo:
     kind: str
     capacity: tuple[Quantity, Quantity]
     control: Control = "limits"
-    safe_limit: Quantity | None = None
+    safe_limit: SafeLimit | None = None
     attributes: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -91,7 +115,11 @@ class DeviceInfo:
                 f"DeviceInfo.control should be one of {', '.join(CONTROLS)}, but got {self.control!r}."
             )
         if self.safe_limit is not None:
-            to_unit(self.safe_limit, "W", "DeviceInfo.safe_limit")
+            object.__setattr__(
+                self,
+                "safe_limit",
+                check_safe_limit(self.safe_limit, "DeviceInfo.safe_limit"),
+            )
         # A read-only copy, so that a frozen DeviceInfo stays as it was reported.
         object.__setattr__(self, "attributes", MappingProxyType(dict(self.attributes)))
 
@@ -185,12 +213,12 @@ class Adapter(Protocol):
     It never talks to FlexMeasures directly.
 
     :cvar name:       Name of the adapter, as registered under the ``flexmeasures_client.adapters`` entry-point group.
-    :ivar safe_limit: The highest power a device may consume when no fresh plan is there, such as ``"1.4 kW"``,
+    :ivar safe_limit: The lowest and highest power a device may run at when no fresh plan is there, such as ``("0 W", "1.4 kW")``,
                       unless the device's :attr:`DeviceInfo.safe_limit` says otherwise.
     """
 
     name: ClassVar[str]
-    safe_limit: Quantity
+    safe_limit: SafeLimit
 
     async def start(self, host: AdapterHost) -> None:
         """Open connections to the devices, and register the devices found with the host."""

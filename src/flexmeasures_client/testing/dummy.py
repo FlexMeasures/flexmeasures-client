@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, ClassVar
 
-from flexmeasures_client.adapters.base import DeviceInfo, Limit
+from flexmeasures_client.adapters.base import DeviceInfo, Limit, SafeLimit
 from flexmeasures_client.adapters.quantities import Quantity, as_quantity, to_unit
 from flexmeasures_client.exceptions import ContentTypeError
 
@@ -35,7 +35,7 @@ DEFAULT_DEVICES: tuple[DeviceInfo, ...] = (
         name="Dummy battery",
         kind="battery-inverter",
         capacity=("-5 kW", "5 kW"),
-        safe_limit="0 W",
+        safe_limit=("0 W", "0 W"),
     ),
 )
 """The devices a :class:`DummyAdapter` has unless it is given others."""
@@ -53,7 +53,7 @@ class DummyAdapter:
     """
 
     name: ClassVar[str] = "dummy"
-    safe_limit: Quantity = "1.4 kW"
+    safe_limit: SafeLimit = ("0 W", "1.4 kW")
 
     def __init__(
         self,

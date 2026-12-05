@@ -27,9 +27,9 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from flexmeasures_client.adapters.base import Adapter, Limit
+from flexmeasures_client.adapters.base import Adapter, Limit, check_safe_limit
 from flexmeasures_client.adapters.host import SENSOR_ROLES, AdapterHost
-from flexmeasures_client.adapters.quantities import as_quantity, to_unit
+from flexmeasures_client.adapters.quantities import as_quantity
 from flexmeasures_client.testing.fake_server import FakeFlexMeasures
 
 __all__ = ["AdapterConformance", "eventually"]
@@ -173,7 +173,7 @@ class AdapterConformance:
             adapter, Adapter
         ), "The adapter lacks start, apply, stop, name or safe_limit."
         assert isinstance(adapter.name, str) and adapter.name.strip()
-        to_unit(adapter.safe_limit, "W", "safe_limit")
+        check_safe_limit(adapter.safe_limit, "safe_limit")
 
     @pytest.mark.asyncio
     async def test_devices_are_registered_with_their_sensors(self, conformance_run):

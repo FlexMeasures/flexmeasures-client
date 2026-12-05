@@ -15,6 +15,7 @@ from flexmeasures_client.adapters.base import (
     DeviceInfo,
     Limit,
     LimitReason,
+    SafeLimit,
 )
 from flexmeasures_client.adapters.discovery import (
     ENTRY_POINT_GROUP,
@@ -41,6 +42,7 @@ __all__ = [
     "DeviceInfo",
     "Limit",
     "LimitReason",
+    "SafeLimit",
     "LIMIT_REASONS",
     "Quantity",
     "ENTRY_POINT_GROUP",

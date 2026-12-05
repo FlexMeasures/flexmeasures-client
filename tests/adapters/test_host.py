@@ -103,7 +103,7 @@ class StubClient:
 
 class RecordingAdapter:
     name = "recording"
-    safe_limit = "1.4 kW"
+    safe_limit = ("0 W", "1.4 kW")
 
     def __init__(self, devices=(EV,)):
         self.devices = devices
@@ -310,27 +310,52 @@ async def test_apply_validates_and_forwards(host):
 
 
 @pytest.mark.asyncio
-async def test_failsafe_limit_caps_consumption_within_capacity(host):
+async def test_failsafe_limit_is_the_safe_limit_within_capacity(host):
     await host.start(RecordingAdapter(devices=(EV, PV)))
     ev = host.failsafe_limit("ev-1", T0, T0 + timedelta(hours=1))
     assert ev.bounds("W") == (0.0, 1400.0)
     assert ev.reason == "failsafe"
-    # A PV system consumes nothing, so its safe limit leaves it free to produce.
+    # The adapter's safe limit, brought within a PV system's capacity, stops it producing.
     assert host.failsafe_limit("pv-1", T0, T0 + timedelta(hours=1)).bounds("W") == (
-        -5000.0,
         0.0,
+        0.0,
+    )
+    # A device's own safe limit overrides the adapter's, on both sides.
+    free_pv = DeviceInfo(
+        key="pv-2",
+        name="Free roof",
+        kind="curtailable-pv",
+        capacity=("-5 kW", "0 W"),
+        safe_limit=("-5 kW", "0 W"),
     )
     own = DeviceInfo(
         key="ev-2",
         name="Other",
         kind="ev-charger",
         capacity=("0 W", "11 kW"),
-        safe_limit="4.2 kW",
+        safe_limit=("1 kW", "4.2 kW"),
     )
-    await host.register_device(own)
-    assert host.failsafe_limit("ev-2", T0, T0 + timedelta(hours=1)).bounds("kW") == (
+    wide = DeviceInfo(
+        key="ev-3",
+        name="Wide",
+        kind="ev-charger",
+        capacity=("0 W", "11 kW"),
+        safe_limit=("-3 kW", "20 kW"),
+    )
+    for info in (free_pv, own, wide):
+        await host.register_device(info)
+    assert host.safe_limit("ev-2") == ("1 kW", "4.2 kW")
+    assert host.failsafe_limit("pv-2", T0, T0 + timedelta(hours=1)).bounds("W") == (
+        -5000.0,
         0.0,
+    )
+    assert host.failsafe_limit("ev-2", T0, T0 + timedelta(hours=1)).bounds("kW") == (
+        1.0,
         4.2,
+    )
+    assert host.failsafe_limit("ev-3", T0, T0 + timedelta(hours=1)).bounds("kW") == (
+        0.0,
+        11.0,
     )
 
 
@@ -351,8 +376,14 @@ async def test_start_and_stop(host):
     with pytest.raises(TypeError, match="needs a name"):
         await host.start(Nameless())
 
+    class SingleSafeLimit(RecordingAdapter):
+        safe_limit = "1.4 kW"  # type: ignore[assignment]
+
+    with pytest.raises(TypeError, match="pair of powers"):
+        await host.start(SingleSafeLimit())
+
     class BareSafeLimit(RecordingAdapter):
-        safe_limit = 1400  # type: ignore[assignment]
+        safe_limit = (0, 1400)  # type: ignore[assignment]
 
     with pytest.raises(TypeError, match="string with its unit"):
         await host.start(BareSafeLimit())

@@ -42,7 +42,9 @@ def test_device_info_takes_quantities():
         (dict(capacity=("0 kWh", "1 kWh")), ValueError, "should be a power"),
         (dict(key=""), ValueError, "non-empty"),
         (dict(control="setpoint"), ValueError, "limits, profile"),
-        (dict(safe_limit=1400), TypeError, "string with its unit"),
+        (dict(safe_limit="1.4 kW"), TypeError, "pair of powers"),
+        (dict(safe_limit=(0, 1400)), TypeError, "string with its unit"),
+        (dict(safe_limit=("2 kW", "1 kW")), ValueError, "from lower to upper"),
     ],
 )
 def test_device_info_refuses(changes, error, match):
@@ -77,7 +79,7 @@ def test_limit_is_checked():
 def test_adapter_protocol_is_structural():
     class Minimal:
         name = "minimal"
-        safe_limit = "1 kW"
+        safe_limit = ("0 W", "1 kW")
 
         async def start(self, host):
             pass

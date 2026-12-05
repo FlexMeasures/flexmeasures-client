@@ -19,7 +19,9 @@ from flexmeasures_client.adapters.base import (
     DeviceHandle,
     DeviceInfo,
     Limit,
+    SafeLimit,
     _require_aware,
+    check_safe_limit,
 )
 from flexmeasures_client.adapters.quantities import (
     POWER_UNITS,
@@ -171,7 +173,7 @@ class AdapterHost:
         name = getattr(adapter, "name", None)
         if not isinstance(name, str) or not name:
             raise TypeError(f"An adapter needs a name, but {adapter!r} has {name!r}.")
-        to_unit(getattr(adapter, "safe_limit", None), "W", f"{name}.safe_limit")  # type: ignore[arg-type]
+        check_safe_limit(getattr(adapter, "safe_limit", None), f"{name}.safe_limit")
         self._adapter = adapter
         try:
             await adapter.start(self)
@@ -537,28 +539,29 @@ class AdapterHost:
                 )
         await adapter.apply(key, limits)
 
-    def safe_limit(self, key: str) -> Quantity:
-        """Return the device's safe limit: its own, or else its adapter's."""
+    def safe_limit(self, key: str) -> SafeLimit:
+        """Return the device's safe limit, as a ``(lower, upper)`` pair: its own, or else its adapter's."""
         handle = self._require_device(key)
         if handle.info.safe_limit is not None:
             return handle.info.safe_limit
-        return self._require_adapter().safe_limit
+        return check_safe_limit(self._require_adapter().safe_limit, "safe_limit")
 
     def failsafe_limit(self, key: str, start: datetime, end: datetime) -> Limit:
         """Return the limit a device falls back on when no fresh plan is there.
 
-        Consumption is capped at the device's safe limit, within its capacity; production is left free down to its capacity.
+        It is the device's safe limit, each side brought within the device's capacity.
 
         :raises KeyError: When no device by that key is registered.
         """
         handle = self._require_device(key)
         low, high = handle.info.capacity_in("W")
-        safe = to_unit(self.safe_limit(key), "W", "safe_limit")
-        upper = min(max(safe, low), high)
+        safe_lower, safe_upper = self.safe_limit(key)
+        lower = min(max(to_unit(safe_lower, "W", "safe_limit[0]"), low), high)
+        upper = min(max(to_unit(safe_upper, "W", "safe_limit[1]"), low), high)
         return Limit(
             start=start,
             end=end,
-            lower=as_quantity(low, "W"),
+            lower=as_quantity(lower, "W"),
             upper=as_quantity(upper, "W"),
             reason="failsafe",
         )
