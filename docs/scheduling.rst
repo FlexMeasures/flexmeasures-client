@@ -414,6 +414,10 @@ which is that deviation, plus the departures from plan of the devices outside th
 plus the departures of the devices before it in the chain.
 :func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not they react in the slot.
 A flexible device without ``react`` belongs in none of these, nor in the power subtracted from the meter: its plan is part of the reference already.
+So the controller needs to know every device that set ``react``, and their order, which the flex-model it sent says.
+Where ``react`` is set in a flex-model stored on the server instead, those devices are the sensors in the finished job's ``outputs`` (as ``wait_for_job`` returns it) whose schedule comes with a ``reaction`` array,
+in the order of the stored flex-model.
+A controller that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
 .. code-block:: python
 
