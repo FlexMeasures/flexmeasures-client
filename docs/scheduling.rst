@@ -414,6 +414,19 @@ which is that deviation, plus the departures from plan of the devices outside th
 plus the departures of the devices before it in the chain.
 :func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not they react in the slot.
 A flexible device without ``react`` belongs in none of these, nor in the power subtracted from the meter: its plan is part of the reference already.
+Which devices got reaction rules, and in which order they react, the finished scheduling job says,
+also for devices whose ``react`` was set in a flex-model stored on the server rather than in the trigger:
+
+.. code-block:: python
+
+    from flexmeasures_client.reaction import reaction_sensors
+
+    schedule_id = await client.trigger_schedule(asset_id=1, start=..., duration="PT12H", flex_model=[...])
+    job = await client.wait_for_job(schedule_id)
+    reacting = reaction_sensors(job)  # e.g. [8, 5]: their power sensors, in the order in which they react
+
+Fetch each one's schedule and rules with ``get_schedule``.
+A controller that cannot measure one of them, or knows no plan for it, cannot compute the deviation, and should follow the plan.
 
 .. code-block:: python
 

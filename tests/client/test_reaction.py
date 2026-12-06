@@ -16,6 +16,7 @@ from flexmeasures_client.reaction import (
     excess,
     parse_reaction,
     react,
+    reaction_sensors,
     residuals,
     unabsorbed,
 )
@@ -392,6 +393,15 @@ def test_a_departure_beyond_the_setpoint_goes_to_every_other_device_in_the_chain
     assert residuals(0.0, chain, plans, realized, setpoints=setpoints) == (
         pytest.approx({"battery": 0.0, "pv": 0.5})
     )
+
+
+def test_reaction_sensors_are_read_from_the_finished_job():
+    job = {"status": "FINISHED", "result": {"outputs": [], "reaction-sensors": [7, 3]}}
+    assert reaction_sensors(job) == [7, 3]
+    assert reaction_sensors({"status": "FINISHED", "result": {"outputs": []}}) is None
+    assert reaction_sensors({"status": "STARTED", "result": None}) is None
+    with pytest.raises(InvalidReactionError, match="list of sensor IDs"):
+        reaction_sensors({"result": {"reaction-sensors": ["7"]}})
 
 
 def test_residuals_without_departures_equal_the_deviation():
