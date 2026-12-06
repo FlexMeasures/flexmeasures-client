@@ -51,7 +51,6 @@ __all__ = [
     "excess",
     "unabsorbed",
     "residuals",
-    "reaction_sensors",
     "convert_reaction_units",
     "ExitGate",
     "DriftGate",
@@ -563,35 +562,6 @@ def residuals(
         result[device] = deviation + outside + before + others_beyond
         before += commanded[device]
     return result
-
-
-def reaction_sensors(job: Mapping) -> list[int] | None:
-    """Return the power sensors of the devices that got reaction rules, in the order in which they react in series, from a finished scheduling job.
-
-    Pure and stateless.
-    ``job`` is the job's status as :meth:`FlexMeasuresClient.wait_for_job <flexmeasures_client.client.FlexMeasuresClient.wait_for_job>` returns it,
-    whose ``result`` lists them under ``reaction-sensors``.
-    These are the devices whose power to subtract from the meter, and whose plans and realized powers to pass to :func:`residuals`,
-    also devices whose ``react`` was set in a flex-model stored on the server rather than in the trigger.
-    A controller that cannot measure, or knows no plan for, one of them cannot compute the deviation, and should follow the plan.
-
-    :param job:      The finished job's status.
-    :returns:        The sensor IDs in series order, or ``None`` where the job lists none: no device set ``react``, or the server predates the field.
-    :raises InvalidReactionError: When the list is not a list of sensor IDs.
-    """
-    result = job.get("result")
-    if not isinstance(result, Mapping):
-        return None
-    sensors = result.get("reaction-sensors")
-    if sensors is None:
-        return None
-    if not isinstance(sensors, list) or not all(
-        isinstance(sensor, int) and not isinstance(sensor, bool) for sensor in sensors
-    ):
-        raise InvalidReactionError(
-            f"reaction-sensors should be a list of sensor IDs, but got {sensors!r}."
-        )
-    return list(sensors)
 
 
 def convert_reaction_units(
