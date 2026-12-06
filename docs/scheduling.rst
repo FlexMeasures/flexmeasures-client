@@ -258,18 +258,24 @@ in the same unit as the values:
         "duration": "P1D",
         "unit": "kW",
         "values": [4.4, ...],
-        "reaction": [{"reference": -0.4, "react": 1, "band": [[1.4, 7.4]]}, ...],
+        "reaction": [{"reference": -0.4, "react": 1, "band": [[1.4, 7.4]], "headroom": [0, 12.6]}, ...],
     }
 
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually the forecast of everything behind the meter that is not a reacting device,
 and where the operation modes make the plan miss the kink, the balance point itself (see the worked example below).
-``react`` is the share of the deviation from that balance point the device absorbs: 0 (follow the plan) or 1 (absorb it one to one) in this version,
+``react`` is the share of the excess (the part of the deviation from that balance point outside the headroom) the device absorbs: 0 (follow the plan) or 1 (absorb it one to one) in this version,
 with the shares in between reserved for a later version.
 ``band`` lists the power ranges within which deviating keeps the device's own constraints satisfiable:
 its power capacity, its operation modes (see below) and the state of charge it must still reach.
 Every side of a range is a number, because the planner always knows the device's power capacity.
+``headroom`` is the range ``[low, high]`` of deviations the device lets pass, with ``low`` at most 0 and ``high`` at least 0:
+on the price kink it is ``[0, 0]``, so the device absorbs every deviation,
+and off the kink it is 0 towards the kink and, away from it, the distance from the planned connection power to the nearest site capacity,
+so the device lets a deviation pass until it would cross that capacity, and absorbs only what lies beyond it.
+A side is ``null`` where the device never reacts that way; the client reads it as infinite.
+A rule served without a headroom, by a server from before it, gets ``[0, 0]``, which is what such a server meant.
 A schedule served without rules has no ``reaction`` key and reads exactly as before.
-When ``get_schedule`` converts the unit itself (for servers older than v0.32.0), it converts the rules along with the values.
+When ``get_schedule`` converts the unit itself (for servers older than v0.32.0), it converts the rules along with the values, headroom included.
 
 A single reacting device
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -296,7 +302,8 @@ which the sections below introduce in turn:
     deviation = (meter_power - charger_power) - plan.rules[slot].reference
     setpoint = plan.react_at(now, residual=deviation)
 
-The setpoint is ``clip(p - react * deviation, band)``, with ``p`` the slot's schedule value.
+The setpoint is ``clip(p - react * excess, band)``, with ``p`` the slot's schedule value
+and ``excess = deviation - clip(deviation, low, high)`` the part of the deviation outside the headroom (:func:`flexmeasures_client.reaction.excess`).
 When the house behaves as forecast and the plan sits on its balance point, the deviation is zero and the setpoint is the plan.
 
 Devices with operation modes
@@ -407,6 +414,12 @@ plus the departures of the devices before it in the chain.
     # given == {"battery": -3.0, "charger": 0.0}: the battery took the whole deviation
 
 Each device then evaluates its own rule with the residual it is given, in place of the deviation.
+The headroom is a distance at the connection, so it is the same for each device in the chain, and each applies it to the residual it is given:
+the first absorbs the excess beyond the headroom, and the next is given the deviation minus what the first moved,
+which lies beyond the headroom only by what the first could not absorb.
+So together the chain absorbs what would cross the site capacity, as far as their bands allow.
+What the last device leaves of its excess, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate:
+a deviation the headroom lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
@@ -515,7 +528,8 @@ Retriggering after absorbing
 
 The exit gate only sees what went past the band; what a device absorbs inside its band never reaches it.
 Yet absorbing moves the device's state of charge away from the plan, and nothing in the rules gives it back:
-off the price kink the band is one-sided, so the drift even accumulates in one direction.
+off the price kink the device absorbs deviations towards the kink only, so the drift even accumulates in one direction.
+A deviation the headroom lets pass costs the device nothing, so it causes no drift.
 The rule is therefore: a controller that follows the rules retriggers after absorbing,
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 
