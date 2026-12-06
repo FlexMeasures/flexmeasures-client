@@ -394,6 +394,40 @@ def test_a_departure_beyond_the_setpoint_goes_to_every_other_device_in_the_chain
     )
 
 
+@pytest.mark.parametrize("chain", [["battery", "pv"], ["pv"]], ids=["chain", "alone"])
+def test_a_shortfall_beyond_the_setpoint_settles_without_swinging(chain):
+    """A PV planned at -3 kW gets only 2 kW of sun, sample after sample, with the house as forecast.
+
+    With a battery before it, the battery covers the 1 kW shortfall and the PV keeps its setpoint: no swing between the two.
+    Alone, the PV keeps its setpoint too, rather than raising its cap to chase sun it does not get.
+    Each sample, every device reacts to the setpoints and realized powers of the sample before.
+    """
+    rules = {
+        "battery": ReactionRule(reference=0.0, react=1, band=[(-5.0, 5.0)]),
+        "pv": ReactionRule(reference=0.0, react=1, band=[(-5.0, 0.0)]),
+    }
+    plans = {"battery": 0.0, "pv": -3.0}
+    plans = {device: plans[device] for device in chain}
+    setpoints = dict(plans)
+    realized = dict(plans)
+    history = []
+    for _ in range(8):
+        given = residuals(0.0, chain, plans, realized, setpoints=setpoints)
+        setpoints = {
+            device: react(rules[device], plans[device], given[device])
+            for device in chain
+        }
+        realized = {
+            device: (
+                max(setpoints[device], -2.0) if device == "pv" else setpoints[device]
+            )
+            for device in chain
+        }
+        history.append(tuple(setpoints[device] for device in chain))
+    expected = (-1.0, -3.0) if len(chain) == 2 else (-3.0,)
+    assert history[1:] == [pytest.approx(expected)] * 7
+
+
 def test_residuals_without_departures_equal_the_deviation():
     plans = {"a": 1.0, "b": 2.0}
     assert residuals(0.3, ["a", "b"], plans, dict(plans)) == {"a": 0.3, "b": 0.3}

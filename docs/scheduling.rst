@@ -434,6 +434,8 @@ A controller that cannot measure one of them, or knows no plan for it, cannot co
 
 Pass the setpoints last commanded as well, as ``setpoints={...}``: a device's departure beyond its setpoint, such as a curtailed PV that gets less sun than its setpoint allows,
 or an EV that stops charging early, is then handed to every other device in the chain, also to those before it, as it is a deviation rather than that device's reaction.
+The device itself reacts neither to its own departure, which it cannot make up for, nor to the devices before it making up for it,
+so a battery covering a PV's shortfall does not make the PV curtail against that cover.
 Without them, a device's whole departure counts as its reaction, which only the devices after it are handed.
 Each device then evaluates its own rule with the residual it is given, in place of the deviation.
 The headroom is a distance at the connection, so it is the same for each device in the chain, and each applies it to the residual it is given:

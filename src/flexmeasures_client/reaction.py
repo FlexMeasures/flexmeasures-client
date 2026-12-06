@@ -521,7 +521,8 @@ def residuals(
     The residual for device ``i`` is the deviation at the meter plus every departure from plan the chain did not cause,
     plus the departures of the devices before ``i`` in the chain:
 
-        r_i = Δ + Σ_{j outside the chain}(d_j − p_j) + Σ_{j before i}(d_j − p_j) + Σ_{j after i}(d_j − s_j)
+        x_i = Δ + Σ_{j outside the chain}(d_j − p_j) + Σ_{j before i}(d_j − p_j) + Σ_{j after i}(d_j − s_j)
+        r_i = the value closest to zero between x_i and x_i + (d_i − s_i)
 
     The chain is the devices with a nonzero react share for the slot, in the order in which they react;
     pass only those, as a device with react 0 sits outside the chain for the slot.
@@ -529,7 +530,11 @@ def residuals(
     and by what it does beyond that, such as a curtailed PV that gets less sun than its setpoint allows, or an EV that stops charging early.
     Only the commanded move is the device's reaction, which the devices after it build on;
     what it does beyond its setpoint is a deviation like any other, handed to every other device in the chain, also to those before it.
-    A device is not handed its own departure beyond its setpoint, which it could not make up for itself.
+    A device does not react to its own departure beyond its setpoint, which it could not make up for itself,
+    nor to the moves of the devices before it that make up for that departure:
+    of its residual with and without its own departure, it is given the one closer to zero, or 0 where they lie on either side of it.
+    So a battery that covers a PV's shortfall, with the PV after it, does not make the PV curtail against that cover,
+    and a PV alone does not raise its setpoint without end to chase sun it does not get.
     Without ``setpoints``, each device's realized power counts as its setpoint, so its whole departure is its reaction.
     The headroom does not enter here: it is a distance at the connection, the same for every device in the chain,
     so each device applies it to the residual it is given (see :func:`react`).
@@ -559,7 +564,10 @@ def residuals(
     before = 0.0
     for device in chain:
         others_beyond = sum(beyond[other] for other in chain if other != device)
-        result[device] = deviation + outside + before + others_beyond
+        without_own = deviation + outside + before + others_beyond
+        with_own = without_own + beyond[device]
+        low, high = min(without_own, with_own), max(without_own, with_own)
+        result[device] = 0.0 if low <= 0 <= high else (low if low > 0 else high)
         before += commanded[device]
     return result
 
