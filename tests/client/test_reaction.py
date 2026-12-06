@@ -479,6 +479,28 @@ def test_unabsorbed_without_a_headroom_is_the_residual_plus_the_move():
     assert unabsorbed(follows, 1.0, 0.7, 1.0) == pytest.approx(0.7)
 
 
+def test_an_overshoot_into_a_mode_leaves_nothing_for_the_exit_gate():
+    """An idle charger (modes: idle, or 1.4 to 7.4 kW) that its mode policy switched to charging, asked to take up 0.5 kW of surplus, charges at 1.4 kW.
+
+    It moves 0.9 kW further than asked; that is not left over in the excess's direction, so the exit gate gets 0, not the opposite sign.
+    Asked for 2 kW, it takes all of it, and asked for 9 kW, it leaves what lies past its 7.4 kW edge.
+    """
+    charger = ReactionRule(
+        reference=0.0, react=1, band=[(0.0, 0.0), (1.4, 7.4)], headroom=(-0.2, 0.0)
+    )
+    setpoint = react(charger, 0.0, -0.7, current=(1.4, 7.4))
+    assert setpoint == pytest.approx(1.4)
+    assert unabsorbed(charger, 0.0, -0.7, setpoint) == 0.0
+    assert unabsorbed(charger, 0.0, -2.2, react(charger, 0.0, -2.2)) == pytest.approx(
+        0.0
+    )
+    assert unabsorbed(charger, 0.0, -9.2, react(charger, 0.0, -9.2)) == pytest.approx(
+        -1.6
+    )
+    # Nothing asked, nothing left over, even where the device sits away from its plan.
+    assert unabsorbed(charger, 0.0, -0.1, 1.4) == 0.0
+
+
 @pytest.mark.parametrize(
     "deviation, expected_setpoints, expected_connection_change",
     [

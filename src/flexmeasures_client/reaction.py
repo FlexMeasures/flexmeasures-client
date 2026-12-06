@@ -485,7 +485,11 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     Pure and stateless.
     This is what is left past the band, to feed to the :class:`ExitGate`.
     A residual the headroom lets pass is not left over: the rule never asked the device to absorb it.
-    With a headroom of ``(0, 0)`` it is the residual plus what the setpoint moved away from the plan, as before the headroom existed.
+    With a headroom of ``(0, 0)`` it is the residual plus what the setpoint moved away from the plan.
+    Only what is left in the direction of the excess counts, so the result is 0 or has the excess's sign.
+    A device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
+    leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away,
+    and whether to switch modes for it is up to the controller's mode policy (see :class:`ModePolicy`).
     The next device in the chain is still given the whole residual minus what this device moved (see :func:`residuals`),
     since the headroom is a distance at the connection that each device applies to the residual it is given.
 
@@ -495,7 +499,13 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
     :returns:        The excess the device left, in the rule's unit.
     """
-    return rule.excess(residual) + (setpoint - p)
+    excess_part = rule.excess(residual)
+    left = excess_part + (setpoint - p)
+    if excess_part > 0:
+        return max(left, 0.0)
+    if excess_part < 0:
+        return min(left, 0.0)
+    return 0.0
 
 
 def residuals(
