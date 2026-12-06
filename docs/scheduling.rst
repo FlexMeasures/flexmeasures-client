@@ -428,6 +428,9 @@ A flexible device without ``react`` belongs in none of these, nor in the power s
     )
     # given == {"battery": -3.0, "charger": 0.0}: the battery took the whole deviation
 
+Pass the setpoints last commanded as well, as ``setpoints={...}``: a device's departure beyond its setpoint, such as a curtailed PV that gets less sun than its setpoint allows,
+or an EV that stops charging early, is then handed to every other device in the chain, also to those before it, as it is a deviation rather than that device's reaction.
+Without them, a device's whole departure counts as its reaction, which only the devices after it are handed.
 Each device then evaluates its own rule with the residual it is given, in place of the deviation.
 The headroom is a distance at the connection, so it is the same for each device in the chain, and each applies it to the residual it is given:
 the first absorbs the excess beyond the headroom, and the next is given the deviation minus what the first moved,
