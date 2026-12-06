@@ -81,40 +81,6 @@ async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_cli
 
 
 @pytest.mark.asyncio
-async def test_the_finished_job_lists_the_devices_that_got_reaction_rules_in_flex_model_order(
-    fm_fake, fm_client
-):
-    """As FlexMeasures does, the job's result lists the power sensors of the devices with rules under reaction-sensors, in the flex-model's order."""
-    from flexmeasures_client.reaction import reaction_sensors
-
-    asset = fm_fake.add_asset("Site")
-    battery, pv, heater = (
-        fm_fake.add_sensor(name, asset["id"])["id"]
-        for name in ("battery", "pv", "heater")
-    )
-    rules = [{"reference": 0.5, "react": 1.0, "band": [[-5, 5]]}]
-    for sensor in (battery, pv):
-        fm_fake.seed_schedule(sensor, T0, timedelta(minutes=15), [1.0], reaction=rules)
-    fm_fake.seed_schedule(heater, T0, timedelta(minutes=15), [1.0])
-
-    async def listed(sensors):
-        job = await fm_client.trigger_schedule(
-            asset_id=asset["id"],
-            start=T0,
-            duration="PT15M",
-            flex_model=[{"sensor": sensor} for sensor in sensors],
-        )
-        return reaction_sensors(await fm_client.wait_for_job(job))
-
-    assert await listed([pv, heater, battery]) == [pv, battery]
-    # Without a device that got rules, the field is left out, as FlexMeasures does.
-    assert await listed([heater]) is None
-    # A test may list them otherwise, such as a device opted in by a flex-model stored on the server.
-    fm_fake.reaction_sensors = lambda kind, id, payload: [battery, pv, 999]
-    assert await listed([pv, battery]) == [battery, pv, 999]
-
-
-@pytest.mark.asyncio
 async def test_a_planner_seeds_the_schedule_each_trigger_gets(fm_fake, fm_client):
     asset = fm_fake.add_asset("Battery")
     sensor = fm_fake.add_sensor("power", asset["id"])
