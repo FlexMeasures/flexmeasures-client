@@ -515,7 +515,7 @@ and measures the settle times they rest on.
 The gate sees what the rule and the mode policy left over: a deviation the device will not follow into another mode shows up here as a residual.
 Next to the gate, :class:`flexmeasures_client.reaction.Smoother` takes the noise out of the per-sample deviation before it reaches the rule:
 a median over a few samples kills one-second spikes and a mean over a window of a few seconds takes out the jitter of a meter and a charger polled at different moments,
-at the price of about half a window of lag. Smooth the deviation and feed the smoothed residual to the gate; never smooth a fuse guard. The timings in the picture are placeholders, except the scheduling round trip,
+at the price of about half a window of lag. Smooth the deviation and feed the smoothed residual to the gate; never smooth the controller's own load balancing, which these rules do not replace. The timings in the picture are placeholders, except the scheduling round trip,
 which takes 20 to 30 seconds in practice.
 
 Fresh forecasts before a trigger

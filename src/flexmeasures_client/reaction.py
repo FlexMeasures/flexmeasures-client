@@ -867,7 +867,7 @@ class Smoother:
 
     Smooth the deviation, computed per sample against the slot's reference, and feed the smoothed
     residual to the :class:`ExitGate`. Do not smooth what is about timing rather than noise:
-    a fuse guard must act within one sample, and the hand-over between commanded and realized
+    the controller's own load balancing, which these rules do not replace, must act within one sample, and the hand-over between commanded and realized
     device power must not be delayed.
 
     :param window:         The length of the mean, as a duration; samples older than this are dropped.
