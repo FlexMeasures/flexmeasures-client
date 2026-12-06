@@ -5,7 +5,7 @@ fetches the schedule, parses its ``reaction`` array and walks the day sample by 
 the way a home controller's loop does, with the real pieces of ``flexmeasures_client.reaction``:
 the deviation at the meter (what its uncontrolled part shows against the reference) goes through the :class:`Smoother`, the rule gives the setpoint,
 rounded to the device's operation modes by the :class:`ModePolicy` (which holds the plan's mode unless ``--mode-dwell`` lets it switch),
-what the device could not absorb is the residual, and the :class:`ExitGate` says when a retrigger is due.
+what the device could not absorb of the part of the deviation beyond the rule's headroom is the residual, and the :class:`ExitGate` says when a retrigger is due.
 The :class:`DriftGate` watches what the device absorbed inside its band, the commanded setpoint against the plan,
 and says when that has moved it far enough from its plan (``--drift``), or, with ``--drift-lead``, when a target given with ``--target-at`` is near;
 a target that falls due within a window is given with ``--target-window START/END``, and ``--drift-in-window`` holds the drift to a tighter threshold inside it.
@@ -85,6 +85,7 @@ from flexmeasures_client.reaction import (
     react,
     switching_profile,
     to_unit,
+    unabsorbed,
 )
 
 NO_RULES = 2
@@ -603,7 +604,7 @@ LOG_COLUMNS = [
 class Loop:
     """The local loop of one device, fed one sample at a time: smoother, rule, mode policy, exit gate and drift gate.
 
-    With one reacting device, the residual is the deviation plus what the setpoint moved away from the plan.
+    With one reacting device, the residual is the deviation's excess beyond the headroom plus what the setpoint moved away from the plan (see :func:`unabsorbed`).
     The mode policy starts every slot in the mode that contains the plan and rounds the rule's answer relative to it.
     The drift gate sees the commanded setpoint as the realised power and the plan value as the planned power, both in kW.
     A retrigger, from whichever gate fires first, is printed with its reason, and both gates are told a request went out;
@@ -723,7 +724,7 @@ class Loop:
             self.policy.start_slot(p, rule.band)
             self._slot_index = index
         deviation = self.smoother.update(when, raw)
-        raw_setpoint = p if rule.react == 0 else p - rule.react * deviation
+        raw_setpoint = p if rule.react == 0 else p - rule.react * rule.excess(deviation)
         setpoint = p if rule.react == 0 else self.policy.observe(when, raw_setpoint)
         if (
             rule.band
@@ -734,7 +735,7 @@ class Loop:
             result.problems.append(
                 f"slot {index}: setpoint {setpoint} is outside the band"
             )
-        residual = deviation + (setpoint - p)
+        residual = unabsorbed(rule, p, deviation, setpoint)
         outside = abs(residual) > knobs.tolerance
         current = self._current
         if outside:
@@ -846,9 +847,10 @@ def print_slots(schedule: ReactionSchedule, result: Walk) -> None:
     for index, (slot_start, p, rule) in enumerate(schedule):
         assert rule is not None
         band = ", ".join(f"[{low:g}, {high:g}]" for low, high in rule.band)
+        headroom = "[{:g}, {:g}]".format(*rule.headroom)
         print(
             f"{slot_start.isoformat():<25} {p:>8.3f} {rule.reference:>10.3f} {rule.react:>5.2g}"
-            f" {_number(result.slot_deviation[index], 9)} {_number(result.slot_setpoint[index], 9)}  {band}"
+            f" {_number(result.slot_deviation[index], 9)} {_number(result.slot_setpoint[index], 9)}  {band}  headroom {headroom}"
         )
 
 

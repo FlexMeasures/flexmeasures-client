@@ -299,6 +299,41 @@ def test_a_higher_min_energy_suppresses_the_retrigger(tmp_path):
     assert len(raised.exits) == len(at_default.exits) == 2
 
 
+@pytest.mark.parametrize(
+    "headroom, exits, retriggers, setpoint",
+    [
+        # The second rise falls in a slot with react 0, an exit in every case (see recorded_series).
+        # Without a headroom the first slot absorbs 3 kW of the 5 kW rise and leaves 2 kW past its band.
+        (None, 2, 1, 1.4),
+        # A headroom of 6 kW above lets the 5 kW rise pass: the plan stays, nothing is left past the band.
+        ([0, 6], 1, 0, 4.4),
+        # A headroom of 4 kW above lets 4 kW pass and absorbs the 1 kW beyond it, within the band.
+        ([0, 4], 1, 0, 3.4),
+        # A headroom of 1 kW above leaves 4 kW to absorb, 1 kW more than the band allows.
+        ([0, 1], 2, 0, 1.4),
+    ],
+)
+def test_a_deviation_the_headroom_lets_pass_is_no_band_exit(
+    tmp_path, headroom, exits, retriggers, setpoint
+):
+    """The loop absorbs only the deviation beyond the headroom, and feeds the exit gate only what it could not absorb of that."""
+    served = served_schedule(with_rules=True)
+    if headroom is not None:
+        served["reaction"][0]["headroom"] = headroom
+    schedule = ReactionSchedule.from_schedule(served)
+    samples = example.samples_from_csv(
+        write_csv(tmp_path / "surprise.csv", recorded_series()), "kW", "kW"
+    )
+    knobs = example.Knobs()
+    result = example.walk(schedule, samples, knobs)
+    assert len(result.exits) == exits
+    assert len(result.retriggers) == retriggers
+    loop = example.Loop(schedule, knobs)
+    for when, value in every(10, 0, 300, 5.0):
+        loop.feed(when, value)
+    assert loop.result.slot_setpoint[0] == pytest.approx(setpoint)
+
+
 def test_the_window_smooths_a_one_sample_spike_away(tmp_path):
     """A 4 kW spike for one second pushes the setpoint past the band unsmoothed; a long window spreads it thin enough to absorb."""
     schedule = ReactionSchedule.from_schedule(served_schedule(with_rules=True))
