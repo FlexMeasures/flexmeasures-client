@@ -269,9 +269,10 @@ with the shares in between reserved for a later version.
 its power capacity, its operation modes (see below) and the state of charge it must still reach.
 Every side of a range is a number, because the planner always knows the device's power capacity.
 ``headroom`` is the range ``[low, high]`` of deviations the device lets pass, with ``low`` at most 0 and ``high`` at least 0:
-on the price kink it is ``[0, 0]``, so the device absorbs every deviation,
-and off the kink it is 0 towards the kink and, away from it, the distance from the planned connection power to the nearest site capacity,
-so the device lets a deviation pass until it would cross that capacity, and absorbs only what lies beyond it.
+on a kink (the price kink, or a site capacity that binds) it is ``[0, 0]``, so the device absorbs every deviation,
+and off the kink each side is the distance from the planned connection power to the nearest kink that way, the price kink or a site capacity,
+so the device lets a deviation pass until it would cross that kink, and absorbs only what lies beyond it.
+Every reacting device of the site gets the same headroom, and keeps react 1 however large it is.
 A side is ``null`` where the device never reacts that way; the client reads it as infinite.
 A rule served without a headroom, by a server from before it, gets ``[0, 0]``, which is what such a server meant.
 A schedule served without rules has no ``reaction`` key and reads exactly as before.
@@ -528,8 +529,8 @@ Retriggering after absorbing
 
 The exit gate only sees what went past the band; what a device absorbs inside its band never reaches it.
 Yet absorbing moves the device's state of charge away from the plan, and nothing in the rules gives it back:
-off the price kink the device absorbs deviations towards the kink only, so the drift even accumulates in one direction.
-A deviation the headroom lets pass costs the device nothing, so it causes no drift.
+what the device absorbs is what would cross a kink, which tends to lie on one side, so the drift even accumulates in one direction.
+A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
 The rule is therefore: a controller that follows the rules retriggers after absorbing,
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 

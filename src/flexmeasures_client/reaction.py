@@ -702,7 +702,7 @@ class DriftGate:
 
     The :class:`ExitGate` only sees the residual past the band; energy the device absorbs inside its band never reaches it.
     Yet absorbing a deviation moves the device's state of charge away from the plan, and nothing in the rules gives it back:
-    off the price kink the device absorbs only deviations towards the kink (its headroom lets the others pass), so a device that absorbed a surplus is not asked to give it back later,
+    the device absorbs only what would cross a kink (its headroom lets the rest pass), so a device that absorbed a surplus is not asked to give it back later,
     and the drift ratchets in one direction.
     The two gates answer two different questions, and so stay separate:
     the exit gate asks whether the rule could not cope, this gate asks whether the device has left its plan.
