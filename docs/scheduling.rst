@@ -684,3 +684,10 @@ account an appropriate plan.
    The deviation subtracts the charger's measured power, so it stays at -3 kW for as long as the extra sun lasts;
    without the clip, the gate would never fire, and the site would export 1.3 kW more than planned until something else asked for a new plan.
    In a chain, :func:`residuals` hands the car's shortfall to the devices after it whether or not the setpoint was clipped, as a departure from its plan.
+
+   Few devices state what they can do now.
+   It can be learnt from a shortfall instead: a device that realizes less than it was commanded, towards zero, can do no more than what it realizes,
+   so clip the setpoint given to ``unabsorbed`` to the realized power.
+   That works only once the device has been asked for more than it can do, so the first sample after a change still passes the full setpoint.
+   While a device falls short, there is also little use in commanding it further in the same direction:
+   a PV under a cloud is not asked to produce more, nor a car to charge harder, than it was commanded already.
