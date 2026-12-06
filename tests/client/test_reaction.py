@@ -13,9 +13,11 @@ from flexmeasures_client.reaction import (
     ReactionSchedule,
     clip_to_band,
     convert_reaction_units,
+    excess,
     parse_reaction,
     react,
     residuals,
+    unabsorbed,
 )
 
 MODES_BAND = [(-0.0074, -0.0014), (0.0, 0.0), (0.0014, 0.0074)]
@@ -388,6 +390,156 @@ def test_convert_reaction_units_moves_reference_and_band_edges():
     # The served entries are left alone.
     assert reaction[0]["reference"] == 0.4
     assert reaction[0]["band"] == [[-7.4, 7.4], [8, 10]]
+
+
+def test_parse_reaction_without_a_headroom_absorbs_every_residual():
+    """A server from before the headroom serves none, which means a headroom of 0 on both sides."""
+    (rule,) = parse_reaction(
+        make_schedule([1.0], [{"reference": 0.0, "react": 1, "band": [[-5, 5]]}])
+    )
+    assert rule.headroom == (0.0, 0.0)
+    assert react(rule, 1.0, 0.3) == pytest.approx(0.7)
+
+
+def test_parse_reaction_reads_the_headroom_with_null_for_never():
+    (rule,) = parse_reaction(
+        make_schedule(
+            [-1.137],
+            [
+                {
+                    "reference": 1.5,
+                    "react": 1,
+                    "band": [[-5, 5]],
+                    "headroom": [None, 0.637],
+                }
+            ],
+            unit="kW",
+        )
+    )
+    assert rule.headroom == (float("-inf"), 0.637)
+
+
+@pytest.mark.parametrize(
+    "headroom, match",
+    [
+        ([0.5], "pair"),
+        (0.5, "pair"),
+        ([0.1, 0.5], "hold zero"),
+        ([-0.5, -0.1], "hold zero"),
+        (["0", 1], "low"),
+        ([0, float("inf")], "finite"),
+    ],
+)
+def test_parse_reaction_rejects_a_malformed_headroom(headroom, match):
+    reaction = [{"reference": 0, "react": 1, "band": [[-1, 1]], "headroom": headroom}]
+    with pytest.raises(InvalidReactionError, match=match):
+        parse_reaction(make_schedule([0.0], reaction))
+
+
+@pytest.mark.parametrize(
+    "residual, expected",
+    [
+        (0.0, 0.0),
+        (0.5, 0.0),  # within the headroom above
+        (0.637, 0.0),
+        (2.0, 2.0 - 0.637),  # beyond it, only the part beyond
+        (-0.3, 0.0),  # within the headroom below
+        (-1.0, -0.5),
+    ],
+)
+def test_excess_is_the_part_outside_the_headroom(residual, expected):
+    assert excess(residual, (-0.5, 0.637)) == pytest.approx(expected)
+
+
+def test_an_infinite_headroom_side_lets_every_residual_that_way_pass():
+    assert excess(1e9, (0.0, float("inf"))) == 0.0
+    assert excess(-2.0, (0.0, float("inf"))) == -2.0
+
+
+def test_react_absorbs_only_the_excess_within_the_band():
+    """A battery 0.637 kW below a site limit lets a rise pass up to the limit, absorbs what lies beyond it, and every drop."""
+    rule = ReactionRule(
+        reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
+    )
+    p = -1.137
+    assert react(rule, p, 0.5) == pytest.approx(p)
+    assert react(rule, p, 2.0) == pytest.approx(p - (2.0 - 0.637))
+    assert react(rule, p, -2.0) == pytest.approx(p + 2.0)
+    # Beyond the band, what the band cannot take is left over, and only that.
+    assert react(rule, p, 10.0) == -5.0
+    assert unabsorbed(rule, p, 10.0, -5.0) == pytest.approx(10.0 - 0.637 - 3.863)
+    assert unabsorbed(rule, p, 0.5, p) == 0.0
+    assert unabsorbed(rule, p, 2.0, react(rule, p, 2.0)) == pytest.approx(0.0)
+
+
+def test_unabsorbed_without_a_headroom_is_the_residual_plus_the_move():
+    rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 3.0)])
+    assert unabsorbed(rule, 1.0, -4.0, 3.0) == pytest.approx(-4.0 + 2.0)
+    follows = ReactionRule(reference=0.0, react=0, band=[(1.0, 1.0)])
+    assert unabsorbed(follows, 1.0, 0.7, 1.0) == pytest.approx(0.7)
+
+
+@pytest.mark.parametrize(
+    "deviation, expected_setpoints, expected_connection_change",
+    [
+        # Within the headroom: neither battery moves, and the connection takes the whole rise.
+        (0.5, [-1.137, 0.0], 0.5),
+        # Beyond it, within the first battery's band: the first absorbs the excess, the second nothing.
+        (2.0, [-1.137 - 1.363, 0.0], 0.637),
+        # Beyond the first battery's band: the second absorbs what the first could not.
+        (5.0, [-5.0, -0.5], 0.637),
+        # Beyond both bands: the connection crosses the limit by what neither could take.
+        (12.0, [-5.0, -5.0], 12.0 - 3.863 - 5.0),
+        # Towards the price kink, the first absorbs it all.
+        (-2.0, [-1.137 + 2.0, 0.0], 0.0),
+    ],
+)
+def test_a_chain_absorbs_together_what_lies_beyond_the_headroom(
+    deviation, expected_setpoints, expected_connection_change
+):
+    """Two batteries in series share one headroom, a distance at the connection, applied to the residual each is given.
+
+    The site imports 0.637 kW below a limit: the first battery plans -1.137 kW and the second 0 kW, each with the band [-5, 5] kW.
+    The first absorbs the excess of the deviation beyond the headroom; the second is given the deviation minus what the first moved,
+    whose excess is what the first could not absorb.
+    """
+    rules = {
+        "first": ReactionRule(
+            reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
+        ),
+        "second": ReactionRule(
+            reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
+        ),
+    }
+    plans = {"first": -1.137, "second": 0.0}
+    realized = dict(plans)
+    for device in rules:
+        given = residuals(deviation, list(rules), plans, realized)[device]
+        realized[device] = react(rules[device], plans[device], given)
+    assert [realized[d] for d in rules] == pytest.approx(expected_setpoints)
+    connection_change = deviation + sum(realized[d] - plans[d] for d in rules)
+    assert connection_change == pytest.approx(expected_connection_change)
+    # What the last device leaves past its band is what crossed the limit.
+    last = residuals(deviation, list(rules), plans, realized)["second"]
+    assert unabsorbed(rules["second"], 0.0, last, realized["second"]) == (
+        pytest.approx(max(connection_change - 0.637, 0.0))
+    )
+
+
+def test_convert_reaction_units_moves_the_headroom_and_keeps_null():
+    reaction = [
+        {
+            "reference": 0.4,
+            "react": 1,
+            "band": [[-7.4, 7.4]],
+            "headroom": [None, 0.637],
+        },
+        {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]},
+    ]
+    converted = convert_reaction_units(reaction, lambda xs: [x * 1000 for x in xs])
+    assert converted[0]["headroom"] == [None, 637.0]
+    assert "headroom" not in converted[1]
+    assert reaction[0]["headroom"] == [None, 0.637]
 
 
 T0 = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)
