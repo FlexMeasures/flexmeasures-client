@@ -81,6 +81,38 @@ async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_cli
 
 
 @pytest.mark.asyncio
+async def test_the_finished_job_lists_the_sensors_the_schedule_records_on(
+    fm_fake, fm_client
+):
+    """As FlexMeasures does, the job's result lists its outputs: by default, the flex-model's sensors with a seeded schedule, in its order."""
+    asset = fm_fake.add_asset("Site")
+    battery, pv, heater = (
+        fm_fake.add_sensor(name, asset["id"])["id"]
+        for name in ("battery", "pv", "heater")
+    )
+    for sensor in (battery, pv):
+        fm_fake.seed_schedule(sensor, T0, timedelta(minutes=15), [1.0, 2.0])
+
+    async def outputs():
+        job = await fm_client.trigger_schedule(
+            asset_id=asset["id"],
+            start=T0,
+            duration="PT30M",
+            flex_model=[{"sensor": sensor} for sensor in (pv, heater, battery)],
+        )
+        status = await fm_client.wait_for_job(job)
+        return [
+            (output["sensor"], output["num-computed-beliefs"])
+            for output in status["result"]["outputs"]
+        ]
+
+    assert await outputs() == [(pv, 2), (battery, 2)]
+    # A test may list others, such as a device scheduled by a flex-model stored on the server.
+    fm_fake.outputs = lambda kind, id, payload: [heater, battery]
+    assert await outputs() == [(heater, 0), (battery, 2)]
+
+
+@pytest.mark.asyncio
 async def test_a_planner_seeds_the_schedule_each_trigger_gets(fm_fake, fm_client):
     asset = fm_fake.add_asset("Battery")
     sensor = fm_fake.add_sensor("power", asset["id"])
