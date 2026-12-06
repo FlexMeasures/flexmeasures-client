@@ -272,7 +272,9 @@ Every side of a range is a number, because the planner always knows the device's
 on a kink (the price kink, or a site capacity that binds) it is ``[0, 0]``, so the device absorbs every deviation,
 and off the kink each side is the distance from the planned connection power to the nearest kink that way, the price kink or a site capacity,
 so the device lets a deviation pass until it would cross that kink, and absorbs only what lies beyond it.
-Every reacting device of the site gets the same headroom, and keeps react 1 however large it is.
+Every reacting device of the site gets the same headroom, and keeps react 1 however large it is,
+except that a device which must cross a hole between its modes to absorb towards the price kink (an idle charger that charges from 1.4 kW)
+gets that side shrunk by the hole's width, so it is in its next mode by the time the connection would cross the kink.
 A side is ``null`` where the device never reacts that way; the client reads it as infinite.
 A rule served without a headroom, by a server from before it, gets ``[0, 0]``, which is what such a server meant.
 A schedule served without rules has no ``reaction`` key and reads exactly as before.
