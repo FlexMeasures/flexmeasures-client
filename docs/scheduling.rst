@@ -261,7 +261,8 @@ in the same unit as the values:
         "reaction": [{"reference": -0.4, "react": 1, "band": [[1.4, 7.4]], "headroom": [0, 12.6]}, ...],
     }
 
-Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually the forecast of everything behind the meter that is not a reacting device,
+Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
+the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that a departure from such a plan counts as a deviation;
 and where the operation modes make the plan miss the kink, the balance point itself (see the worked example below).
 ``react`` is the share of the excess (the part of the deviation from that balance point outside the headroom) the device absorbs: 0 (follow the plan) or 1 (absorb it one to one) in this version,
 with the shares in between reserved for a later version.
@@ -402,7 +403,8 @@ The devices that react in a slot (``react`` 1) form the chain for that slot, in 
 They react in series: instead of the whole deviation at the meter, each device is given a residual,
 which is that deviation, plus the departures from plan of the devices outside the chain,
 plus the departures of the devices before it in the chain.
-:func:`residuals` computes these from the plans and the realized powers:
+:func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not they react in the slot.
+A flexible device without ``react`` belongs in none of these, nor in the power subtracted from the meter: its plan is part of the reference already.
 
 .. code-block:: python
 
@@ -411,6 +413,7 @@ plus the departures of the devices before it in the chain.
     given = residuals(
         deviation=-3.0,  # 3 kW more export than forecast
         chain=["battery", "charger"],  # the devices with react = 1, in order
+        # every device that got reaction rules; the pv has react 0 this slot
         plans={"battery": 0.0, "charger": 4.4, "pv": -5.0},
         realized={"battery": 3.0, "charger": 4.4, "pv": -5.0},
     )

@@ -12,7 +12,9 @@ A home controller evaluates the rule locally at meter speed:
 where ``p`` is the slot's schedule value, ``residual`` is the deviation handed to this device,
 and ``(low, high)`` its headroom, so ``excess`` is the part of the residual outside the headroom.
 The deviation is what the uncontrolled part of the meter shows against the reference, ``(meter − Σ device power) − reference``,
-the deviation from the balance point the plan rests on.
+the deviation from the balance point the plan rests on,
+with ``Σ device power`` summed over the devices that got reaction rules (that set ``react``), and over no others:
+a flexible device without ``react`` is part of the reference (its plan is in it), so it is uncontrolled as this rule sees it.
 A headroom of ``(0, 0)``, which is what a rule without one gets, makes the excess the whole residual.
 Signs are those of the schedule values: consumption positive, so import at the connection is positive.
 
@@ -519,8 +521,9 @@ def residuals(
 
     :param deviation: Δ, the deviation of the uncontrolled part of the meter from the reference: ``(m − Σ d) − reference``.
     :param chain:    The devices that react, in order.
-    :param plans:    The plan value per controlled device, chain or not.
-    :param realized: The realized power per controlled device, chain or not.
+    :param plans:    The plan value per device that got reaction rules, chain or not.
+                     Leave out flexible devices without ``react``: their plans are part of the reference, so passing them would count their departures twice.
+    :param realized: The realized power per device in ``plans``.
     :returns:        The residual per device in the chain, in the chain's order.
     :raises KeyError: When a device in the chain or in ``plans`` lacks a plan or a realized power.
     """
