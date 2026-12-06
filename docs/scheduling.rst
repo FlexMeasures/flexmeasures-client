@@ -442,7 +442,7 @@ The headroom is a distance at the connection, so it is the same for each device 
 the first absorbs the excess beyond the headroom, and the next is given the deviation minus what the first moved,
 which lies beyond the headroom only by what the first could not absorb.
 So together the chain absorbs what would cross the site capacity, as far as their bands allow.
-What the last device leaves of its excess, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate:
+What the last device leaves of its excess, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
 a deviation the headroom lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
@@ -664,3 +664,23 @@ Schedule, forecast and report triggers share the server's computation rate
 limit.  A server running simulations should use ``FLEXMEASURES_MODE = "play"``;
 production deployments can configure the server-wide limit or assign the
 account an appropriate plan.
+
+.. rubric:: Footnotes
+
+.. [#live] A band says what a device may do over the slot, as its flex-model allows; it cannot say what the device can do right now.
+   A car whose onboard charger takes at most 3.7 kW, on a 7.4 kW charger, is one example; a full car, or a battery at its lowest state of charge, are others.
+   So clip the setpoint to what the device can do now, command that, and pass it to ``unabsorbed``, so that what the device cannot take reaches the exit gate:
+
+   .. code-block:: python
+
+       from flexmeasures_client.reaction import ReactionRule, unabsorbed
+
+       rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 0.0), (1.4, 7.4)])
+       setpoint = rule.react_to(p=2.0, residual=-3.0)  # 3 kW of extra sun: 5.0
+       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint)  # 0.0: the gate is told the car took it all
+       setpoint = min(setpoint, 3.7)  # the car takes no more than 3.7 kW
+       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint)  # -1.3: 1.3 kW of export the plan did not foresee
+
+   The deviation subtracts the charger's measured power, so it stays at -3 kW for as long as the extra sun lasts;
+   without the clip, the gate would never fire, and the site would export 1.3 kW more than planned until something else asked for a new plan.
+   In a chain, :func:`residuals` hands the car's shortfall to the devices after it whether or not the setpoint was clipped, as a departure from its plan.
