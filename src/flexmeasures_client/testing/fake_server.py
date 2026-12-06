@@ -1,7 +1,8 @@
 """An in-memory stand-in for a FlexMeasures server, served over HTTP, for testing adapters and the client.
 
 It serves the endpoints the :class:`~flexmeasures_client.adapters.AdapterHost` and a control loop use:
-authentication, users and accounts, asset types, assets, sensors, posted sensor data, schedules (with an optional ``reaction`` array) and job status.
+authentication, users and accounts, asset types, assets, sensors, posted sensor data, schedules (with an optional ``reaction`` array) and job status,
+whose result lists the devices that got reaction rules under ``reaction-sensors``, as FlexMeasures does.
 It keeps what is created and posted in memory, so a test can check what reached FlexMeasures.
 Schedules are seeded by the test rather than computed.
 It is not a FlexMeasures server: it checks only what a test of an adapter needs, and accepts much a real server would refuse.
@@ -100,6 +101,11 @@ class FakeFlexMeasures:
     #: Called with ``(kind, id, payload)`` on each scheduling trigger, before its job is made,
     #: so that a test can seed the schedules that trigger gets, as a scheduler would compute them (see :meth:`seed_schedule`).
     planner: Callable[[str, int, dict], None] | None = None
+    #: Called with ``(kind, id, payload)`` on each scheduling trigger, after the planner, for the power sensors to list under ``reaction-sensors`` in the job's result,
+    #: or ``None`` to leave the field out, as a server from before it does.
+    #: By default, the sensors in the trigger's flex-model (or the one sensor triggered) whose seeded schedule has reaction rules, in the flex-model's order,
+    #: which is how FlexMeasures lists the devices that got reaction rules, in the order in which they react; the field is left out where there are none.
+    reaction_sensors: Callable[[str, int, dict], list[int] | None] | None = None
     assets: dict[int, dict] = field(default_factory=dict, init=False)
     sensors: dict[int, dict] = field(default_factory=dict, init=False)
     posts: list[SensorPost] = field(default_factory=list, init=False)
@@ -482,10 +488,30 @@ class FakeFlexMeasures:
             }
         )
 
-    def _new_job(self) -> str:
+    def _new_job(self, kind: str, id: int, payload: dict) -> str:
         job = str(uuid.uuid4())
         self._jobs[job] = {"status": "FINISHED", "message": "Scheduling job finished."}
+        listed = (self.reaction_sensors or self._reaction_sensors)(kind, id, payload)
+        if listed is not None:
+            self._jobs[job]["result"] = {"reaction-sensors": list(listed)}
         return job
+
+    def _reaction_sensors(self, kind: str, id: int, payload: dict) -> list[int] | None:
+        """The sensors whose seeded schedule has reaction rules, in the flex-model's order, or None where there are none."""
+        if kind == "sensor":
+            sensors = [id]
+        else:
+            flex_model = payload.get("flex-model") or []
+            if isinstance(flex_model, Mapping):
+                flex_model = [flex_model]
+            sensors = [entry.get("sensor") for entry in flex_model]
+        listed = [
+            sensor
+            for sensor in sensors
+            if (schedule := self._schedules.get(sensor)) is not None
+            and schedule.reaction is not None
+        ]
+        return listed or None
 
     async def _trigger_asset(self, request: web.Request) -> web.Response:
         asset = self._lookup(self.assets, request, "asset")
@@ -494,7 +520,10 @@ class FakeFlexMeasures:
         if self.planner is not None:
             self.planner("asset", asset["id"], payload)
         return web.json_response(
-            {"schedule": self._new_job(), "message": "Request has been processed."}
+            {
+                "schedule": self._new_job("asset", asset["id"], payload),
+                "message": "Request has been processed.",
+            }
         )
 
     async def _trigger_sensor(self, request: web.Request) -> web.Response:
@@ -504,7 +533,10 @@ class FakeFlexMeasures:
         if self.planner is not None:
             self.planner("sensor", sensor["id"], payload)
         return web.json_response(
-            {"schedule": self._new_job(), "message": "Request has been processed."}
+            {
+                "schedule": self._new_job("sensor", sensor["id"], payload),
+                "message": "Request has been processed.",
+            }
         )
 
     async def _get_schedule(self, request: web.Request) -> web.Response:
