@@ -535,6 +535,8 @@ def residuals(
     of its residual with and without its own departure, it is given the one closer to zero, or 0 where they lie on either side of it.
     So a battery that covers a PV's shortfall, with the PV after it, does not make the PV curtail against that cover,
     and a PV alone does not raise its setpoint without end to chase sun it does not get.
+    That makes the residuals non-linear in the deviation where ``setpoints`` are given:
+    pass the deviation in, rather than adding it to residuals computed for a deviation of 0.
     Without ``setpoints``, each device's realized power counts as its setpoint, so its whole departure is its reaction.
     The headroom does not enter here: it is a distance at the connection, the same for every device in the chain,
     so each device applies it to the residual it is given (see :func:`react`).
