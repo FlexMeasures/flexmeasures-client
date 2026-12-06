@@ -332,6 +332,11 @@ def test_a_deviation_the_headroom_lets_pass_is_no_band_exit(
     for when, value in every(10, 0, 300, 5.0):
         loop.feed(when, value)
     assert loop.result.slot_setpoint[0] == pytest.approx(setpoint)
+    # A deviation within the headroom is not absorbed, so it leaves no drift; one beyond it does.
+    if setpoint == 4.4:
+        assert loop.drift_gate.drift == 0
+    else:
+        assert loop.drift_gate.drift < 0
 
 
 def test_the_window_smooths_a_one_sample_spike_away(tmp_path):
