@@ -25,14 +25,16 @@ async def test_host_registers_through_the_client(fm_fake, fm_host):
     )  # one-way_evse, third of the default asset types
     assert asset["flex_model"]["consumption-capacity"] == "11 kW"
     sensors = fm_fake.sensors_of(handle.asset_id)
-    assert sensors["measured power"]["event_resolution"] == "PT0M"
+    assert sensors["measured power"]["event_resolution"] == "PT15M"
     assert sensors["power"]["event_resolution"] == "PT15M"
 
 
 @pytest.mark.asyncio
 async def test_posts_reach_the_fake_server(fm_fake, fm_host):
     await fm_host.start(DummyAdapter(devices=[EV], report_interval=3600))
+    # T0 lies in the past, so its slot is over, and its mean is recorded at once.
     await fm_host.post_measurement("ev-1", T0, "3.7 kW")
+    await fm_host.settle_recordings()
     await fm_host.post_forecast("ev-1", T0, [timedelta(minutes=30)], ["2 kW"])
     sensors = fm_fake.sensors_of(fm_host.devices["ev-1"].asset_id)
     # The dummy adapter reports once when it starts, at the wall clock's time.
@@ -40,8 +42,8 @@ async def test_posts_reach_the_fake_server(fm_fake, fm_host):
         p for p in fm_fake.posts_to(sensors["measured power"]["id"]) if p.start == T0
     ]
     assert measured.values_in("W") == [3700.0]
-    assert measured.duration == timedelta(0)
-    assert measured.prior == T0
+    assert measured.duration == timedelta(minutes=15)
+    assert measured.prior == T0 + timedelta(minutes=15)
     (forecast,) = [
         p for p in fm_fake.posts_to(sensors["power forecast"]["id"]) if p.start == T0
     ]
@@ -53,7 +55,7 @@ async def test_offline_server_raises_connection_errors(fm_fake, fm_host):
     await fm_host.start(DummyAdapter(devices=[EV], report_interval=3600))
     fm_fake.offline = True
     with pytest.raises(ConnectionError):
-        await fm_host.post_measurement("ev-1", T0, "1 kW")
+        await fm_host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
 
 
 @pytest.mark.asyncio

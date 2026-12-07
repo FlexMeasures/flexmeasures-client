@@ -284,10 +284,24 @@ class AdapterConformance:
         ), f"No {role} reached FlexMeasures within {self.report_timeout} s for devices {missing}."
 
     @pytest.mark.asyncio
-    async def test_measurements_reach_flexmeasures(self, conformance_run):
+    async def test_measurements_reach_the_host(self, conformance_run):
+        """Each device's measured power reaches the host, which passes it to the control loop at once.
+
+        The host records it on FlexMeasures per slot, as the mean over it, once the slot is over (see :meth:`AdapterHost.post_measurement`),
+        so a post to FlexMeasures would take up to a slot to show; whether the adapter reports is told by the host's latest measurements.
+        """
+        run = conformance_run
         if not self.reports_measurements:
             pytest.skip("This adapter's devices report no measurements.")
-        await self._assert_reported(conformance_run, "measured power")
+        await self.provoke_reports(run.adapter)
+        keys = set(run.host.devices)
+        reached = await eventually(
+            lambda: keys <= set(run.host.last_measurements), self.report_timeout
+        )
+        missing = sorted(keys - set(run.host.last_measurements))
+        assert (
+            reached
+        ), f"No measured power reached the host within {self.report_timeout} s for devices {missing}."
 
     @pytest.mark.asyncio
     async def test_forecasts_reach_flexmeasures(self, conformance_run):

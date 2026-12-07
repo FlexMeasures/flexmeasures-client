@@ -25,6 +25,7 @@ from flexmeasures_client.adapters.base import (
     _require_aware,
     check_safe_limit,
 )
+from flexmeasures_client.s2.measurements import MeasurementRecorder
 from flexmeasures_client.units import POWER_UNITS, Quantity, as_quantity, to_unit
 
 if TYPE_CHECKING:
@@ -65,6 +66,16 @@ SiteLimitListener = Callable[
 ]
 
 
+class _CurrentClient:
+    """The host's client as it is at each call, for the measurement recorder, so that a host given another client records with that one."""
+
+    def __init__(self, host: AdapterHost):
+        self._host = host
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._host.client, name)
+
+
 def _iso_duration(duration: timedelta) -> str:
     """Return a duration as a short ISO 8601 string, such as ``"PT15M"``."""
     seconds = int(duration.total_seconds())
@@ -95,7 +106,7 @@ class AdapterHost:
     :param sensor_timezone:         The timezone given to new sensors.
     :param asset_types:             The FlexMeasures asset type per kind of device; defaults to :data:`DEFAULT_ASSET_TYPES`.
     :param default_asset_type:      The asset type for a kind of device missing from ``asset_types``.
-    :param site_meter_sensor_id:    An instantaneous sensor to record the site meter's samples on, if any.
+    :param site_meter_sensor_id:    A sensor to record the site meter's samples on, if any, as measured power is recorded (see :meth:`post_measurement`).
     :param site_capacity_sensor_id: The sensor holding the site's grid limit on consumption in the flex-context (its ``site-consumption-capacity``), if any.
     :param site_production_capacity_sensor_id: The sensor holding the site's grid limit on production (feed-in) in the flex-context (its ``site-production-capacity``), if any.
     :param site_power_capacity_sensor_id: The sensor holding the site's symmetric grid limit in the flex-context (its ``site-power-capacity``), if any.
@@ -158,6 +169,12 @@ class AdapterHost:
         #: The latest grid limit set per direction, as ``(power, start, end)``.
         self.site_limits: dict[str, tuple[Quantity, datetime, datetime]] = {}
         self._unrecorded: set[str] = set()
+        #: Records measured power in the background, per slot rather than per sample (see :meth:`post_measurement`).
+        self._recorder = MeasurementRecorder(
+            _CurrentClient(self),  # type: ignore[arg-type]
+            logger=self.logger,
+            instantaneous_every=resolution,
+        )
 
     # The adapter's lifetime
 
@@ -366,9 +383,16 @@ class AdapterHost:
             for sensor in existing
             if sensor.get("generic_asset_id", asset_id) == asset_id
         }
+        known_resolutions = {
+            sensor["id"]: sensor.get("event_resolution")
+            for sensor in existing
+            if sensor.get("generic_asset_id", asset_id) == asset_id
+        }
+        # Measured power is recorded as the mean over each slot, as FlexMeasures plans in slots too;
+        # a measured power sensor made instantaneous before stays so, and gets one sample per slot (see post_measurement).
         resolutions = {
             "power": self.resolution,
-            "measured power": timedelta(0),
+            "measured power": self.resolution,
             "power forecast": self.resolution,
         }
         sensors = {}
@@ -382,33 +406,41 @@ class AdapterHost:
                     timezone=self.sensor_timezone,
                 )
                 by_name[role] = sensor["id"]
+                known_resolutions[sensor["id"]] = _iso_duration(resolutions[role])
             sensors[role] = by_name[role]
+        measured = sensors["measured power"]
+        if known_resolutions.get(measured) is not None:
+            self._recorder.know_resolution(
+                measured, pd.Timedelta(known_resolutions[measured]).to_pytimedelta()
+            )
         return sensors
 
     # What devices report
 
     async def post_measurement(self, key: str, when: datetime, power: Quantity) -> None:
-        """Record a device's measured power at one moment, as an instantaneous value believed at that moment.
+        """Take a device's measured power at one moment, and record it on its measured power sensor in the background.
 
-        It is kept in :attr:`last_measurements` first, for the control loop, so that a FlexMeasures that cannot be reached does not hide it.
+        It is kept in :attr:`last_measurements` first, for the control loop, which reacts on it locally and needs no FlexMeasures for it.
+        FlexMeasures gets the mean over each slot of the sensor's resolution, once the slot is over, believed at its end,
+        rather than each sample, as neither its schedules nor the control loop need more;
+        on an instantaneous sensor (one made before measured power was recorded per slot), it gets the first sample in each slot of :attr:`resolution`.
+        A post that fails is tried again later, and logged; it does not reach the caller.
 
         :raises KeyError: When no device by that key is registered.
         """
         handle = self._require_device(key)
         _require_aware(when, "when")
-        value = to_unit(power, self.sensor_unit, "power")
+        watts = to_unit(power, "W", "power")
         previous = self.last_measurements.get(key)
         if previous is None or previous[0] <= when:
             self.last_measurements[key] = (when, power)
-        await self.client.post_sensor_data(
-            handle.sensors["measured power"],
-            start=when,
-            duration=timedelta(0),
-            values=[value],
-            unit=self.sensor_unit,
-            prior=when,
-            await_ingestion=False,
+        await self._recorder.add(
+            handle.sensors["measured power"], when, watts, now=self._now()
         )
+
+    async def settle_recordings(self) -> None:
+        """Wait for the measured power being recorded in the background, including retries, to reach FlexMeasures or be given up on."""
+        await self._recorder.settle()
 
     async def post_forecast(
         self,
@@ -491,23 +523,18 @@ class AdapterHost:
     async def observe_meter(self, when: datetime, power: Quantity) -> None:
         """Take a sample of the site meter, which drives the control loop.
 
-        It is recorded on ``site_meter_sensor_id`` (an instantaneous sensor) if one is set, and then passed to the listeners added with :meth:`on_meter`.
-        The listeners get the sample even when recording it fails, since local control must not wait for FlexMeasures;
-        the failure is raised after them.
+        It is passed to the listeners added with :meth:`on_meter`, and recorded on ``site_meter_sensor_id`` if one is set,
+        in the background and per slot, as measured power is (see :meth:`post_measurement`).
+        The listeners get the sample even when it cannot be taken for recording, such as when the sensor's resolution cannot be looked up,
+        since local control must not wait for FlexMeasures; that failure is raised after them.
         """
         _require_aware(when, "when")
-        value = to_unit(power, self.sensor_unit, "power")
+        watts = to_unit(power, "W", "power")
         self.last_meter = (when, power)
         try:
             if self.site_meter_sensor_id is not None:
-                await self.client.post_sensor_data(
-                    self.site_meter_sensor_id,
-                    start=when,
-                    duration=timedelta(0),
-                    values=[value],
-                    unit=self.sensor_unit,
-                    prior=when,
-                    await_ingestion=False,
+                await self._recorder.add(
+                    self.site_meter_sensor_id, when, watts, now=self._now()
                 )
         finally:
             for listener in list(self._meter_listeners):

@@ -96,6 +96,12 @@ class StubClient:
         self.sensors[sensor["id"]] = sensor
         return sensor
 
+    async def get_sensor(self, sensor_id, parse_json_fields=None):
+        # A sensor it did not make, such as a site meter, is instantaneous.
+        return self.sensors.get(
+            sensor_id, {"id": sensor_id, "event_resolution": "PT0M"}
+        )
+
     async def post_sensor_data(self, sensor_id, **kwargs):
         self.posts.append(dict(sensor_id=sensor_id, **kwargs))
         return {}, 200
@@ -149,7 +155,8 @@ async def test_register_creates_asset_and_sensors(client, host):
         client.sensors[i]["name"]: client.sensors[i] for i in handle.sensors.values()
     }
     assert sensors["power"]["event_resolution"] == "PT15M"
-    assert sensors["measured power"]["event_resolution"] == "PT0M"
+    # Measured power is recorded per slot, as the mean over it.
+    assert sensors["measured power"]["event_resolution"] == "PT15M"
     assert sensors["power forecast"]["unit"] == "kW"
 
 
@@ -202,15 +209,31 @@ async def test_register_needs_a_running_adapter(host):
 
 
 @pytest.mark.asyncio
-async def test_measurements_are_instantaneous_in_the_sensor_unit(client, host):
+async def test_measurements_are_recorded_as_the_mean_per_slot_once_it_is_over(client):
+    """A device sampled every 5 s is posted once per quarter hour, not every 5 s: its mean, believed at the end of the slot."""
+    clock = [T0]
+    host = AdapterHost(client, parent_asset_id=7, now=lambda: clock[0])  # type: ignore[arg-type]
     await host.start(RecordingAdapter())
-    await host.post_measurement("ev-1", T0, "3700 W")
+    for i in range(0, 15 * 60, 5):
+        clock[0] = T0 + timedelta(seconds=i)
+        await host.post_measurement("ev-1", clock[0], "3 kW" if i < 450 else "5 kW")
+    await host.settle_recordings()
+    assert client.posts == []  # the slot is not over yet
+    clock[0] = T0 + timedelta(minutes=15)
+    await host.post_measurement("ev-1", clock[0], "1 kW")
+    await host.settle_recordings()
     (post,) = client.posts
     assert post["sensor_id"] == host.devices["ev-1"].sensors["measured power"]
-    assert post["values"] == [3.7]
-    assert post["unit"] == "kW"
-    assert post["duration"] == timedelta(0)
-    assert post["start"] == post["prior"] == T0
+    assert post["values"] == [4000]
+    assert post["unit"] == "W"
+    assert post["start"] == T0
+    assert post["duration"] == timedelta(minutes=15)
+    assert post["prior"] == T0 + timedelta(minutes=15)
+
+
+@pytest.mark.asyncio
+async def test_measurements_need_a_power_a_known_device_and_a_timezone(host):
+    await host.start(RecordingAdapter())
     with pytest.raises(TypeError, match="string with its unit"):
         await host.post_measurement("ev-1", T0, 3700)  # type: ignore[arg-type]
     with pytest.raises(KeyError, match="pv-1"):
@@ -281,8 +304,22 @@ async def test_meter_samples_reach_listeners_and_sensor(client):
     await host.observe_meter(T0, "4.2 kW")
     assert seen == [(T0, "4.2 kW")]
     assert host.last_meter == (T0, "4.2 kW")
+    await host.settle_recordings()
     assert client.posts[0]["sensor_id"] == 42
-    assert client.posts[0]["values"] == [4.2]
+    assert client.posts[0]["values"] == [4200]
+    assert client.posts[0]["unit"] == "W"
+
+
+@pytest.mark.asyncio
+async def test_an_instantaneous_meter_sensor_gets_one_sample_per_slot(client):
+    host = AdapterHost(client, site_meter_sensor_id=42)  # type: ignore[arg-type]
+    for i in range(0, 30 * 60, 5):
+        await host.observe_meter(T0 + timedelta(seconds=i), f"{i} W")
+    await host.settle_recordings()
+    assert [(p["start"], p["values"], p["prior"]) for p in client.posts] == [
+        (T0, [0], T0),
+        (T0 + timedelta(minutes=15), [900], T0 + timedelta(minutes=15)),
+    ]
 
 
 @pytest.mark.asyncio
@@ -305,7 +342,10 @@ async def test_site_limit_is_posted_and_announced(client):
 
 
 class UnreachableClient(StubClient):
-    """A client whose posts fail, as when FlexMeasures cannot be reached."""
+    """A client whose posts and sensor lookups fail, as when FlexMeasures cannot be reached."""
+
+    async def get_sensor(self, sensor_id, parse_json_fields=None):
+        raise ConnectionError("FlexMeasures cannot be reached.")
 
     async def post_sensor_data(self, sensor_id, **kwargs):
         raise ConnectionError("FlexMeasures cannot be reached.")
@@ -357,8 +397,8 @@ async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     await host.post_measurement("ev-1", T0 - timedelta(seconds=5), "1 kW")
     assert host.last_measurements["ev-1"] == (T0, "3 kW")
     host.client = UnreachableClient()  # type: ignore[assignment]
-    with pytest.raises(ConnectionError):
-        await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
+    # Recording happens per slot in the background, so taking the sample does not wait for FlexMeasures.
+    await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
     assert host.last_measurements["ev-1"] == (T0 + timedelta(seconds=5), "4 kW")
 
 
