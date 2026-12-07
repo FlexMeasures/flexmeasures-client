@@ -518,26 +518,26 @@ def residuals(
     """Walk the devices in the order in which they react, and return the residual each device in the chain is given.
 
     Devices react in series.
-    The residual for device ``i`` is the deviation at the meter plus every departure from plan the chain did not cause,
-    plus the departures of the devices before ``i`` in the chain:
+    The residual for device ``i`` is the deviation at the meter plus every deviation from plan the chain did not cause,
+    plus the deviations from plan of the devices before ``i`` in the chain:
 
         x_i = Δ + Σ_{j outside the chain}(d_j − p_j) + Σ_{j before i}(d_j − p_j) + Σ_{j after i}(d_j − s_j)
         r_i = the value closest to zero between x_i and x_i + (d_i − s_i)
 
     The chain is the devices with a nonzero react share for the slot, in the order in which they react;
     pass only those, as a device with react 0 sits outside the chain for the slot.
-    A device in the chain departs from its plan in two ways: by the move it was commanded (its setpoint ``s_j`` minus its plan),
+    A device in the chain deviates from its plan in two ways: by the move it was commanded (its setpoint ``s_j`` minus its plan),
     and by what it does beyond that, such as a curtailed PV that gets less sun than its setpoint allows, or an EV that stops charging early.
     Only the commanded move is the device's reaction, which the devices after it build on;
     what it does beyond its setpoint is a deviation like any other, handed to every other device in the chain, also to those before it.
-    A device does not react to its own departure beyond its setpoint, which it could not make up for itself,
-    nor to the moves of the devices before it that make up for that departure:
-    of its residual with and without its own departure, it is given the one closer to zero, or 0 where they lie on either side of it.
+    A device does not react to its own deviation beyond its setpoint, which it could not make up for itself,
+    nor to the moves of the devices before it that make up for that deviation:
+    of its residual with and without its own deviation beyond its setpoint, it is given the one closer to zero, or 0 where they lie on either side of it.
     So a battery that covers a PV's shortfall, with the PV after it, does not make the PV curtail against that cover,
     and a PV alone does not raise its setpoint without end to chase sun it does not get.
     That makes the residuals non-linear in the deviation where ``setpoints`` are given:
     pass the deviation in, rather than adding it to residuals computed for a deviation of 0.
-    Without ``setpoints``, each device's realized power counts as its setpoint, so its whole departure is its reaction.
+    Without ``setpoints``, each device's realized power counts as its setpoint, so its whole deviation from its plan is its reaction.
     The headroom does not enter here: it is a distance at the connection, the same for every device in the chain,
     so each device applies it to the residual it is given (see :func:`react`).
     The first device absorbs the excess beyond the headroom; the next is given the residual minus what the first moved,
@@ -546,22 +546,20 @@ def residuals(
     :param deviation: Δ, the deviation of the uncontrolled part of the meter from the reference: ``(m − Σ d) − reference``.
     :param chain:    The devices that react, in order.
     :param plans:    The plan value per device that got reaction rules, chain or not.
-                     Leave out flexible devices without ``react``: their plans are part of the reference, so passing them would count their departures twice.
+                     Leave out flexible devices without ``react``: their plans are part of the reference, so passing them would count their deviations from plan twice.
     :param realized: The realized power per device in ``plans``.
     :param setpoints: The setpoint last commanded per device in the chain; a device left out counts its realized power as its setpoint.
     :returns:        The residual per device in the chain, in the chain's order.
     :raises KeyError: When a device in the chain or in ``plans`` lacks a plan or a realized power.
     """
     setpoints = setpoints or {}
-    departures = {device: realized[device] - plan for device, plan in plans.items()}
-    outside = sum(
-        departure for device, departure in departures.items() if device not in chain
-    )
+    off_plan = {device: realized[device] - plan for device, plan in plans.items()}
+    outside = sum(off for device, off in off_plan.items() if device not in chain)
     commanded = {
         device: setpoints.get(device, realized[device]) - plans[device]
         for device in chain
     }
-    beyond = {device: departures[device] - commanded[device] for device in chain}
+    beyond = {device: off_plan[device] - commanded[device] for device in chain}
     result: dict[Device, float] = {}
     before = 0.0
     for device in chain:

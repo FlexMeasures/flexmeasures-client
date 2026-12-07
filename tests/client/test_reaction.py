@@ -366,12 +366,12 @@ def test_residuals_walk_the_chain():
     assert result["pv"] == pytest.approx(surprise + outside + 0.5 + 0.0)
 
 
-def test_a_departure_beyond_the_setpoint_goes_to_every_other_device_in_the_chain():
+def test_a_deviation_beyond_the_setpoint_goes_to_every_other_device_in_the_chain():
     """A curtailed PV, last in the chain, gets 1 kW less sun than its setpoint allows (-2 kW realized against -3 kW commanded).
 
     That shortfall is not the PV's reaction, so the battery before it is handed it too, while the PV is not handed its own shortfall.
     A move the PV was commanded stays its reaction, which the battery before it is not handed.
-    Without setpoints, the PV's whole departure counts as its reaction, as before.
+    Without setpoints, the PV's whole deviation from its plan counts as its reaction, as before.
     """
     plans = {"battery": 0.0, "pv": -3.0}
     realized = {"battery": 0.0, "pv": -2.0}
@@ -428,7 +428,7 @@ def test_a_shortfall_beyond_the_setpoint_settles_without_swinging(chain):
     assert history[1:] == [pytest.approx(expected)] * 7
 
 
-def test_residuals_without_departures_equal_the_deviation():
+def test_residuals_with_every_device_on_its_plan_equal_the_deviation():
     plans = {"a": 1.0, "b": 2.0}
     assert residuals(0.3, ["a", "b"], plans, dict(plans)) == {"a": 0.3, "b": 0.3}
     assert residuals(0.3, [], plans, dict(plans)) == {}

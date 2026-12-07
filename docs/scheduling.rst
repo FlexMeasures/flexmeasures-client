@@ -271,7 +271,7 @@ in the same unit as the values:
     }
 
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
-the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that a departure from such a plan counts as a deviation;
+the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation;
 and where the operation modes make the plan miss the kink, the balance point itself (see the worked example below).
 ``react`` is the share of the excess (the part of the deviation from that balance point outside the headroom) the device absorbs: 0 (follow the plan) or 1 (absorb it one to one) in this version,
 with the shares in between reserved for a later version.
@@ -410,8 +410,8 @@ Several reacting devices
 
 The devices that react in a slot (``react`` 1) form the chain for that slot, in the order in which the flex-model lists them.
 They react in series: instead of the whole deviation at the meter, each device is given a residual,
-which is that deviation, plus the departures from plan of the devices outside the chain,
-plus the departures of the devices before it in the chain.
+which is that deviation, plus how far the devices outside the chain deviate from their plans,
+plus how far the devices before it in the chain deviate from theirs.
 :func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not they react in the slot.
 A flexible device without ``react`` belongs in none of these, nor in the power subtracted from the meter: its plan is part of the reference already.
 So the controller needs to know every device that set ``react``, and their order, which the flex-model it sent says.
@@ -432,11 +432,11 @@ A controller that cannot measure one of them, or knows no plan for it, cannot co
     )
     # given == {"battery": -3.0, "charger": 0.0}: the battery took the whole deviation
 
-Pass the setpoints last commanded as well, as ``setpoints={...}``: a device's departure beyond its setpoint, such as a curtailed PV that gets less sun than its setpoint allows,
+Pass the setpoints last commanded as well, as ``setpoints={...}``: how far a device deviates beyond its setpoint, such as a curtailed PV that gets less sun than its setpoint allows,
 or an EV that stops charging early, is then handed to every other device in the chain, also to those before it, as it is a deviation rather than that device's reaction.
-The device itself reacts neither to its own departure, which it cannot make up for, nor to the devices before it making up for it,
+The device itself reacts neither to its own deviation beyond its setpoint, which it cannot make up for, nor to the devices before it making up for it,
 so a battery covering a PV's shortfall does not make the PV curtail against that cover.
-Without them, a device's whole departure counts as its reaction, which only the devices after it are handed.
+Without them, a device's whole deviation from its plan counts as its reaction, which only the devices after it are handed.
 Each device then evaluates its own rule with the residual it is given, in place of the deviation.
 The headroom is a distance at the connection, so it is the same for each device in the chain, and each applies it to the residual it is given:
 the first absorbs the excess beyond the headroom, and the next is given the deviation minus what the first moved,
@@ -683,7 +683,7 @@ account an appropriate plan.
 
    The deviation subtracts the charger's measured power, so it stays at -3 kW for as long as the extra sun lasts;
    without the clip, the gate would never fire, and the site would export 1.3 kW more than planned until something else asked for a new plan.
-   In a chain, :func:`residuals` hands the car's shortfall to the devices after it whether or not the setpoint was clipped, as a departure from its plan.
+   In a chain, :func:`residuals` hands the car's shortfall to the devices after it whether or not the setpoint was clipped, as a deviation from its plan.
 
    Few devices state what they can do now.
    It can be learnt from a shortfall instead: a device that realizes less than it was commanded, towards zero, can do no more than what it realizes,
