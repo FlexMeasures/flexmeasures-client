@@ -89,7 +89,7 @@ class MeasurementRecorder:
         Then, if any one sensor fails, no measurement is taken at all.
         """
         if sensor_id not in self._resolutions:
-            sensor = await self._fm_client.get_sensor(sensor_id)
+            sensor = await self._fm_client.get_sensor(sensor_id, parse_json_fields=True)
             resolution = (
                 sensor.get("event_resolution") if isinstance(sensor, dict) else None
             )
