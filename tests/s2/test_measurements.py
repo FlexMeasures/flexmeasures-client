@@ -165,6 +165,34 @@ async def test_on_an_instantaneous_sensor_each_measurement_is_its_own_reading():
 
 
 @pytest.mark.asyncio
+async def test_on_an_instantaneous_sensor_one_measurement_per_step_can_be_recorded():
+    """A device sampled every 5 s is recorded once per quarter hour, with its first sample in it, at that sample's own moment."""
+    fm = AsyncMock(FlexMeasuresClient)
+    fm.get_sensor = AsyncMock(return_value={"event_resolution": "PT0M"})
+    recorder = MeasurementRecorder(fm, instantaneous_every=Q)
+    for i in range(0, 2 * 15 * 60, 5):
+        when = T + timedelta(seconds=i + 2)
+        await recorder.add(7, when, i, now=when)
+    # One arriving late, in a quarter hour that was recorded already, is left out too.
+    await recorder.add(7, T + timedelta(minutes=3), 1, now=T + 2 * Q)
+    await recorder.settle()
+    assert [(p["start"], p["values"], p["prior"]) for p in _posts(fm)] == [
+        (T + timedelta(seconds=2), [0], T + timedelta(seconds=2)),
+        (T + Q + timedelta(seconds=2), [900], T + Q + timedelta(seconds=2)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_known_resolution_is_not_asked_for():
+    recorder, fm = _recorder()
+    recorder.know_resolution(7, Q)
+    await recorder.add(7, T, 1000, now=T + Q)
+    await recorder.settle()
+    fm.get_sensor.assert_not_awaited()
+    assert _recorded(fm) == {T: 1000}
+
+
+@pytest.mark.asyncio
 async def test_a_sensor_stating_no_resolution_cannot_take_measurements():
     recorder, fm = _recorder()
     fm.get_sensor = AsyncMock(return_value={})

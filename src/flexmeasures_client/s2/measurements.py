@@ -68,11 +68,31 @@ class MeasurementRecorder:
     A step that is sent again is not recorded again, and the first value recorded for a step stands.
     Each sensor is meant to belong to one resource manager.
     If several resource managers share a sensor, their measurements are averaged together.
+
+    On an instantaneous sensor, each measurement is its own reading, so each would be posted;
+    with ``instantaneous_every``, only the first measurement in each step of that length is recorded, at its own moment,
+    so that a device sampled every few seconds is not posted every few seconds.
+
+    :param fm_client:           The client to post with.
+    :param logger:              Where to log to.
+    :param instantaneous_every: On an instantaneous sensor, record at most one measurement per step of this length; every one when not given.
     """
 
-    def __init__(self, fm_client: FlexMeasuresClient, logger: Logger | None = None):
+    def __init__(
+        self,
+        fm_client: FlexMeasuresClient,
+        logger: Logger | None = None,
+        instantaneous_every: timedelta | None = None,
+    ):
+        if instantaneous_every is not None and instantaneous_every <= timedelta(0):
+            raise ValueError(
+                f"instantaneous_every should be positive, but got {instantaneous_every}."
+            )
         self._fm_client = fm_client
         self._logger = logger or _LOGGER
+        self._instantaneous_every = instantaneous_every
+        #: Per instantaneous sensor, the latest step of ``instantaneous_every`` a measurement was taken in.
+        self._sampled: dict[int, datetime] = {}
         self._resolutions: dict[int, timedelta] = {}
         self._pending: dict[int, dict[datetime, list[float]]] = defaultdict(dict)
         self._attempts: dict[int, dict[datetime, int]] = defaultdict(dict)
@@ -100,11 +120,21 @@ class MeasurementRecorder:
             self._resolutions[sensor_id] = pd.Timedelta(resolution).to_pytimedelta()
         return self._resolutions[sensor_id]
 
+    def know_resolution(self, sensor_id: int, resolution: timedelta) -> None:
+        """Tell the recorder a sensor's resolution, as its owner knows it, so that it need not ask FlexMeasures."""
+        self._resolutions[sensor_id] = resolution
+
     async def add(
         self, sensor_id: int, measured_at: datetime, watts: float, now: datetime
     ) -> None:
         """Take one measurement, then record every step of this sensor that is over by now, in the background."""
         resolution = await self.resolution(sensor_id)
+        if not resolution and self._instantaneous_every is not None:
+            sample_step = step_of(measured_at, self._instantaneous_every)
+            latest = self._sampled.get(sensor_id)
+            if latest is not None and sample_step <= latest:
+                return
+            self._sampled[sensor_id] = sample_step
         step = step_of(measured_at, resolution)
         if step in self._recorded[sensor_id]:
             self._logger.debug(
