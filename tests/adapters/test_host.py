@@ -241,6 +241,19 @@ async def test_forecasts_are_resampled_to_whole_slots(client, host):
 
 
 @pytest.mark.asyncio
+async def test_a_forecast_can_be_believed_at_the_time_of_the_request_it_is_for(
+    client, host
+):
+    await host.start(RecordingAdapter())
+    request_time = T0 - timedelta(seconds=1)
+    await host.post_forecast(
+        "ev-1", T0, [timedelta(minutes=15)], ["2 kW"], prior=request_time
+    )
+    (post,) = client.posts
+    assert post["prior"] == request_time
+
+
+@pytest.mark.asyncio
 async def test_forecast_without_a_whole_slot_posts_nothing(client, host):
     await host.start(RecordingAdapter())
     assert (

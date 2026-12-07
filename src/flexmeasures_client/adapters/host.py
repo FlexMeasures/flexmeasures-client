@@ -416,8 +416,13 @@ class AdapterHost:
         start: datetime,
         durations: Sequence[timedelta],
         values: Sequence[Quantity],
+        *,
+        prior: datetime | None = None,
     ) -> int:
-        """Record a device's own forecast of its power, believed now.
+        """Record a device's own forecast of its power, believed at ``prior``, or now when not given.
+
+        Pass the belief time of a scheduling request about to be triggered as ``prior``, so that its schedule sees this forecast:
+        believed later than the request, it would not count.
 
         The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
         It is resampled to the host's resolution, as the duration-weighted mean over each slot it covers completely;
@@ -429,6 +434,8 @@ class AdapterHost:
         """
         handle = self._require_device(key)
         _require_aware(start, "start")
+        if prior is not None:
+            _require_aware(prior, "prior")
         if len(durations) != len(values):
             raise ValueError(
                 f"A forecast needs as many durations as values, but got {len(durations)} and {len(values)}."
@@ -477,7 +484,7 @@ class AdapterHost:
             duration=resolution.to_pytimedelta() * len(slot_values),
             values=slot_values,
             unit=self.sensor_unit,
-            prior=self._now(),
+            prior=self._now() if prior is None else prior,
         )
         return len(slot_values)
 
