@@ -228,11 +228,16 @@ so at the connection import is positive and export is negative.
 Reaction rules carry the economic intent of the plan; they are not a protection function.
 They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their bands,
 and on the controller's own measurements, timing and communication.
-Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection and local load balancing (such as a charger's dynamic load balancing),
+Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection,
 which should work independently of FlexMeasures and of these rules.
+A local load balancer, such as a charger's dynamic load balancing, holds a limit of its own by curtailing loads,
+usually set with a margin below the physical rating or at a contracted capacity: in effect a soft limit, enforced locally.
+Keep it in place; where its limit is also a site capacity in the flex-context, the plan avoids it, and the rules and the load balancer lean against the same limit.
+What the load balancer curtails shows to the rules as a deviation from the plan (or from the forecast, for a load FlexMeasures does not schedule),
+which lowers what the reacting devices are asked to absorb; so whichever of the two reacts first takes the rise.
 A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures enforces.
 The helpers in :mod:`flexmeasures_client.reaction` are provided as they are, without warranty (see the license);
-a controller that uses them keeps its own load balancing in place.
+a controller that uses them keeps the installation's own protection and load balancing in place.
 
 Opt in with ``react: true`` on the flex-model of each device that is to react:
 
