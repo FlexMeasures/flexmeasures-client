@@ -324,6 +324,22 @@ The setpoint is ``clip(p - react * excess, band)``, with ``p`` the slot's schedu
 and ``excess = deviation - clip(deviation, low, high)`` the part of the deviation outside the headroom (:func:`flexmeasures_client.reaction.excess`).
 When the house behaves as forecast and the plan sits on its balance point, the deviation is zero and the setpoint is the plan.
 
+Take a battery planned to discharge 1.137 kW of its 5 kW, on a site that imports 11.363 kW in that slot,
+with the price kink at 0 kW and a breach-priced import limit at 12 kW.
+Between the two, every kWh costs the same import price, so absorbing a deviation there gains nothing.
+The rule's headroom is the distance from the planned 11.363 kW to each of them, ``[-11.363, 0.637]``,
+and the battery absorbs only the part of a deviation beyond it:
+
+.. code-block:: python
+
+    from flexmeasures_client.reaction import ReactionRule
+
+    # The reference: 1.5 kW of base load plus an EV, without react, planned at 11 kW.
+    rule = ReactionRule(reference=12.5, react=1, band=[(-5.0, 5.0)], headroom=(-11.363, 0.637))
+    rule.react_to(p=-1.137, residual=2.0)  # 1.363 kW beyond the headroom: -2.5, so the site imports 12 kW
+    rule.react_to(p=-1.137, residual=0.5)  # within the headroom: -1.137, the plan; the site imports 11.863 kW
+    rule.react_to(p=-1.137, residual=-2.0)  # far from the price kink: -1.137; the site imports 9.363 kW
+
 Devices with operation modes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
