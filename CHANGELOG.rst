@@ -28,6 +28,11 @@ Changed
 * ``email`` and ``password`` are optional. Logs no longer show the payloads or headers of requests and responses, so that credentials and tokens stay out of them [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
 * The HEMS tutorial keeps no credentials in its files. It asks for them, or reuses a refresh token stored in the system keyring [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
 
+Fixed
+-----
+
+* ``create_storage_flex_context`` sends prices as ``consumption-price`` and ``production-price``, instead of the deprecated ``consumption-price-sensor`` and ``production-price-sensor`` fields. With those, FlexMeasures kept SoC minima as hard constraints, so a schedule failed as infeasible whenever they could not be met; and every schedule failed when the asset's own flex-context set ``consumption-price`` or ``production-price``. The new fields need FlexMeasures v0.23.0 or up [`#298 <https://github.com/FlexMeasures/flexmeasures-client/pull/298>`__]
+
 v0.10.0 | 2026-11-23
 ====================
 
