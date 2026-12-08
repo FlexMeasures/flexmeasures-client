@@ -264,3 +264,56 @@ async def test_interactive_prompts_only_for_missing_password(monkeypatch):
         client = FlexMeasuresClient(email="user@example.com")
         assert await client.get_access_token() == "new"
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_family_limit_logs_in_without_refresh_token(caplog):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            status=409,
+            payload={
+                "error": "refresh_token_family_limit",
+                "errors": ["Refresh-token family limit reached."],
+            },
+        )
+        mock.post(
+            BASE + "requestAuthToken", payload={"auth_token": "new", "user_id": 1}
+        )
+        client = FlexMeasuresClient(
+            "password", "test@test.test", use_refresh_tokens=True
+        )
+        with caplog.at_level(logging.WARNING):
+            assert await client.get_access_token() == "new"
+        assert client.refresh_token is None
+        assert "limit of refresh-token families" in caplog.text
+        calls = mock.requests[
+            ("POST", client.build_url("requestAuthToken", path="/api/"))
+        ]
+        assert calls[0].kwargs["json"] == {
+            "email": client.email,
+            "password": client.password,
+            "include-refresh-token": True,
+        }
+        assert calls[1].kwargs["json"] == {
+            "email": client.email,
+            "password": client.password,
+        }
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_other_login_conflict_does_not_fall_back():
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            status=409,
+            payload={"error": "something_else", "errors": ["Some other conflict."]},
+        )
+        client = FlexMeasuresClient(
+            "password", "test@test.test", use_refresh_tokens=True
+        )
+        with pytest.raises(ValueError, match="Some other conflict"):
+            await client.get_access_token()
+        mock.assert_called_once()
+        await client.close()

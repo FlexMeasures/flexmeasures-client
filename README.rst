@@ -309,7 +309,8 @@ for a new access and refresh token when an API request receives a 401 or
 again: supplied credentials are used if available, otherwise it prompts for
 missing credentials. A process without an interactive terminal must provide
 credentials or a valid refresh token. Older servers continue to use password
-login.
+login. If the user has reached the server's limit of refresh-token families,
+the client logs a warning and logs in without a refresh token.
 
 To reuse a token across runs, an application can use `keyring
 <https://keyring.readthedocs.io/en/latest/>`_ and a configured system keyring.

@@ -673,7 +673,7 @@ class FlexMeasuresClient:
             json_payload=payload,
             include_auth=False,
             pass_through_statuses=(
-                frozenset({422}) if self.use_refresh_tokens else frozenset()
+                frozenset({409, 422}) if self.use_refresh_tokens else frozenset()
             ),
         )
         # Older servers reject unknown fields. Only retry for that specific error.
@@ -683,6 +683,25 @@ class FlexMeasuresClient:
             )
             if "include-refresh-token" not in message or "Unknown field" not in message:
                 raise ValueError(f"Request failed with status code 422: {message}")
+        # A user with too many refresh-token families can still get an access token alone.
+        # Any other conflict is an error.
+        if status == 409:
+            if not (
+                isinstance(response, dict)
+                and response.get("error") == "refresh_token_family_limit"
+            ):
+                errors = response.get("errors") if isinstance(response, dict) else None
+                details = (
+                    ", ".join(str(error) for error in errors)
+                    if isinstance(errors, list)
+                    else str(response)
+                )
+                raise ValueError(f"Request failed with status code 409: {details}")
+            self.logger.warning(
+                "The server refused a new refresh token, because this user has reached its limit of refresh-token families. "
+                "Logging in without one, so each time the access token expires, the client logs in with the password again."
+            )
+        if status in (409, 422):
             del payload["include-refresh-token"]
             response, _ = await self.request(
                 uri="requestAuthToken",
