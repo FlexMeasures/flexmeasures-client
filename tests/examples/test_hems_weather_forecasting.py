@@ -18,7 +18,7 @@ from const import (  # noqa: E402
     TUTORIAL_START_DATE,
     weather_station_name,
 )
-from generate_solar_data import generate_rows  # noqa: E402
+from generate_solar_data import RESOLUTION_MINUTES, generate_rows  # noqa: E402
 from synthetic_weather import generate_weather_forecasts  # noqa: E402
 from utils.workflow_utils import (  # noqa: E402
     FORECASTING_PHASE,
@@ -26,6 +26,8 @@ from utils.workflow_utils import (  # noqa: E402
     SCHEDULING_PHASE,
     WORKFLOW_VERSION,
 )
+
+RESOLUTION = timedelta(minutes=RESOLUTION_MINUTES)
 
 
 def test_weather_vintages_cover_training_and_every_rolling_forecast():
@@ -41,12 +43,12 @@ def test_weather_vintages_cover_training_and_every_rolling_forecast():
             known = {}
             for forecast in forecasts:
                 assert forecast["prior"] <= forecast["start"]
-                assert forecast["duration"] == timedelta(hours=len(forecast["values"]))
+                assert forecast["duration"] == RESOLUTION * len(forecast["values"])
                 if forecast["prior"] <= vantage:
                     for i, value in enumerate(forecast["values"]):
-                        known[forecast["start"] + timedelta(hours=i)] = value
-            for lead in range(24):
-                at = vantage + timedelta(hours=lead)
+                        known[forecast["start"] + RESOLUTION * i] = value
+            for lead in range(24 * 60 // RESOLUTION_MINUTES):
+                at = vantage + RESOLUTION * lead
                 assert at in known
                 assert 0 <= known[at] <= 1000
                 if truth[at] == 0:
@@ -58,7 +60,7 @@ def test_weather_has_errors_but_beats_previous_day_persistence():
     forecast_errors, persistence_errors = [], []
     for forecast in generate_weather_forecasts():
         for i, value in enumerate(forecast["values"]):
-            at = forecast["start"] + timedelta(hours=i)
+            at = forecast["start"] + RESOLUTION * i
             yesterday = at - timedelta(days=1)
             if at - forecast["prior"] >= timedelta(days=1):
                 continue
@@ -69,7 +71,7 @@ def test_weather_has_errors_but_beats_previous_day_persistence():
     # Revisions for the same sunny event must differ, rather than copying truth.
     at = datetime.fromisoformat(TUTORIAL_START_DATE) + timedelta(days=14, hours=12)
     revisions = [
-        f["values"][int((at - f["start"]).total_seconds() / 3600)]
+        f["values"][int((at - f["start"]) / RESOLUTION)]
         for f in generate_weather_forecasts()
         if f["start"] <= at < f["start"] + f["duration"]
     ]
@@ -86,7 +88,7 @@ def test_weather_updates_each_step_and_improves_at_shorter_leads():
     errors = {}
     for forecast in forecasts:
         for i, value in enumerate(forecast["values"]):
-            at = forecast["start"] + timedelta(hours=i)
+            at = forecast["start"] + RESOLUTION * i
             if truth[at] > 0:
                 errors.setdefault(at, []).append(abs(value - truth[at]))
     # For a fixed daylight event, later issuances have smaller errors (apart
@@ -95,6 +97,23 @@ def test_weather_updates_each_step_and_improves_at_shorter_leads():
         assert all(new <= old + 0.011 for old, new in zip(revisions, revisions[1:]))
     assert sum(v[-1] for v in errors.values()) < sum(v[0] for v in errors.values())
     assert sum(v[-1] for v in errors.values()) > 0
+
+
+def test_solar_data_changes_at_every_quarter_hour():
+    irradiation_rows, pv_rows = generate_rows()
+    start = datetime.fromisoformat(TUTORIAL_START_DATE)
+    starts = [datetime.fromisoformat(t) for t, _ in irradiation_rows]
+    assert all(at - previous == RESOLUTION for previous, at in zip(starts, starts[1:]))
+    assert [t for t, _ in irradiation_rows] == [t for t, _ in pv_rows]
+    # Quarter-hour sampling must not repeat each hour's value four times,
+    # and consecutive quarter hours of a cloudy day genuinely differ.
+    cloudy_day = starts.index(start + timedelta(days=15, hours=10))
+    values = [value for _, value in irradiation_rows[cloudy_day : cloudy_day + 16]]
+    assert all(previous != value for previous, value in zip(values, values[1:]))
+    assert min(values) < 0.7 * max(values)
+    # PV power stays tied to the irradiance series.
+    for (_, irradiation), (_, pv_power) in zip(irradiation_rows, pv_rows):
+        assert pv_power == round(irradiation / 1000 * 10.0 * 0.85, 3)
 
 
 @pytest.mark.asyncio
