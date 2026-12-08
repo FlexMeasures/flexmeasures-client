@@ -81,7 +81,11 @@ async def check_response(
     if payload is None:
         payload = {}
     headers = response.headers
-    if status in pass_through_statuses:
+    # A 503 with a Retry-After header is waited for and retried even when 503 is passed through:
+    # the server asked to retry, which is what the caller would have to do anyway.
+    if status in pass_through_statuses and not (
+        status == 503 and "Retry-After" in headers
+    ):
         pass
     elif status == 202 and method.upper() == "GET":
         sleep_interval = self.request_retry_interval * (2**polling_step)

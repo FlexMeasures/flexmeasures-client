@@ -134,7 +134,7 @@ async def test_refresh_503_does_not_retry_or_send_password():
             use_refresh_tokens=True,
             refresh_token="original",
         )
-        with pytest.raises(ConnectionError, match="503"):
+        with pytest.raises(ConnectionError, match="503; its outcome may be unknown"):
             await client.get_headers(True)
         mock.assert_called_once()
         await client.close()
@@ -148,6 +148,28 @@ def refresh_requests(mock, client) -> list[dict]:
             ("POST", client.build_url("refreshAuthToken", path="/api/")), []
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_503_with_retry_after_waits_and_retries():
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "refreshAuthToken",
+            status=503,
+            payload={},
+            headers={"Retry-After": "0"},
+        )
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={"auth_token": "new", "refresh-token": "rotated"},
+        )
+        client = FlexMeasuresClient(
+            "password", "test@test.test", refresh_token="original"
+        )
+        assert (await client.get_headers(True))["Authorization"] == "new"
+        assert client.refresh_token == "rotated"
+        assert refresh_requests(mock, client) == [{"refresh-token": "original"}] * 2
+        await client.close()
 
 
 @pytest.mark.asyncio

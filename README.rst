@@ -360,7 +360,9 @@ requests within one instance only.
 A refresh request whose response is lost may already have rotated the token.
 The client retries a timed-out refresh once, with the same refresh token: if the
 server had rotated it, it rejects the reuse, and the client logs in again. If the
-retry times out as well, the client raises a ``ConnectionError``.
+retry times out as well, the client raises a ``ConnectionError``. A refresh
+answered with HTTP 503 is retried after the wait in its ``Retry-After`` header;
+without that header, the client raises a ``ConnectionError``.
 
 
 Development

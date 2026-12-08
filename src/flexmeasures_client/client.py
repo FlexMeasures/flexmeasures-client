@@ -397,7 +397,8 @@ class FlexMeasuresClient:
 
         ``pass_through_statuses`` is for callers that interpret particular HTTP
         statuses themselves. Such responses are returned without generic
-        polling or error handling.
+        polling or error handling,
+        except for a 503 with a ``Retry-After`` header, which is retried as above.
         """  # noqa: E501
         url = self.build_url(uri, path=path)
 
@@ -663,6 +664,7 @@ class FlexMeasuresClient:
                 if status == 401:
                     self.refresh_token = None
                 elif status == 503:
+                    # Without a Retry-After header, as a 503 with one is retried by the request loop.
                     raise ConnectionError(
                         "Refresh failed with HTTP 503; its outcome may be unknown."
                     )
