@@ -167,9 +167,19 @@ class AdapterHost:
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
         #: The latest grid limit set, as ``(power, start, end)``, in any direction.
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
-        #: The latest grid limit set per direction, as ``(power, start, end)``.
+        #: The latest grid limit set per direction, as ``(power, start, end)``; the limit in force at a moment is the control loop's
+        #: (see :meth:`SiteLoop.known_site_limits`), which stacks a temporary limit for a window on the standing one.
         self.site_limits: dict[str, tuple[Quantity, datetime, datetime]] = {}
-        self._unrecorded: set[str] = set()
+        #: The grid limits still to be posted to their sensors, in the order they were set, as ``(direction, power, start, end)``.
+        self._unrecorded_limits: list[tuple[str, Quantity, datetime, datetime]] = []
+        #: The temporary grid limits per direction (set for a window shorter than ``site_limit_horizon``), as ``(power, start, end)``,
+        #: posted again after a standing limit is, which would otherwise overwrite them on the sensor.
+        self._temporary_limits: dict[str, list[tuple[Quantity, datetime, datetime]]] = (
+            {}
+        )
+        #: Per limit sensor, the belief time of the latest limit posted to it, so a later one is believed at least a second later:
+        #: FlexMeasures keeps belief times to the second, and would not let a limit at the same belief time replace one it overlaps.
+        self._limit_priors: dict[int, datetime] = {}
         #: Per forecast sensor, the belief time of the latest forecast posted to it, and a lock that keeps its posts in order (see :meth:`post_forecast`).
         self._forecast_priors: dict[int, datetime] = {}
         self._forecast_locks: dict[int, asyncio.Lock] = {}
@@ -567,7 +577,7 @@ class AdapterHost:
     @property
     def site_limit_unrecorded(self) -> bool:
         """Whether a grid limit still has to reach FlexMeasures, as recording it failed."""
-        return bool(self._unrecorded)
+        return bool(self._unrecorded_limits)
 
     async def set_site_limit(
         self,
@@ -605,8 +615,10 @@ class AdapterHost:
             )
         self.site_limit = (power, start, end)
         self.site_limits[direction] = (power, start, end)
+        if end - start < self.site_limit_horizon:
+            self._temporary_limits.setdefault(direction, []).append((power, start, end))
         if self.site_capacity_sensor(direction) is not None:
-            self._unrecorded.add(direction)
+            self._unrecorded_limits.append((direction, power, start, end))
         try:
             await self.record_site_limit()
         finally:
@@ -614,28 +626,44 @@ class AdapterHost:
                 await listener(power, start, end, direction)
 
     async def record_site_limit(self) -> bool:
-        """Post the latest grid limit per direction to its flex-context sensor, unless it is recorded already; returns whether any was posted now.
+        """Post the grid limits set to their flex-context sensors, in the order they were set, unless recorded already; returns whether any was posted now.
 
         A control loop calls this before each scheduling request, so that a limit set while FlexMeasures could not be reached is recorded once it can,
         and the schedule takes it into account.
+        A standing limit is followed by the temporary limits of its direction still to end, posted again:
+        posted later, the standing limit's values would otherwise replace theirs on the sensor within their windows.
         """
         posted = False
-        for direction in SITE_LIMIT_DIRECTIONS:
-            if direction not in self._unrecorded:
-                continue
+        now = self._now()
+        while self._unrecorded_limits:
+            direction, power, start, end = self._unrecorded_limits[0]
             sensor_id = self.site_capacity_sensor(direction)  # type: ignore[arg-type]
             assert sensor_id is not None
-            power, start, end = self.site_limits[direction]
+            prior = now
+            last = self._limit_priors.get(sensor_id)
+            if last is not None and prior < last + timedelta(seconds=1):
+                prior = last + timedelta(seconds=1)
             await self.client.post_sensor_data(
                 sensor_id,
                 start=start,
                 duration=end - start,
                 values=[to_unit(power, self.sensor_unit, "power")],
                 unit=self.sensor_unit,
-                prior=self._now(),
+                prior=prior,
             )
-            self._unrecorded.discard(direction)
+            self._limit_priors[sensor_id] = prior
+            self._unrecorded_limits.pop(0)
             posted = True
+            if end - start >= self.site_limit_horizon:
+                again = [
+                    (direction, *temporary)
+                    for temporary in self._temporary_limits.get(direction, [])
+                    if temporary[2] > now
+                    and (direction, *temporary) not in self._unrecorded_limits
+                ]
+                self._unrecorded_limits[:0] = again
+        for direction, temporaries in self._temporary_limits.items():
+            self._temporary_limits[direction] = [t for t in temporaries if t[2] > now]
         return posted
 
     # What the host asks of devices

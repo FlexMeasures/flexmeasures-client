@@ -389,6 +389,37 @@ async def test_a_site_limit_that_could_not_be_recorded_is_recorded_later(client)
 
 
 @pytest.mark.asyncio
+async def test_a_curtailment_window_does_not_lose_the_standing_limit_on_its_sensor(
+    client,
+):
+    """A standing limit and a curtailment for a window both reach the limit's sensor, the standing one first,
+    so the curtailment overrides it only within its window, also when the standing limit could not be recorded before the curtailment came.
+    A standing limit recorded later is followed by the curtailments still to come, so it does not overwrite them.
+    """
+    host = AdapterHost(UnreachableClient(), site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    with pytest.raises(ConnectionError):
+        await host.set_site_limit("10 kW", T0)
+    with pytest.raises(ConnectionError):
+        await host.set_site_limit(
+            "1 kW", T0 + timedelta(seconds=30), T0 + timedelta(minutes=3, seconds=30)
+        )
+    host.client = client  # type: ignore[assignment]
+    assert await host.record_site_limit()
+    assert [(post["start"], post["values"]) for post in client.posts] == [
+        (T0, [10.0]),
+        (T0 + timedelta(seconds=30), [1.0]),
+    ]
+    await host.set_site_limit("8 kW", T0 + timedelta(seconds=10))
+    assert [(post["start"], post["values"]) for post in client.posts[2:]] == [
+        (T0 + timedelta(seconds=10), [8.0]),
+        (T0 + timedelta(seconds=30), [1.0]),
+    ]
+    # Each later post on the sensor is believed later, so FlexMeasures lets it replace what it overlaps.
+    priors = [post["prior"] for post in client.posts]
+    assert all(later > earlier for earlier, later in zip(priors, priors[1:]))
+
+
+@pytest.mark.asyncio
 async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     host = AdapterHost(client)  # type: ignore[arg-type]
     await host.start(RecordingAdapter())
