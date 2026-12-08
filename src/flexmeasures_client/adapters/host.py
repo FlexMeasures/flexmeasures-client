@@ -6,6 +6,7 @@ Each device gets its own asset, found again by the adapter's name and the device
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from logging import Logger, getLogger
@@ -169,6 +170,9 @@ class AdapterHost:
         #: The latest grid limit set per direction, as ``(power, start, end)``.
         self.site_limits: dict[str, tuple[Quantity, datetime, datetime]] = {}
         self._unrecorded: set[str] = set()
+        #: Per forecast sensor, the belief time of the latest forecast posted to it, and a lock that keeps its posts in order (see :meth:`post_forecast`).
+        self._forecast_priors: dict[int, datetime] = {}
+        self._forecast_locks: dict[int, asyncio.Lock] = {}
         #: Records measured power in the background, per slot rather than per sample (see :meth:`post_measurement`).
         self._recorder = MeasurementRecorder(
             _CurrentClient(self),  # type: ignore[arg-type]
@@ -455,6 +459,7 @@ class AdapterHost:
 
         Pass the belief time of a scheduling request about to be triggered as ``prior``, so that its schedule sees this forecast:
         believed later than the request, it would not count.
+        A forecast within the same second as the device's previous one is believed a second after it, as FlexMeasures keeps belief times to the second.
 
         The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
         It is resampled to the host's resolution, as the duration-weighted mean over each slot it covers completely;
@@ -510,14 +515,25 @@ class AdapterHost:
                 f"The forecast for device {key!r} covers no {resolution} slot completely; nothing recorded."
             )
             return 0
-        await self.client.post_sensor_data(
-            handle.sensors["power forecast"],
-            start=first.to_pydatetime(),
-            duration=resolution.to_pytimedelta() * len(slot_values),
-            values=slot_values,
-            unit=self.sensor_unit,
-            prior=self._now() if prior is None else prior,
-        )
+        sensor = handle.sensors["power forecast"]
+        believed = self._now() if prior is None else prior
+        # FlexMeasures keeps belief times to the second, so a second forecast for the same slots within one second would replace the first, which it refuses;
+        # it is believed a second after the previous one instead, so that it is the newer belief, as it is. The posts to one sensor go out in order.
+        async with self._forecast_locks.setdefault(sensor, asyncio.Lock()):
+            previous = self._forecast_priors.get(sensor)
+            if previous is not None and believed.replace(
+                microsecond=0
+            ) <= previous.replace(microsecond=0):
+                believed = previous.replace(microsecond=0) + timedelta(seconds=1)
+            await self.client.post_sensor_data(
+                sensor,
+                start=first.to_pydatetime(),
+                duration=resolution.to_pytimedelta() * len(slot_values),
+                values=slot_values,
+                unit=self.sensor_unit,
+                prior=believed,
+            )
+            self._forecast_priors[sensor] = believed
         return len(slot_values)
 
     async def observe_meter(self, when: datetime, power: Quantity) -> None:

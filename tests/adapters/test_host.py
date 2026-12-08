@@ -499,3 +499,19 @@ async def test_start_and_stop(host):
     with pytest.raises(TypeError, match="string with its unit"):
         await host.start(BareSafeLimit())
     assert host.adapter is None
+
+
+@pytest.mark.asyncio
+async def test_a_second_forecast_within_the_same_second_is_believed_a_second_later(
+    client, host
+):
+    """FlexMeasures keeps belief times to the second, so two forecasts for the same slots within one second would have the second replace the first, which it refuses.
+
+    Such as a car that leaves and another that arrives right after: the later forecast is believed a second after the earlier one, so it is the newer belief.
+    """
+    await host.start(RecordingAdapter())
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["0 kW"])
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["11 kW"])
+    first, second = client.posts
+    assert first["prior"] == T0
+    assert second["prior"] == T0 + timedelta(seconds=1)
