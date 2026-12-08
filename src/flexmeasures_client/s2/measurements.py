@@ -32,6 +32,9 @@ REMEMBERED_FOR = timedelta(days=7)
 ATTEMPTS = 3
 RETRY_AFTER = timedelta(seconds=30)
 
+#: How long a step is kept while the server cannot be reached at all: that is no refusal of the step, so it is not counted as a try.
+KEPT_WHILE_UNREACHABLE = timedelta(hours=24)
+
 #: The exceptions a post can raise when there is no defect in this code.
 POST_FAILURES = (
     ValueError,
@@ -96,6 +99,7 @@ class MeasurementRecorder:
         self._resolutions: dict[int, timedelta] = {}
         self._pending: dict[int, dict[datetime, list[float]]] = defaultdict(dict)
         self._attempts: dict[int, dict[datetime, int]] = defaultdict(dict)
+        self._retrying: set[int] = set()
         #: The recorded steps per sensor, in recording order, which is roughly chronological.
         self._recorded: dict[int, dict[datetime, None]] = defaultdict(dict)
         self._locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -168,6 +172,27 @@ class MeasurementRecorder:
                         unit=S2_POWER_UNIT,
                         prior=step + resolution,
                     )
+                except ConnectionError as exc:
+                    # The server cannot be reached: keep the step, and this sensor's later ones, until it can, within a day.
+                    failed = True
+                    if step + resolution >= now - KEPT_WHILE_UNREACHABLE:
+                        if step not in self._attempts[sensor_id]:
+                            self._attempts[sensor_id][step] = 0
+                            self._logger.warning(
+                                "Could not record measured power on sensor %s for %s; trying again later, keeping it until FlexMeasures can be reached: %s",
+                                sensor_id,
+                                step,
+                                exc,
+                            )
+                        break
+                    self._logger.error(
+                        "Giving up recording %s W of measured power on sensor %s for %s, as FlexMeasures could not be reached for %s: %s",
+                        samples,
+                        sensor_id,
+                        step,
+                        KEPT_WHILE_UNREACHABLE,
+                        exc,
+                    )
                 except POST_FAILURES as exc:
                     failed = True
                     attempts = self._attempts[sensor_id].get(step, 0) + 1
@@ -192,11 +217,14 @@ class MeasurementRecorder:
                 self._attempts[sensor_id].pop(step, None)
                 self._recorded[sensor_id][step] = None
             self._forget_before(sensor_id, now - REMEMBERED_FOR)
-        if failed:
+        # One retry per sensor at a time: while the server cannot be reached, every new measurement fails too, and each would start another.
+        if failed and sensor_id not in self._retrying:
+            self._retrying.add(sensor_id)
             self._in_background(self._retry(sensor_id, now))
 
     async def _retry(self, sensor_id: int, now: datetime) -> None:
         await asyncio.sleep(RETRY_AFTER.total_seconds())
+        self._retrying.discard(sensor_id)
         await self.record(sensor_id, now)
 
     async def settle(self) -> None:

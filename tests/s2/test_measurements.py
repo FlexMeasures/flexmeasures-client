@@ -120,6 +120,37 @@ async def test_a_step_that_keeps_failing_is_given_up_on_and_does_not_hold_up_the
 
 
 @pytest.mark.asyncio
+async def test_a_step_is_kept_while_the_server_cannot_be_reached_and_recorded_once_it_is_back(
+    caplog,
+):
+    """FlexMeasures was down for a few minutes: every new measurement tried again, and after three tries the step's mean was dropped for good."""
+    recorder, fm = _recorder()
+    calls = {"n": 0}
+
+    async def down_for_a_while(sensor_id, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 10:
+            raise ConnectionError(
+                "Error occurred while communicating with the API: Cannot connect"
+            )
+
+    fm.post_sensor_data.side_effect = down_for_a_while
+    with patch.object(measurements, "RETRY_AFTER", timedelta(milliseconds=5)):
+        await recorder.add(7, T, 1000, now=T + Q)
+        for i in range(1, 8):
+            await recorder.add(
+                7,
+                T + Q + timedelta(seconds=5 * i),
+                1000,
+                now=T + Q + timedelta(seconds=5 * i),
+            )
+        await recorder.settle()
+    assert "Giving up" not in caplog.text
+    assert recorder._pending[7].get(T) is None
+    assert T in recorder._recorded[7]
+
+
+@pytest.mark.asyncio
 async def test_two_measurements_for_one_sensor_at_once_post_each_step_once():
     """Two CEMs on one sensor, or a sample arriving while its step's post is in flight, posted it twice and then raised."""
     recorder, fm = _recorder()
