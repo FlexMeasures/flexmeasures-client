@@ -190,7 +190,8 @@ class FlexMeasuresClient:
     access_token: str | None = field(default=None, repr=False)
     use_refresh_tokens: bool = field(default=True, kw_only=True)
     refresh_token: str | None = field(default=None, repr=False, kw_only=True)
-    refresh_token_callback: Callable[[str], None] | None = field(
+    # Called with each new refresh token, and with None when the server rejected the refresh token, so that a stored copy can be removed.
+    refresh_token_callback: Callable[[str | None], None] | None = field(
         default=None, repr=False, kw_only=True
     )
     _auth_lock: asyncio.Lock = field(
@@ -663,6 +664,12 @@ class FlexMeasuresClient:
                 )
                 if status == 401:
                     self.refresh_token = None
+                    # Have a stored copy of the rejected token removed, in case the login below does not store a new one.
+                    try:
+                        self._call_refresh_token_callback(None)
+                    except RefreshTokenCallbackError:
+                        # Already logged; logging in may still store a new token over it.
+                        pass
                 elif status == 503:
                     # Without a Retry-After header, as a 503 with one is retried by the request loop.
                     raise ConnectionError(
@@ -731,23 +738,39 @@ class FlexMeasuresClient:
             )
         else:
             self._access_token_expiry = None
-        if refresh_token is not None and self.refresh_token_callback is not None:
-            try:
-                self.refresh_token_callback(refresh_token)
-            except Exception as exception:
-                # Where the server has just rotated the refresh token, the one stored before is no longer valid.
-                # The new tokens stay in memory, so this process can go on.
-                # The callback's own exception is wrapped, so that the request loop cannot mistake it for a timeout or a connection error and retry,
-                # and only its type is logged, as its message might contain the token.
+        if refresh_token is not None:
+            self._call_refresh_token_callback(refresh_token)
+        return access_token
+
+    def _call_refresh_token_callback(self, refresh_token: str | None) -> None:
+        """Pass a new refresh token to the refresh_token_callback, or None to have a rejected one forgotten.
+
+        The callback's own exception is wrapped in a RefreshTokenCallbackError,
+        so that the request loop cannot mistake it for a timeout or a connection error and retry.
+        Only its type is logged, as its message might contain the token.
+        """
+        if self.refresh_token_callback is None:
+            return
+        try:
+            self.refresh_token_callback(refresh_token)
+        except Exception as exception:
+            if refresh_token is None:
                 self.logger.error(
-                    f"The refresh_token_callback raised {type(exception).__name__}, so the new refresh token was not stored. "
-                    "The client goes on with the new tokens in memory."
+                    f"The refresh_token_callback raised {type(exception).__name__}, so the rejected refresh token may still be stored."
                 )
                 raise RefreshTokenCallbackError(
-                    "The refresh_token_callback failed to store the new refresh token. "
-                    "The client goes on with it in memory, but a later run cannot rely on the refresh token stored before."
+                    "The refresh_token_callback failed to forget the rejected refresh token."
                 ) from exception
-        return access_token
+            # Where the server has just rotated the refresh token, the one stored before is no longer valid.
+            # The new tokens stay in memory, so this process can go on.
+            self.logger.error(
+                f"The refresh_token_callback raised {type(exception).__name__}, so the new refresh token was not stored. "
+                "The client goes on with the new tokens in memory."
+            )
+            raise RefreshTokenCallbackError(
+                "The refresh_token_callback failed to store the new refresh token. "
+                "The client goes on with it in memory, but a later run cannot rely on the refresh token stored before."
+            ) from exception
 
     async def get_access_token(self) -> str:
         """Refresh or log in, then store and return the access token."""

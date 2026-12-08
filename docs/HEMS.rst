@@ -163,7 +163,8 @@ refresh. When upgrading from an earlier version, the keyring may supply an
 existing account automatically (its choice depends on the backend if several
 accounts exist); otherwise enter the email once to select the existing token.
 When the server issues or rotates a refresh token, the new token is saved; the
-password is not saved. An expired or revoked token requires a new login. This
+password is not saved. An expired or revoked token is removed from the keyring
+and requires a new login. This
 requires a usable system keyring backend; if none is available,
 the scripts continue with interactive login. Older servers that do not issue
 refresh tokens require a password each run. Do not run multiple clients with

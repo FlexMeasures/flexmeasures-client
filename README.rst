@@ -323,14 +323,18 @@ and account, so each account has its own entry:
 
 .. code-block:: python
 
-    from functools import partial
     import keyring
     from flexmeasures_client import FlexMeasuresClient
 
     service = "flexmeasures:ems.seita.energy"
     account = "email@example.com"  # keyring entry name, not a password
     saved_token = keyring.get_password(service, account)
-    save_token = partial(keyring.set_password, service, account)
+
+    def save_token(token):
+        if token is None:
+            keyring.delete_password(service, account)
+        else:
+            keyring.set_password(service, account, token)
 
     client = FlexMeasuresClient(
         host="ems.seita.energy", ssl=True, email=account,
@@ -342,13 +346,15 @@ and account, so each account has its own entry:
 If the entry is missing or rejected, the client prompts for the account password
 and the callback saves the resulting refresh token. The email can also be
 omitted when using a token; both credentials are then requested if login is
-needed. The callback receives the new token;
-``partial`` binds the service and account names, and other storage backends can
-bind whatever additional context they need. The callback runs synchronously after
-every issuance or rotation, and must replace the previous token. If it raises,
+needed. The callback receives the new token.
+When the server rejects the refresh token, the callback receives ``None``, so
+that it can remove the stored token, as ``delete_password`` does here. The
+callback runs synchronously after every issuance, rotation or rejection, and must
+replace the previous token. If it raises,
 the client logs an error and raises a ``RefreshTokenCallbackError`` from it,
 and the new token remains on ``client.refresh_token`` for recovery: the client
-goes on using it. Select a secure keyring backend appropriate to your environment.
+goes on using it. If it raises on ``None``, the client logs an error and goes on
+to log in. Select a secure keyring backend appropriate to your environment.
 
 Set ``use_refresh_tokens=False`` when constructing the client to disable refresh
 tokens and use password authentication. The client itself keeps credentials in

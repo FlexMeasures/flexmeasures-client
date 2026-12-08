@@ -190,3 +190,47 @@ async def test_keyring_write_failure_reports_that_token_may_have_rotated(monkeyp
         assert client.refresh_token == "rotated-token"
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_saved_token_is_removed_from_the_keyring(monkeypatch):
+    service = "flexmeasures-hems:http://localhost:5000"
+    store = {
+        (f"{service}:account", "default"): "user@example.com",
+        (service, "user@example.com"): "revoked-token",
+    }
+
+    class PasswordDeleteError(RuntimeError):
+        pass
+
+    def delete_password(service, email):
+        if store.pop((service, email), None) is None:
+            raise PasswordDeleteError("not found")
+
+    keyring = SimpleNamespace(
+        get_keyring=lambda: SimpleNamespace(priority=1),
+        get_password=lambda service, email: store.get((service, email)),
+        get_credential=lambda service, email: None,
+        set_password=lambda service, email, token: store.__setitem__(
+            (service, email), token
+        ),
+        delete_password=delete_password,
+        errors=SimpleNamespace(
+            KeyringError=RuntimeError, PasswordDeleteError=PasswordDeleteError
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "keyring", keyring)
+    # Without a terminal, the client cannot log in again, so the rejected token is only removed.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    client = FlexMeasuresClient()
+    try:
+        await configure_refresh_token_storage(client)
+        with aioresponses() as mock:
+            mock.post(
+                "http://localhost:5000/api/refreshAuthToken", status=401, payload={}
+            )
+            with pytest.raises(RuntimeError, match="no interactive terminal"):
+                await client.get_access_token()
+        assert (service, "user@example.com") not in store
+    finally:
+        await client.close()

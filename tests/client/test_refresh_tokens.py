@@ -678,3 +678,68 @@ async def test_failed_request_logs_no_headers_or_payload(caplog):
         assert "payload-secret" not in caplog.text
         assert "header-secret" not in caplog.text
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_token_is_forgotten_by_the_callback():
+    saved = []
+    with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", status=401, payload={})
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={"auth_token": "new", "refresh-token": "new-family"},
+        )
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            refresh_token="revoked",
+            refresh_token_callback=saved.append,
+        )
+        assert await client.get_access_token() == "new"
+        assert saved == [None, "new-family"]
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_token_is_forgotten_even_if_login_fails(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    saved = []
+    with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", status=401, payload={})
+        client = FlexMeasuresClient(
+            refresh_token="revoked", refresh_token_callback=saved.append
+        )
+        with pytest.raises(RuntimeError, match="no interactive terminal"):
+            await client.get_access_token()
+        assert saved == [None]
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_callback_failing_to_forget_a_rejected_token_does_not_stop_login(
+    caplog,
+):
+    saved = []
+
+    def store(token: str | None) -> None:
+        if token is None:
+            raise OSError("Keyring is locked.")
+        saved.append(token)
+
+    with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", status=401, payload={})
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={"auth_token": "new", "refresh-token": "new-family"},
+        )
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            refresh_token="revoked",
+            refresh_token_callback=store,
+        )
+        with caplog.at_level(logging.ERROR):
+            assert await client.get_access_token() == "new"
+        assert "rejected refresh token may still be stored" in caplog.text
+        assert saved == ["new-family"]
+        await client.close()

@@ -63,8 +63,15 @@ async def configure_refresh_token_storage(client: FlexMeasuresClient) -> None:
         print(f"Using saved FlexMeasures login for {email}.")
     client.email = email
 
-    def save_token(refresh_token: str) -> None:
+    def save_token(refresh_token: str | None) -> None:
         try:
+            if refresh_token is None:
+                # The server rejected the saved token, so it is of no use on a later run.
+                try:
+                    keyring.delete_password(service, email)
+                except keyring.errors.PasswordDeleteError:
+                    pass  # It was not saved.
+                return
             keyring.set_password(service, email, refresh_token)
             keyring.set_password(account_service, "default", email)
         except keyring.errors.KeyringError as exc:
