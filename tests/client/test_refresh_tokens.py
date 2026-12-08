@@ -608,3 +608,51 @@ async def test_failing_callback_at_login_raises_and_keeps_new_tokens():
         assert client.access_token == "access1"
         assert client.refresh_token == "refresh1"
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_logs_no_headers_or_payload(caplog):
+    with aioresponses() as mock:
+        mock.get(
+            BASE + "v3_0/sensors",
+            status=401,
+            payload={"hint": "payload-secret"},
+            headers={"Set-Cookie": "session=header-secret"},
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[])
+        client = FlexMeasuresClient(
+            "password", "test@test.test", access_token="old", refresh_token="r1"
+        )
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={"auth_token": "new", "refresh-token": "r2"},
+        )
+        with caplog.at_level(logging.DEBUG):
+            await client.get_sensors(parse_json_fields=False)
+        assert "Authentication failed with status 401" in caplog.text
+        assert "payload-secret" not in caplog.text
+        assert "header-secret" not in caplog.text
+        assert 'with"' not in caplog.text
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_request_logs_no_headers_or_payload(caplog):
+    with aioresponses() as mock:
+        mock.get(
+            BASE + "v3_0/sensors",
+            status=500,
+            payload={"detail": "payload-secret"},
+            headers={"Set-Cookie": "session=header-secret"},
+        )
+        client = FlexMeasuresClient("password", "test@test.test", access_token="a")
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(ConnectionError):
+                await client.get_sensors(parse_json_fields=False)
+        errors = [record for record in caplog.records if record.levelname == "ERROR"]
+        assert [record.getMessage() for record in errors] == [
+            "Request failed with status 500 for GET /api/v3_0/sensors."
+        ]
+        assert "payload-secret" not in caplog.text
+        assert "header-secret" not in caplog.text
+        await client.close()

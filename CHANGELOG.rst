@@ -25,7 +25,7 @@ Added
 Changed
 -------
 
-* ``email`` and ``password`` are optional. Debug logs no longer show the payloads of requests and responses, or the headers of requests, so that credentials and tokens stay out of them [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
+* ``email`` and ``password`` are optional. Logs no longer show the payloads or headers of requests and responses, so that credentials and tokens stay out of them [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
 * The HEMS tutorial keeps no credentials in its files. It asks for them, or reuses a refresh token stored in the system keyring [`#291 <https://github.com/FlexMeasures/flexmeasures-client/pull/291>`__]
 
 v0.10.0 | 2026-11-23

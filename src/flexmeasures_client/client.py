@@ -547,7 +547,7 @@ class FlexMeasuresClient:
             await response.json()
         status_msg = f"status: {response.status}"
         response_payload_msg = "payload: [redacted]"
-        headers_msg = f"headers: {response.headers}"
+        headers_msg = "headers: [redacted]"
 
         self.logger.debug("===== Response =====")
         self.logger.debug(status_msg)

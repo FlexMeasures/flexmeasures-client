@@ -111,12 +111,10 @@ async def check_response(
         polling_step += 1
         await asyncio.sleep(sleep_interval)
     elif status == 401 and reauth_once:
-        message = f"""Authentication failed with"
-        status: {status}
-        headers: {headers}
-        payload: {payload}.
-        Re-authenticating!"""
-        self.logger.debug(message)
+        # Headers and payload stay out of the log, as they may contain credentials or tokens.
+        self.logger.debug(
+            f"Authentication failed with status {status} for {method.upper()} {URL(url).path}. Re-authenticating."
+        )
         await self._authenticate(auth_token_used)
         reauth_once = False
     elif status == 429 or (status == 503 and "Retry-After" in headers):
@@ -150,12 +148,10 @@ async def check_response(
             f"Request failed with status code {status}: {payload.get('message')}"
         )
     else:
-        message = f"""
-        status: {status}
-        headers: {headers}
-        payload: {payload}.
-        """
-        self.logger.error(message)
+        # Headers and payload stay out of the log, as they may contain credentials or tokens.
+        self.logger.error(
+            f"Request failed with status {status} for {method.upper()} {URL(url).path}."
+        )
         # otherwise, raise if the status does not indicate okay
         response.raise_for_status()
     return polling_step, reauth_once, URL(url)
