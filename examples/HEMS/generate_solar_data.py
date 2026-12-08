@@ -3,7 +3,8 @@
 The values are synthetic, not observations or a production-grade PV model. Solar
 elevation sets the daylight envelope; hand-picked cloud-transmission profiles
 make the 21 days differ. PV production is derived from the same irradiance series
-so the two tutorial sensors do not contradict each other.
+so the two tutorial sensors do not contradict each other. Both series carry one value per quarter hour,
+and a fast cloud ripple varies them within the hour as well.
 
 Run ``python3 examples/HEMS/generate_solar_data.py`` from the repository root.
 """
@@ -19,6 +20,9 @@ DATA_DIR = Path(__file__).parent / "data"
 DAYS = 21
 PV_RATED_POWER_KW = 10.0
 PV_PERFORMANCE_RATIO = 0.85
+
+# FlexMeasures stores one event per quarter hour, like the other HEMS sensors.
+RESOLUTION_MINUTES = 15
 
 # Local clock hours. Intermediate values are linearly interpolated, yielding
 # gradual cloud changes while still allowing genuinely uneven production days.
@@ -42,6 +46,20 @@ PROFILE_LABELS = {
     "clouding": "Clouding over",
     "scattered": "Scattered clouds",
     "rain": "Rain clouds",
+}
+
+# Cloud edges move faster than the profile knots above, so each entry adds a
+# quarter-hour-scale ripple as an amplitude and a phase in radians. Broken and
+# scattered skies swirl much more than a uniformly overcast one.
+CLOUD_RIPPLE = {
+    "clear": (0.015, 0.4),
+    "thin_cloud": (0.025, 1.7),
+    "overcast": (0.03, 3.1),
+    "broken": (0.12, 0.9),
+    "clearing": (0.04, 2.6),
+    "clouding": (0.04, 4.4),
+    "scattered": (0.1, 5.2),
+    "rain": (0.03, 1.2),
 }
 
 # Days 15 and 16 are the first two scheduling days: one clear, one variable.
@@ -95,39 +113,53 @@ def solar_elevation_sine(at: datetime) -> float:
 
 
 def cloud_transmission(profile_name: str, local_hour: float) -> float:
-    """Interpolate the day's cloud factor between its weather-profile knots."""
+    """Interpolate the day's cloud factor between its weather-profile knots.
+
+    A deterministic ripple of a few dozen minutes is added on top,
+    so consecutive quarter hours differ instead of tracing the same smooth curve.
+    """
     profile = CLOUD_PROFILES[profile_name]
+    amplitude, phase = CLOUD_RIPPLE[profile_name]
+    ripple = amplitude * (
+        0.6 * math.sin(2 * math.pi * 0.8 * local_hour + phase)
+        + 0.4 * math.sin(2 * math.pi * 1.9 * local_hour + 2.4 * phase)
+    )
     for index in range(len(PROFILE_HOURS) - 1):
         left, right = PROFILE_HOURS[index : index + 2]
         if local_hour <= right:
             fraction = max(0.0, (local_hour - left) / (right - left))
-            return profile[index] + fraction * (profile[index + 1] - profile[index])
-    return profile[-1]
+            interpolated = profile[index] + fraction * (
+                profile[index + 1] - profile[index]
+            )
+            return max(0.0, min(1.0, interpolated + ripple))
+    return max(0.0, min(1.0, profile[-1] + ripple))
 
 
-def hourly_irradiance(start: datetime, profile_name: str) -> float:
-    """Average four quarter-hour samples, in W/m², over an hourly event."""
-    samples = []
-    for minutes in (7.5, 22.5, 37.5, 52.5):
-        at = start + timedelta(minutes=minutes)
-        elevation = solar_elevation_sine(at)
-        local_hour = at.hour + at.minute / 60 + at.second / 3600
-        # A simple winter clear-sky envelope, attenuated by the day's clouds.
-        samples.append(
-            1000 * elevation**0.85 * cloud_transmission(profile_name, local_hour)
-        )
-    return sum(samples) / len(samples)
+def interval_irradiance(start: datetime, profile_name: str) -> float:
+    """Clear-sky irradiance scaled by the day's clouds, in W/m², for one event.
+
+    The sky is sampled in the middle of the quarter-hour event,
+    which is what a sensor with that resolution would report.
+    """
+    at = start + timedelta(minutes=RESOLUTION_MINUTES / 2)
+    elevation = solar_elevation_sine(at)
+    local_hour = at.hour + at.minute / 60 + at.second / 3600
+    # A simple winter clear-sky envelope, attenuated by the day's clouds.
+    return 1000 * elevation**0.85 * cloud_transmission(profile_name, local_hour)
 
 
 def generate_rows() -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
     """Return matching irradiation (W/m²) and PV production (kW) rows."""
     start = datetime.fromisoformat(TUTORIAL_START_DATE)
+    steps_per_day = 24 * 60 // RESOLUTION_MINUTES
     irradiation_rows = []
     pv_rows = []
     for day_index, profile_name in enumerate(DAY_PROFILES):
-        for hour in range(24):
-            event_start = start + timedelta(days=day_index, hours=hour)
-            irradiance = round(hourly_irradiance(event_start, profile_name), 2)
+        for step in range(steps_per_day):
+            event_start = start + timedelta(
+                days=day_index, minutes=step * RESOLUTION_MINUTES
+            )
+            irradiance = round(interval_irradiance(event_start, profile_name), 2)
             pv_power = round(
                 irradiance / 1000 * PV_RATED_POWER_KW * PV_PERFORMANCE_RATIO,
                 3,
