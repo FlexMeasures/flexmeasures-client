@@ -34,6 +34,7 @@ from flexmeasures_client.exceptions import (
     JobFailedError,
     JobTimeoutError,
     RefreshTokenCallbackError,
+    RequestOutcomeUnknownError,
     WrongAPIVersionError,
     WrongHostError,
 )
@@ -463,7 +464,7 @@ class FlexMeasuresClient:
                             break
                     except asyncio.TimeoutError:
                         if not retry_on_timeout:
-                            raise ConnectionError(
+                            raise RequestOutcomeUnknownError(
                                 "Request timed out; its outcome is unknown."
                             )
                         sleep_interval = self.request_retry_interval * (2**polling_step)
@@ -656,13 +657,8 @@ class FlexMeasuresClient:
             if self.access_token is not None and self.access_token != previous_token:
                 return self.access_token
             if self.use_refresh_tokens and self.refresh_token:
-                response, status = await self.request(
-                    uri="refreshAuthToken",
-                    path="/api/",
-                    json_payload={"refresh-token": self.refresh_token},
-                    include_auth=False,
-                    pass_through_statuses=frozenset({401, 503}),
-                    retry_on_timeout=False,
+                response, status = await self._exchange_refresh_token(
+                    self.refresh_token
                 )
                 if status == 401:
                     self.refresh_token = None
@@ -673,6 +669,37 @@ class FlexMeasuresClient:
                 else:
                     return self._store_token_response(response, require_refresh=True)
             return await self._login()
+
+    async def _exchange_refresh_token(
+        self, refresh_token: str
+    ) -> tuple[dict | list, int]:
+        """Ask the server for a new access and refresh token, retrying once with the same refresh token if the response is lost.
+
+        A retry is never worse than giving up.
+        If the first request never reached the server, the retry succeeds.
+        If the server did rotate the token, it rejects the reused one with a 401 and revokes its family,
+        which was unusable anyway without the lost response, and the caller logs in again.
+        A second timeout raises a RequestOutcomeUnknownError.
+        """
+
+        async def exchange() -> tuple[dict | list, int]:
+            return await self.request(
+                uri="refreshAuthToken",
+                path="/api/",
+                json_payload={"refresh-token": refresh_token},
+                include_auth=False,
+                pass_through_statuses=frozenset({401, 503}),
+                retry_on_timeout=False,
+            )
+
+        try:
+            return await exchange()
+        except RequestOutcomeUnknownError:
+            self.logger.warning(
+                f"The refresh request timed out. Retrying it once with the same refresh token in {self.request_retry_interval} seconds."
+            )
+            await asyncio.sleep(self.request_retry_interval)
+        return await exchange()
 
     def _store_token_response(
         self, response: dict | list, *, require_refresh: bool = False

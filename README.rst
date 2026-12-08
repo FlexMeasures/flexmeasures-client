@@ -358,8 +358,9 @@ exchanges can invalidate the token family. The client coordinates concurrent
 requests within one instance only.
 
 A refresh request whose response is lost may already have rotated the token.
-The client does not automatically retry a timed-out refresh; the application may
-need to log in again.
+The client retries a timed-out refresh once, with the same refresh token: if the
+server had rotated it, it rejects the reuse, and the client logs in again. If the
+retry times out as well, the client raises a ``ConnectionError``.
 
 
 Development

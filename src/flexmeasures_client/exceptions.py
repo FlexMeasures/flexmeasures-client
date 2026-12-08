@@ -73,3 +73,11 @@ class RefreshTokenCallbackError(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class RequestOutcomeUnknownError(ConnectionError):
+    """Raised when a request that is not to be retried timed out, so that it is unknown whether the server handled it."""
+
+    def __init__(self, message):
+        self.message = message
+        super().__init__(self.message)

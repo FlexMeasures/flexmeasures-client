@@ -140,19 +140,78 @@ async def test_refresh_503_does_not_retry_or_send_password():
         await client.close()
 
 
+def refresh_requests(mock, client) -> list[dict]:
+    """Return the payloads of the refresh requests sent."""
+    return [
+        call.kwargs["json"]
+        for call in mock.requests.get(
+            ("POST", client.build_url("refreshAuthToken", path="/api/")), []
+        )
+    ]
+
+
 @pytest.mark.asyncio
-async def test_refresh_timeout_does_not_retry():
+async def test_refresh_timeout_retries_once_then_raises():
     with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", exception=asyncio.TimeoutError())
         mock.post(BASE + "refreshAuthToken", exception=asyncio.TimeoutError())
         client = FlexMeasuresClient(
             "password",
             "test@test.test",
             use_refresh_tokens=True,
             refresh_token="original",
+            request_retry_interval=0,
         )
         with pytest.raises(ConnectionError, match="outcome is unknown"):
             await client.get_headers(True)
-        mock.assert_called_once()
+        assert refresh_requests(mock, client) == [{"refresh-token": "original"}] * 2
+        # No login with the password either.
+        assert (
+            "POST",
+            client.build_url("requestAuthToken", path="/api/"),
+        ) not in mock.requests
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_timeout_is_retried_with_the_same_token():
+    with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", exception=asyncio.TimeoutError())
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={"auth_token": "new", "refresh-token": "rotated"},
+        )
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            refresh_token="original",
+            request_retry_interval=0,
+        )
+        assert (await client.get_headers(True))["Authorization"] == "new"
+        assert client.refresh_token == "rotated"
+        assert refresh_requests(mock, client) == [{"refresh-token": "original"}] * 2
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_timeout_then_rejected_reuse_logs_in():
+    with aioresponses() as mock:
+        mock.post(BASE + "refreshAuthToken", exception=asyncio.TimeoutError())
+        # The server had rotated the token, so it rejects its reuse.
+        mock.post(BASE + "refreshAuthToken", status=401, payload={})
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={"auth_token": "new", "refresh-token": "new-family"},
+        )
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            refresh_token="original",
+            request_retry_interval=0,
+        )
+        assert (await client.get_headers(True))["Authorization"] == "new"
+        assert client.refresh_token == "new-family"
+        assert refresh_requests(mock, client) == [{"refresh-token": "original"}] * 2
         await client.close()
 
 
