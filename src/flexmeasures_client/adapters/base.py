@@ -38,9 +38,9 @@ Control = Literal["limits", "profile"]
 """How a device is steered: within power limits it chooses its own power in (``"limits"``), or to the profile the limits narrow down to (``"profile"``)."""
 CONTROLS: tuple[str, ...] = ("limits", "profile")
 
-LimitReason = Literal["plan", "react", "grid-limit", "failsafe"]
-"""Why a limit was set: the schedule's plan, a live reaction to the meter, a change of the site's grid limit, or the failsafe when no fresh plan is there."""
-LIMIT_REASONS: tuple[str, ...] = ("plan", "react", "grid-limit", "failsafe")
+LimitReason = Literal["plan", "react", "grid-limit", "ramp", "failsafe"]
+"""Why a limit was set: the schedule's plan, a live reaction to the meter, a change of the site's grid limit, a ramp towards a higher command, or the failsafe when no fresh plan is there."""
+LIMIT_REASONS: tuple[str, ...] = ("plan", "react", "grid-limit", "ramp", "failsafe")
 
 SiteLimitDirection = Literal["consumption", "production", "both"]
 """Which way a site's grid limit applies: to consumption (import), to production (feed-in), or to both alike (a symmetric site power capacity)."""
