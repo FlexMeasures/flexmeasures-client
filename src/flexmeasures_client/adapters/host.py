@@ -180,6 +180,8 @@ class AdapterHost:
         #: Per limit sensor, the belief time of the latest limit posted to it, so a later one is believed at least a second later:
         #: FlexMeasures keeps belief times to the second, and would not let a limit at the same belief time replace one it overlaps.
         self._limit_priors: dict[int, datetime] = {}
+        #: Lets one caller record the grid limits at a time: a limit set while a scheduling request records them would otherwise have both work the same queue.
+        self._recording_limits = asyncio.Lock()
         #: Per forecast sensor, the belief time of the latest forecast posted to it, and a lock that keeps its posts in order (see :meth:`post_forecast`).
         self._forecast_priors: dict[int, datetime] = {}
         self._forecast_locks: dict[int, asyncio.Lock] = {}
@@ -633,6 +635,10 @@ class AdapterHost:
         A standing limit is followed by the temporary limits of its direction still to end, posted again:
         posted later, the standing limit's values would otherwise replace theirs on the sensor within their windows.
         """
+        async with self._recording_limits:
+            return await self._record_site_limits()
+
+    async def _record_site_limits(self) -> bool:
         posted = False
         now = self._now()
         while self._unrecorded_limits:

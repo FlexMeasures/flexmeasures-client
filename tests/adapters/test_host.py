@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -417,6 +418,27 @@ async def test_a_curtailment_window_does_not_lose_the_standing_limit_on_its_sens
     # Each later post on the sensor is believed later, so FlexMeasures lets it replace what it overlaps.
     priors = [post["prior"] for post in client.posts]
     assert all(later > earlier for earlier, later in zip(priors, priors[1:]))
+
+
+class SlowClient(StubClient):
+    """A client whose posts take a moment, as over a network, so that two recordings can overlap."""
+
+    async def post_sensor_data(self, sensor_id, **kwargs):
+        await asyncio.sleep(0.01)
+        return await super().post_sensor_data(sensor_id, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_grid_limits_recorded_by_two_callers_at_once_are_each_posted_once():
+    """A limit set while a scheduling request is recording the limits, as when a limit change and an urgent request come within a second,
+    has both record the same queue at once: each limit is posted once, and neither fails.
+    """
+    client = SlowClient()
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    host._unrecorded_limits.append(("consumption", "10 kW", T0, T0 + timedelta(days=7)))
+    await asyncio.gather(host.record_site_limit(), host.record_site_limit())
+    assert [post["values"] for post in client.posts] == [[10.0]]
+    assert not host.site_limit_unrecorded
 
 
 @pytest.mark.asyncio
