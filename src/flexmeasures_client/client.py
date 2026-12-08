@@ -33,6 +33,7 @@ from flexmeasures_client.exceptions import (
     InsufficientServerVersionError,
     JobFailedError,
     JobTimeoutError,
+    RefreshTokenCallbackError,
     WrongAPIVersionError,
     WrongHostError,
 )
@@ -702,7 +703,21 @@ class FlexMeasuresClient:
         else:
             self._access_token_expiry = None
         if refresh_token is not None and self.refresh_token_callback is not None:
-            self.refresh_token_callback(refresh_token)
+            try:
+                self.refresh_token_callback(refresh_token)
+            except Exception as exception:
+                # Where the server has just rotated the refresh token, the one stored before is no longer valid.
+                # The new tokens stay in memory, so this process can go on.
+                # The callback's own exception is wrapped, so that the request loop cannot mistake it for a timeout or a connection error and retry,
+                # and only its type is logged, as its message might contain the token.
+                self.logger.error(
+                    f"The refresh_token_callback raised {type(exception).__name__}, so the new refresh token was not stored. "
+                    "The client goes on with the new tokens in memory."
+                )
+                raise RefreshTokenCallbackError(
+                    "The refresh_token_callback failed to store the new refresh token. "
+                    "The client goes on with it in memory, but a later run cannot rely on the refresh token stored before."
+                ) from exception
         return access_token
 
     async def get_access_token(self) -> str:

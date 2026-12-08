@@ -346,8 +346,9 @@ needed. The callback receives the new token;
 ``partial`` binds the service and account names, and other storage backends can
 bind whatever additional context they need. The callback runs synchronously after
 every issuance or rotation, and must replace the previous token. If it raises,
-the error propagates and the new token remains on ``client.refresh_token`` for
-recovery. Select a secure keyring backend appropriate to your environment.
+the client logs an error and raises a ``RefreshTokenCallbackError`` from it,
+and the new token remains on ``client.refresh_token`` for recovery: the client
+goes on using it. Select a secure keyring backend appropriate to your environment.
 
 Set ``use_refresh_tokens=False`` when constructing the client to disable refresh
 tokens and use password authentication. The client itself keeps credentials in

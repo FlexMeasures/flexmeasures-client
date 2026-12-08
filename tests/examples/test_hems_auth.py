@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "HEMS"))
 from utils.auth_utils import configure_refresh_token_storage  # noqa: E402
 
 from flexmeasures_client import FlexMeasuresClient  # noqa: E402
+from flexmeasures_client.exceptions import RefreshTokenCallbackError  # noqa: E402
 
 
 def mock_terminal(monkeypatch):
@@ -182,10 +183,10 @@ async def test_keyring_write_failure_reports_that_token_may_have_rotated(monkeyp
                 "http://localhost:5000/api/refreshAuthToken",
                 payload={"auth_token": "access", "refresh-token": "rotated-token"},
             )
-            with pytest.raises(
-                RuntimeError, match="previous token may no longer be valid"
-            ):
+            with pytest.raises(RefreshTokenCallbackError) as raised:
                 await client.get_access_token()
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert "previous token may no longer be valid" in str(raised.value.__cause__)
         assert client.refresh_token == "rotated-token"
     finally:
         await client.close()

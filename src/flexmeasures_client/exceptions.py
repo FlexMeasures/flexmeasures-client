@@ -60,3 +60,16 @@ class JobTimeoutError(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class RefreshTokenCallbackError(Exception):
+    """Raised when the refresh_token_callback fails to take a new refresh token.
+
+    The client keeps the new tokens in memory and goes on working with them,
+    but where the server has just rotated the refresh token, the one stored before is no longer valid.
+    The callback's own exception is chained as the cause.
+    """
+
+    def __init__(self, message):
+        self.message = message
+        super().__init__(self.message)

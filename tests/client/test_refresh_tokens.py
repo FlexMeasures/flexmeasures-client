@@ -5,6 +5,7 @@ import pytest
 from aioresponses import aioresponses
 
 from flexmeasures_client import FlexMeasuresClient
+from flexmeasures_client.exceptions import RefreshTokenCallbackError
 
 BASE = "http://localhost:5000/api/"
 
@@ -484,4 +485,67 @@ async def test_failed_refresh_ahead_of_expiry_keeps_using_the_valid_token(
             await client.get_sensors(parse_json_fields=False)
         assert sensor_request_tokens(mock, client) == ["access1", "access1"]
         assert "Could not renew the access token ahead of its expiry" in caplog.text
+        await client.close()
+
+
+# A TimeoutError from the callback used to pass for a timed-out request, which the client retried, losing the new refresh token without a word.
+@pytest.mark.parametrize("error", [OSError, TimeoutError])
+@pytest.mark.asyncio
+async def test_failing_callback_after_rotation_raises_and_keeps_new_tokens(
+    caplog, error
+):
+    def store_nowhere(token: str) -> None:
+        raise error(f"Keyring is locked; could not store {token}.")
+
+    with aioresponses() as mock:
+        mock.get(BASE + "v3_0/sensors", status=401, payload={})
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={"auth_token": "access2", "refresh-token": "refresh2"},
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[])
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            access_token="access1",
+            refresh_token="refresh1",
+            refresh_token_callback=store_nowhere,
+            request_retry_interval=0,
+        )
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(RefreshTokenCallbackError) as raised:
+                await client.get_sensors(parse_json_fields=False)
+        assert isinstance(raised.value.__cause__, error)
+        assert "refresh2" not in str(raised.value)
+        errors = [record for record in caplog.records if record.levelname == "ERROR"]
+        assert len(errors) == 1 and "refresh_token_callback" in errors[0].getMessage()
+        assert all(
+            secret not in caplog.text
+            for secret in ["access1", "access2", "refresh1", "refresh2"]
+        )
+        # The process goes on with the new tokens.
+        assert client.access_token == "access2"
+        assert client.refresh_token == "refresh2"
+        assert await client.get_sensors(parse_json_fields=False) == []
+        assert sensor_request_tokens(mock, client) == ["access1", "access2"]
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_failing_callback_at_login_raises_and_keeps_new_tokens():
+    def store_nowhere(token: str) -> None:
+        raise OSError("Keyring is locked.")
+
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={"auth_token": "access1", "refresh-token": "refresh1"},
+        )
+        client = FlexMeasuresClient(
+            "password", "test@test.test", refresh_token_callback=store_nowhere
+        )
+        with pytest.raises(RefreshTokenCallbackError, match="refresh_token_callback"):
+            await client.get_access_token()
+        assert client.access_token == "access1"
+        assert client.refresh_token == "refresh1"
         await client.close()
