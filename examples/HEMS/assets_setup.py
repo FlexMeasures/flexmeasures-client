@@ -140,21 +140,21 @@ async def get_or_create_weather_station(client: FlexMeasuresClient):
     irradiation_sensor = await get_or_create_sensor(
         client,
         name="irradiation",
-        event_resolution="PT1H",
+        event_resolution="PT15M",
         unit="W/m²",
         generic_asset_id=weather_asset["id"],
     )
     await get_or_create_sensor(
         client,
         name="irradiation-forecast",
-        event_resolution="PT1H",
+        event_resolution="PT15M",
         unit="W/m²",
         generic_asset_id=weather_asset["id"],
     )
     cloud_coverage_sensor = await get_or_create_sensor(
         client,
         name="cloud-coverage",
-        event_resolution="PT1H",
+        event_resolution="PT15M",
         unit="%",
         generic_asset_id=weather_asset["id"],
     )

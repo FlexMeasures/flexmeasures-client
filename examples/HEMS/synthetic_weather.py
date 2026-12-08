@@ -14,13 +14,14 @@ from const import SIMULATION_STEP_HOURS, TUTORIAL_START_DATE
 from generate_solar_data import (
     CLOUD_PROFILES,
     DAY_PROFILES,
+    RESOLUTION_MINUTES,
     cloud_transmission,
     solar_elevation_sine,
 )
 
 
 def generate_weather_forecasts() -> list[dict]:
-    """Issue 48 hourly values each simulation step, including historical vintages.
+    """Issue 48 hours of quarter-hour values each simulation step, including historical vintages.
 
     Start an issuance one day before the data begins, so the first events
     already have a forecast. Clip at the measured series' boundaries.
@@ -30,6 +31,7 @@ def generate_weather_forecasts() -> list[dict]:
     start = datetime.fromisoformat(TUTORIAL_START_DATE)
     end = start + timedelta(days=len(DAY_PROFILES))
     step = timedelta(hours=SIMULATION_STEP_HOURS)
+    resolution = timedelta(minutes=RESOLUTION_MINUTES)
     if step <= timedelta(0):
         raise ValueError("SIMULATION_STEP_HOURS must be positive")
     forecasts = []
@@ -52,20 +54,19 @@ def generate_weather_forecasts() -> list[dict]:
             error_scale = 0.15 + 0.85 * lead_hours / 48
             timing_error = 0.8 * math.sin(day_index * 0.7 + 1)
             intensity_bias = 1 + 0.18 * math.sin(day_index * 0.9 + 0.4)
-            samples = []
-            for minutes in (7.5, 22.5, 37.5, 52.5):
-                sample_at = at + timedelta(minutes=minutes)
-                hour = sample_at.hour + sample_at.minute / 60 + sample_at.second / 3600
-                imperfect_cloud = (
-                    0.8 * cloud_transmission(profile_name, hour + timing_error)
-                    + 0.2 * mean_cloud
-                )
-                imperfect_cloud = max(0.0, min(1.0, imperfect_cloud * intensity_bias))
-                actual_cloud = cloud_transmission(profile_name, hour)
-                cloud = actual_cloud + error_scale * (imperfect_cloud - actual_cloud)
-                samples.append(1000 * solar_elevation_sine(sample_at) ** 0.85 * cloud)
-            values.append(round(sum(samples) / len(samples), 2))
-            at += timedelta(hours=1)
+            sample_at = at + resolution / 2
+            hour = sample_at.hour + sample_at.minute / 60 + sample_at.second / 3600
+            imperfect_cloud = (
+                0.8 * cloud_transmission(profile_name, hour + timing_error)
+                + 0.2 * mean_cloud
+            )
+            imperfect_cloud = max(0.0, min(1.0, imperfect_cloud * intensity_bias))
+            actual_cloud = cloud_transmission(profile_name, hour)
+            cloud = actual_cloud + error_scale * (imperfect_cloud - actual_cloud)
+            values.append(
+                round(1000 * solar_elevation_sine(sample_at) ** 0.85 * cloud, 2)
+            )
+            at += resolution
         forecasts.append(
             dict(
                 start=event_start,

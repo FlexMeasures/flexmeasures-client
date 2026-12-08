@@ -200,7 +200,8 @@ Observations and forecasts therefore share the future-regressor sensor, while
 the past regressor remains a separate sensor. The tutorial publishes a
 synthetic 48-hour irradiation forecast every simulation step (four hours by
 default, controlled by ``SIMULATION_STEP_HOURS``), including historical forecasts.
-Measurements on both sensors are recorded as known only at each hourly event's
+Both irradiation sensors carry quarter-hour values, like the other HEMS sensors.
+Measurements on both sensors are recorded as known only at each quarter-hour event's
 end. FlexMeasures v1.1.1 needs these realized values for
 the historical part of its future covariates; forecast-only history is discarded
 and cannot teach the model the relationship between irradiation and PV output.
