@@ -67,15 +67,43 @@ To get started with the FlexMeasures Client, first an account needs to be regist
 To create a local instance of FlexMeasures, follow the `FlexMeasures documentation <https://flexmeasures.readthedocs.io/en/latest/index.html>`_.
 Registering to a hosted FlexMeasures instance instead can be done through `Seita BV <https://seita.nl/>`_.
 
-In these examples we show how to set up the client to connect to either ``http://localhost:5000`` or ``https://ems.seita.energy``. To connect to a different host, adapt the host in the initialization of the client.
+For an interactive session, create a client without credentials. On the first
+request that needs authentication, it prompts for an email address and a
+password (without echoing the password):
 
-   .. code-block:: python
+The interactive prompt blocks the event loop while waiting for input. Supply
+credentials or a refresh token in applications that need other async work to
+continue during authentication.
+
+.. code-block:: python
 
     from flexmeasures_client import FlexMeasuresClient
 
-    async def main():
-        client = FlexMeasuresClient(host="localhost:5000", ssl=False, email="email@email.com", password="pw")
-        client = FlexMeasuresClient(host="ems.seita.energy", ssl=True, email="email@email.com", password="pw")
+    client = FlexMeasuresClient(host="ems.seita.energy", ssl=True)
+    # Use the client, then close its HTTP session:
+    # await client.get_assets()
+    # await client.close()
+
+You can instead pass ``email`` and ``password`` to the constructor, including
+for unattended programs:
+
+.. code-block:: python
+
+    client = FlexMeasuresClient(
+        host="ems.seita.energy", ssl=True, email=email, password=password,
+    )
+
+``host="localhost:5000", ssl=False`` connects to a local development server.
+
+With an existing refresh token, you can authenticate without a password:
+
+.. code-block:: python
+
+    client = FlexMeasuresClient(
+        host="ems.seita.energy", ssl=True, refresh_token=saved_token,
+    )
+
+See `Refresh tokens and secret storage`_ for how to save and reuse tokens.
 
 
 Retrieving available info
@@ -268,6 +296,79 @@ On FlexMeasures v0.33.0 and newer, the client polls the generic job endpoint
 until the forecasting job is complete, then retrieves its values. For more
 advanced options (training window, regressors, forecast frequency, etc.) see
 :doc:`forecasting`.
+
+
+.. _refresh-token-storage:
+
+Refresh tokens and secret storage
+=================================
+
+By default the client requests a refresh token at login. It exchanges that
+for a new access and refresh token when an API request receives a 401 or
+``get_access_token()`` is called. Where the server reports the access token's
+lifetime, the client also does so before a request once the access token is
+about to expire: when less than 10% of its lifetime, or a minute, is left
+(at most half its lifetime). If that fails because the server cannot be
+reached, the client goes on using the access token until it is rejected. If the refresh token is rejected, it logs in
+again: supplied credentials are used if available, otherwise it prompts for
+missing credentials. A process without an interactive terminal must provide
+credentials or a valid refresh token. Older servers continue to use password
+login. If the user has reached the server's limit of refresh-token families,
+the client logs a warning and logs in without a refresh token.
+
+To reuse a token across runs, an application can use `keyring
+<https://keyring.readthedocs.io/en/latest/>`_ and a configured system keyring.
+Install ``keyring`` separately. This example identifies the secret by server
+and account, so each account has its own entry:
+
+.. code-block:: python
+
+    import keyring
+    from flexmeasures_client import FlexMeasuresClient
+
+    service = "flexmeasures:ems.seita.energy"
+    account = "email@example.com"  # keyring entry name, not a password
+    saved_token = keyring.get_password(service, account)
+
+    def save_token(token):
+        if token is None:
+            keyring.delete_password(service, account)
+        else:
+            keyring.set_password(service, account, token)
+
+    client = FlexMeasuresClient(
+        host="ems.seita.energy", ssl=True, email=account,
+        refresh_token=saved_token,
+        refresh_token_callback=save_token,
+    )
+    # Use the client, then await client.close().
+
+If the entry is missing or rejected, the client prompts for the account password
+and the callback saves the resulting refresh token. The email can also be
+omitted when using a token; both credentials are then requested if login is
+needed. The callback receives the new token.
+When the server rejects the refresh token, the callback receives ``None``, so
+that it can remove the stored token, as ``delete_password`` does here. The
+callback runs synchronously after every issuance, rotation or rejection, and must
+replace the previous token. If it raises,
+the client logs an error and raises a ``RefreshTokenCallbackError`` from it,
+and the new token remains on ``client.refresh_token`` for recovery: the client
+goes on using it. If it raises on ``None``, the client logs an error and goes on
+to log in. Select a secure keyring backend appropriate to your environment.
+
+Set ``use_refresh_tokens=False`` when constructing the client to disable refresh
+tokens and use password authentication. The client itself keeps credentials in
+memory and does not write them to disk. Protect refresh tokens, use TLS, and do
+not share a refresh token between client instances or processes: concurrent
+exchanges can invalidate the token family. The client coordinates concurrent
+requests within one instance only.
+
+A refresh request whose response is lost may already have rotated the token.
+The client retries a timed-out refresh once, with the same refresh token: if the
+server had rotated it, it rejects the reuse, and the client logs in again. If the
+retry times out as well, the client raises a ``ConnectionError``. A refresh
+answered with HTTP 503 is retried after the wait in its ``Retry-After`` header;
+without that header, the client raises a ``ConnectionError``.
 
 
 Development

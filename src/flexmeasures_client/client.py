@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import logging
 import os
 import re
 import socket
+import sys
 import time
 import warnings
 from dataclasses import InitVar, dataclass, field
@@ -31,11 +33,17 @@ from flexmeasures_client.exceptions import (
     InsufficientServerVersionError,
     JobFailedError,
     JobTimeoutError,
+    RefreshTokenCallbackError,
+    RequestOutcomeUnknownError,
     WrongAPIVersionError,
     WrongHostError,
 )
 from flexmeasures_client.response_handling import check_for_status, check_response
-from flexmeasures_client.utils import apply_deprecated_parameter_aliases, merge_updates
+from flexmeasures_client.utils import (
+    apply_deprecated_parameter_aliases,
+    merge_updates,
+    prompt_for_input,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +66,12 @@ JOB_POLLING_TIMEOUT = 600.0  # seconds, total budget for a job to finish
 INGESTION_POLLING_INTERVAL = 0.1  # seconds, first wait between ingestion polls
 INGESTION_POLLING_MAX_INTERVAL = 5.0  # seconds, cap on the backing-off wait
 INGESTION_POLLING_TIMEOUT = 60.0  # seconds, total budget for ingestion to finish
+
+# An access token whose lifetime the server reported is renewed before a request,
+# once less than this share of its lifetime is left,
+ACCESS_TOKEN_RENEWAL_SHARE = 0.1
+# or less than this many seconds, whichever is more.
+ACCESS_TOKEN_RENEWAL_MIN_MARGIN = 60.0  # seconds
 
 # Terminal job states, as reported by GET /api/v3_0/jobs/<uuid>
 JOB_STATUS_FINISHED = "FINISHED"
@@ -99,6 +113,11 @@ def _parse_asset_json_fields(asset: dict) -> None:
 def _parse_sensor_json_fields(sensor: dict) -> None:
     """Parse JSON fields in a sensor dictionary in-place."""
     _parse_json_field(sensor, "attributes")
+
+
+def _monotonic() -> float:
+    """Return the clock that access-token expiry is measured on."""
+    return time.monotonic()
 
 
 def _server_version_at_least(server_version: str | None, minimum: str) -> bool:
@@ -161,14 +180,27 @@ def _describe_failed_job(job_id: str, job: dict) -> str:
 class FlexMeasuresClient:
     """Main class for connecting to the FlexMeasures API."""
 
-    password: str
-    email: str
+    password: str | None = field(default=None, repr=False)
+    email: str | None = None
     host: str = "localhost:5000"
     port: int | None = None
     ssl: bool = False
     api_version: str = API_VERSION
     path: str = f"/api/{api_version}/"
-    access_token: str | None = None
+    access_token: str | None = field(default=None, repr=False)
+    use_refresh_tokens: bool = field(default=True, kw_only=True)
+    refresh_token: str | None = field(default=None, repr=False, kw_only=True)
+    # Called with each new refresh token, and with None when the server rejected the refresh token, so that a stored copy can be removed.
+    refresh_token_callback: Callable[[str | None], None] | None = field(
+        default=None, repr=False, kw_only=True
+    )
+    _auth_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False
+    )
+    # The access token whose expiry is known, when it expires on the _monotonic() clock, and its lifetime in seconds.
+    _access_token_expiry: tuple[str, float, float] | None = field(
+        default=None, init=False, repr=False
+    )
 
     # These govern the HTTP request/retry loop used throughout the client: auth,
     # version discovery, assets and sensors, data I/O, trigger requests, result
@@ -242,7 +274,7 @@ class FlexMeasuresClient:
         if self.session is None:
             self.session = ClientSession()
 
-        if not re.match(r".+\@.+\..+", self.email):
+        if self.email is not None and not re.match(r".+\@.+\..+", self.email):
             raise EmailValidationError(
                 f"{self.email} is not an email address format string"
             )
@@ -270,7 +302,7 @@ class FlexMeasuresClient:
                 f"https: // should not be included in {self.host}."
                 f"To use https: // set ssl=True and host={host_without_scheme}"
             )
-        if len(self.password) < 1:
+        if self.password == "":
             raise EmptyPasswordError("password cannot be empty")
         self.determine_port()
 
@@ -342,6 +374,7 @@ class FlexMeasuresClient:
         minimum_server_version: str | None = None,
         minimum_server_version_msg: str | None = None,
         pass_through_statuses: frozenset[int] = frozenset(),
+        retry_on_timeout: bool = True,
     ) -> tuple[dict | list, int]:
         """Send a request to FlexMeasures.
 
@@ -365,7 +398,8 @@ class FlexMeasuresClient:
 
         ``pass_through_statuses`` is for callers that interpret particular HTTP
         statuses themselves. Such responses are returned without generic
-        polling or error handling.
+        polling or error handling,
+        except for a 503 with a ``Retry-After`` header, which is retried as above.
         """  # noqa: E501
         url = self.build_url(uri, path=path)
 
@@ -408,6 +442,7 @@ class FlexMeasuresClient:
                             reauth_once=reauth_once,
                             pass_through_statuses=pass_through_statuses,
                             rate_limit_callback=report_rate_limit,
+                            auth_token_used=headers.get("Authorization"),
                         )
                         if (
                             response.status < 300
@@ -430,6 +465,10 @@ class FlexMeasuresClient:
                                     self.logger.info(message)
                             break
                     except asyncio.TimeoutError:
+                        if not retry_on_timeout:
+                            raise RequestOutcomeUnknownError(
+                                "Request timed out; its outcome is unknown."
+                            )
                         sleep_interval = self.request_retry_interval * (2**polling_step)
                         message = f"Client request timeout occurred while connecting to the API. Polling step: {polling_step}. Retrying in {sleep_interval} seconds..."  # noqa: E501
                         self.logger.debug(message)
@@ -477,12 +516,13 @@ class FlexMeasuresClient:
         reauth_once: bool = True,
         pass_through_statuses: frozenset[int] = frozenset(),
         rate_limit_callback: Callable[[str], None] | None = None,
+        auth_token_used: str | None = None,
     ) -> tuple[ClientResponse, int, bool, URL]:
         url_msg = f"url: {url}"
-        json_msg = f"payload: {json_payload}"
+        json_msg = "payload: [redacted]"
         params_msg = f"params: {params}"
         method_msg = f"method: {method}"
-        headers_msg = f"headers: {headers}"
+        headers_msg = "headers: [redacted]"
         self.logger.debug("===== Request =====")
         self.logger.debug(url_msg)
         self.logger.debug(json_msg)
@@ -506,10 +546,10 @@ class FlexMeasuresClient:
                 ssl=self.ssl,
                 allow_redirects=False,
             )
-            payload = await response.json()
+            await response.json()
         status_msg = f"status: {response.status}"
-        response_payload_msg = f"payload: {payload}"
-        headers_msg = f"headers: {response.headers}"
+        response_payload_msg = "payload: [redacted]"
+        headers_msg = "headers: [redacted]"
 
         self.logger.debug("===== Response =====")
         self.logger.debug(status_msg)
@@ -538,6 +578,7 @@ class FlexMeasuresClient:
             method=method,
             pass_through_statuses=pass_through_statuses,
             rate_limit_callback=rate_limit_callback,
+            auth_token_used=auth_token_used,
         )
         return response, polling_step, reauth_once, url
 
@@ -564,7 +605,9 @@ class FlexMeasuresClient:
         if include_auth:
             access_token = self.access_token
             if access_token is None:
-                access_token = await self.get_access_token()
+                access_token = await self._authenticate(None)
+            elif self._access_token_expires_soon():
+                access_token = await self._renew_access_token(access_token)
             headers |= {"Authorization": access_token}
         return headers
 
@@ -577,24 +620,227 @@ class FlexMeasuresClient:
         )
         return url
 
-    async def get_access_token(self) -> str:
-        """Get access token, store it on the FlexMeasuresClient, and return it."""
-        response, _status = await self.request(
-            uri="requestAuthToken",
-            path="/api/",
-            json_payload={
-                "email": self.email,
-                "password": self.password,
-            },
-            include_auth=False,
+    def _access_token_expires_soon(self) -> bool:
+        """Tell whether the access token is so close to its expiry that it should be renewed before it is used.
+
+        That is the case once less than 10% of its lifetime, or 60 seconds, is left, whichever is more.
+        The margin is at most half the lifetime, so that a short-lived token is not renewed before every request.
+        Without a lifetime from the server, as from a server without refresh tokens, or with a lifetime of 0, which means no expiry, the token is only renewed once the server rejects it.
+        """
+        if self._access_token_expiry is None:
+            return False
+        token, expires_at, lifetime = self._access_token_expiry
+        if token != self.access_token:
+            # The access token was replaced from outside the client.
+            return False
+        margin = min(
+            max(ACCESS_TOKEN_RENEWAL_SHARE * lifetime, ACCESS_TOKEN_RENEWAL_MIN_MARGIN),
+            lifetime / 2,
         )
+        return expires_at - _monotonic() < margin
+
+    async def _renew_access_token(self, access_token: str) -> str:
+        """Refresh or log in ahead of the access token's expiry.
+
+        The token is still valid, so when the server cannot be reached, it is used until the server rejects it,
+        and a rejection leads to another attempt to authenticate.
+        """
+        try:
+            return await self._authenticate(access_token)
+        except ConnectionError as exception:
+            self.logger.warning(
+                f"Could not renew the access token ahead of its expiry, so it is used until the server rejects it: {exception}"
+            )
+            return access_token
+
+    async def _authenticate(self, previous_token: str | None) -> str:
+        """Refresh or log in once, even when several requests receive a 401."""
+        async with self._auth_lock:
+            if self.access_token is not None and self.access_token != previous_token:
+                return self.access_token
+            if self.use_refresh_tokens and self.refresh_token:
+                response, status = await self._exchange_refresh_token(
+                    self.refresh_token
+                )
+                if status == 401:
+                    self.refresh_token = None
+                    # Have a stored copy of the rejected token removed, in case the login below does not store a new one.
+                    try:
+                        self._call_refresh_token_callback(None)
+                    except RefreshTokenCallbackError:
+                        # Already logged; logging in may still store a new token over it.
+                        pass
+                elif status == 503:
+                    # Without a Retry-After header, as a 503 with one is retried by the request loop.
+                    raise ConnectionError(
+                        "Refresh failed with HTTP 503; its outcome may be unknown."
+                    )
+                else:
+                    return self._store_token_response(response, require_refresh=True)
+            return await self._login()
+
+    async def _exchange_refresh_token(
+        self, refresh_token: str
+    ) -> tuple[dict | list, int]:
+        """Ask the server for a new access and refresh token, retrying once with the same refresh token if the response is lost.
+
+        A retry is never worse than giving up.
+        If the first request never reached the server, the retry succeeds.
+        If the server did rotate the token, it rejects the reused one with a 401 and revokes its family,
+        which was unusable anyway without the lost response, and the caller logs in again.
+        A second timeout raises a RequestOutcomeUnknownError.
+        """
+
+        async def exchange() -> tuple[dict | list, int]:
+            return await self.request(
+                uri="refreshAuthToken",
+                path="/api/",
+                json_payload={"refresh-token": refresh_token},
+                include_auth=False,
+                pass_through_statuses=frozenset({401, 503}),
+                retry_on_timeout=False,
+            )
+
+        try:
+            return await exchange()
+        except RequestOutcomeUnknownError:
+            self.logger.warning(
+                f"The refresh request timed out. Retrying it once with the same refresh token in {self.request_retry_interval} seconds."
+            )
+            await asyncio.sleep(self.request_retry_interval)
+        return await exchange()
+
+    def _store_token_response(
+        self, response: dict | list, *, require_refresh: bool = False
+    ) -> str:
         if not isinstance(response, dict):
             raise ValueError(
-                f"Expected a JSON object from requestAuthToken, but got a {type(response).__name__}."
+                "Expected a JSON object from requestAuthToken, but got a "
+                f"{type(response).__name__}."
             )
-        access_token: str = response["auth_token"]
+        access_token = response["auth_token"]
+        refresh_token = response.get("refresh-token")
+        if require_refresh and not isinstance(refresh_token, str):
+            raise ValueError("Refresh response did not contain a refresh token.")
         self.access_token = access_token
+        self.refresh_token = refresh_token
+        # The server reports the access token's lifetime in seconds along with a refresh token, where 0 means no expiry.
+        expires_in = response.get("expires-in")
+        if (
+            isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            and expires_in > 0
+        ):
+            self._access_token_expiry = (
+                access_token,
+                _monotonic() + expires_in,
+                float(expires_in),
+            )
+        else:
+            self._access_token_expiry = None
+        if refresh_token is not None:
+            self._call_refresh_token_callback(refresh_token)
         return access_token
+
+    def _call_refresh_token_callback(self, refresh_token: str | None) -> None:
+        """Pass a new refresh token to the refresh_token_callback, or None to have a rejected one forgotten.
+
+        The callback's own exception is wrapped in a RefreshTokenCallbackError,
+        so that the request loop cannot mistake it for a timeout or a connection error and retry.
+        Only its type is logged, as its message might contain the token.
+        """
+        if self.refresh_token_callback is None:
+            return
+        try:
+            self.refresh_token_callback(refresh_token)
+        except Exception as exception:
+            if refresh_token is None:
+                self.logger.error(
+                    f"The refresh_token_callback raised {type(exception).__name__}, so the rejected refresh token may still be stored."
+                )
+                raise RefreshTokenCallbackError(
+                    "The refresh_token_callback failed to forget the rejected refresh token."
+                ) from exception
+            # Where the server has just rotated the refresh token, the one stored before is no longer valid.
+            # The new tokens stay in memory, so this process can go on.
+            self.logger.error(
+                f"The refresh_token_callback raised {type(exception).__name__}, so the new refresh token was not stored. "
+                "The client goes on with the new tokens in memory."
+            )
+            raise RefreshTokenCallbackError(
+                "The refresh_token_callback failed to store the new refresh token. "
+                "The client goes on with it in memory, but a later run cannot rely on the refresh token stored before."
+            ) from exception
+
+    async def get_access_token(self) -> str:
+        """Refresh or log in, then store and return the access token."""
+        return await self._authenticate(self.access_token)
+
+    async def _login(self) -> str:
+        """Log in with credentials and store and return the access token."""
+        if self.email is None or self.password is None:
+            if not sys.stdin.isatty():
+                raise RuntimeError(
+                    "Email and password are required for login; no interactive terminal is available."
+                )
+            if self.email is None:
+                email = prompt_for_input("FlexMeasures email: ", input)
+                if not re.match(r".+\@.+\..+", email):
+                    raise EmailValidationError(
+                        f"{email} is not an email address format string"
+                    )
+                self.email = email
+            if self.password is None:
+                password = prompt_for_input("FlexMeasures password: ", getpass.getpass)
+                if not password:
+                    raise EmptyPasswordError("password cannot be empty")
+                self.password = password
+        payload: dict[str, Any] = {"email": self.email, "password": self.password}
+        if self.use_refresh_tokens:
+            payload["include-refresh-token"] = True
+        response, status = await self.request(
+            uri="requestAuthToken",
+            path="/api/",
+            json_payload=payload,
+            include_auth=False,
+            pass_through_statuses=(
+                frozenset({409, 422}) if self.use_refresh_tokens else frozenset()
+            ),
+        )
+        # Older servers reject unknown fields. Only retry for that specific error.
+        if status == 422:
+            message = (
+                str(response.get("message", "")) if isinstance(response, dict) else ""
+            )
+            if "include-refresh-token" not in message or "Unknown field" not in message:
+                raise ValueError(f"Request failed with status code 422: {message}")
+        # A user with too many refresh-token families can still get an access token alone.
+        # Any other conflict is an error.
+        if status == 409:
+            if not (
+                isinstance(response, dict)
+                and response.get("error") == "refresh_token_family_limit"
+            ):
+                errors = response.get("errors") if isinstance(response, dict) else None
+                details = (
+                    ", ".join(str(error) for error in errors)
+                    if isinstance(errors, list)
+                    else str(response)
+                )
+                raise ValueError(f"Request failed with status code 409: {details}")
+            self.logger.warning(
+                "The server refused a new refresh token, because this user has reached its limit of refresh-token families. "
+                "Logging in without one, so each time the access token expires, the client logs in with the password again."
+            )
+        if status in (409, 422):
+            del payload["include-refresh-token"]
+            response, _ = await self.request(
+                uri="requestAuthToken",
+                path="/api/",
+                json_payload=payload,
+                include_auth=False,
+            )
+        return self._store_token_response(response)
 
     async def get_versions(self):
         """Get the FlexMeasures version and the supported API versions of the FlexMeasures server.

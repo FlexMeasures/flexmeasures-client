@@ -59,6 +59,7 @@ async def check_response(
     method: str = "GET",
     pass_through_statuses: frozenset[int] = frozenset(),
     rate_limit_callback: Callable[[str], None] | None = None,
+    auth_token_used: str | None = None,
 ) -> tuple[int, bool, URL]:
     """
     <300: passes
@@ -80,7 +81,11 @@ async def check_response(
     if payload is None:
         payload = {}
     headers = response.headers
-    if status in pass_through_statuses:
+    # A 503 with a Retry-After header is waited for and retried even when 503 is passed through:
+    # the server asked to retry, which is what the caller would have to do anyway.
+    if status in pass_through_statuses and not (
+        status == 503 and "Retry-After" in headers
+    ):
         pass
     elif status == 202 and method.upper() == "GET":
         sleep_interval = self.request_retry_interval * (2**polling_step)
@@ -110,13 +115,11 @@ async def check_response(
         polling_step += 1
         await asyncio.sleep(sleep_interval)
     elif status == 401 and reauth_once:
-        message = f"""Authentication failed with"
-        status: {status}
-        headers: {headers}
-        payload: {payload}.
-        Re-authenticating!"""
-        self.logger.debug(message)
-        await self.get_access_token()
+        # Headers and payload stay out of the log, as they may contain credentials or tokens.
+        self.logger.debug(
+            f"Authentication failed with status {status} for {method.upper()} {URL(url).path}. Re-authenticating."
+        )
+        await self._authenticate(auth_token_used)
         reauth_once = False
     elif status == 429 or (status == 503 and "Retry-After" in headers):
         sleep_interval = parse_retry_after(headers.get("Retry-After"))
@@ -149,12 +152,10 @@ async def check_response(
             f"Request failed with status code {status}: {payload.get('message')}"
         )
     else:
-        message = f"""
-        status: {status}
-        headers: {headers}
-        payload: {payload}.
-        """
-        self.logger.error(message)
+        # Headers and payload stay out of the log, as they may contain credentials or tokens.
+        self.logger.error(
+            f"Request failed with status {status} for {method.upper()} {URL(url).path}."
+        )
         # otherwise, raise if the status does not indicate okay
         response.raise_for_status()
     return polling_step, reauth_once, URL(url)
