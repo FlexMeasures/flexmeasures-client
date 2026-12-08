@@ -305,7 +305,11 @@ Refresh tokens and secret storage
 
 By default the client requests a refresh token at login. It exchanges that
 for a new access and refresh token when an API request receives a 401 or
-``get_access_token()`` is called. If the refresh token is rejected, it logs in
+``get_access_token()`` is called. Where the server reports the access token's
+lifetime, the client also does so before a request once the access token is
+about to expire: when less than 10% of its lifetime, or a minute, is left
+(at most half its lifetime). If that fails because the server cannot be
+reached, the client goes on using the access token until it is rejected. If the refresh token is rejected, it logs in
 again: supplied credentials are used if available, otherwise it prompts for
 missing credentials. A process without an interactive terminal must provide
 credentials or a valid refresh token. Older servers continue to use password

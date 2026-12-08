@@ -65,6 +65,12 @@ INGESTION_POLLING_INTERVAL = 0.1  # seconds, first wait between ingestion polls
 INGESTION_POLLING_MAX_INTERVAL = 5.0  # seconds, cap on the backing-off wait
 INGESTION_POLLING_TIMEOUT = 60.0  # seconds, total budget for ingestion to finish
 
+# An access token whose lifetime the server reported is renewed before a request,
+# once less than this share of its lifetime is left,
+ACCESS_TOKEN_RENEWAL_SHARE = 0.1
+# or less than this many seconds, whichever is more.
+ACCESS_TOKEN_RENEWAL_MIN_MARGIN = 60.0  # seconds
+
 # Terminal job states, as reported by GET /api/v3_0/jobs/<uuid>
 JOB_STATUS_FINISHED = "FINISHED"
 JOB_STATUS_UNSUCCESSFUL = frozenset({"FAILED", "STOPPED", "CANCELED"})
@@ -105,6 +111,11 @@ def _parse_asset_json_fields(asset: dict) -> None:
 def _parse_sensor_json_fields(sensor: dict) -> None:
     """Parse JSON fields in a sensor dictionary in-place."""
     _parse_json_field(sensor, "attributes")
+
+
+def _monotonic() -> float:
+    """Return the clock that access-token expiry is measured on."""
+    return time.monotonic()
 
 
 def _server_version_at_least(server_version: str | None, minimum: str) -> bool:
@@ -182,6 +193,10 @@ class FlexMeasuresClient:
     )
     _auth_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False
+    )
+    # The access token whose expiry is known, when it expires on the _monotonic() clock, and its lifetime in seconds.
+    _access_token_expiry: tuple[str, float, float] | None = field(
+        default=None, init=False, repr=False
     )
 
     # These govern the HTTP request/retry loop used throughout the client: auth,
@@ -587,6 +602,8 @@ class FlexMeasuresClient:
             access_token = self.access_token
             if access_token is None:
                 access_token = await self._authenticate(None)
+            elif self._access_token_expires_soon():
+                access_token = await self._renew_access_token(access_token)
             headers |= {"Authorization": access_token}
         return headers
 
@@ -598,6 +615,39 @@ class FlexMeasuresClient:
             URL(uri),
         )
         return url
+
+    def _access_token_expires_soon(self) -> bool:
+        """Tell whether the access token is so close to its expiry that it should be renewed before it is used.
+
+        That is the case once less than 10% of its lifetime, or 60 seconds, is left, whichever is more.
+        The margin is at most half the lifetime, so that a short-lived token is not renewed before every request.
+        Without a lifetime from the server, as from a server without refresh tokens, or with a lifetime of 0, which means no expiry, the token is only renewed once the server rejects it.
+        """
+        if self._access_token_expiry is None:
+            return False
+        token, expires_at, lifetime = self._access_token_expiry
+        if token != self.access_token:
+            # The access token was replaced from outside the client.
+            return False
+        margin = min(
+            max(ACCESS_TOKEN_RENEWAL_SHARE * lifetime, ACCESS_TOKEN_RENEWAL_MIN_MARGIN),
+            lifetime / 2,
+        )
+        return expires_at - _monotonic() < margin
+
+    async def _renew_access_token(self, access_token: str) -> str:
+        """Refresh or log in ahead of the access token's expiry.
+
+        The token is still valid, so when the server cannot be reached, it is used until the server rejects it,
+        and a rejection leads to another attempt to authenticate.
+        """
+        try:
+            return await self._authenticate(access_token)
+        except ConnectionError as exception:
+            self.logger.warning(
+                f"Could not renew the access token ahead of its expiry, so it is used until the server rejects it: {exception}"
+            )
+            return access_token
 
     async def _authenticate(self, previous_token: str | None) -> str:
         """Refresh or log in once, even when several requests receive a 401."""
@@ -637,6 +687,20 @@ class FlexMeasuresClient:
             raise ValueError("Refresh response did not contain a refresh token.")
         self.access_token = access_token
         self.refresh_token = refresh_token
+        # The server reports the access token's lifetime in seconds along with a refresh token, where 0 means no expiry.
+        expires_in = response.get("expires-in")
+        if (
+            isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            and expires_in > 0
+        ):
+            self._access_token_expiry = (
+                access_token,
+                _monotonic() + expires_in,
+                float(expires_in),
+            )
+        else:
+            self._access_token_expiry = None
         if refresh_token is not None and self.refresh_token_callback is not None:
             self.refresh_token_callback(refresh_token)
         return access_token

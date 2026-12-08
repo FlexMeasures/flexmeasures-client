@@ -317,3 +317,171 @@ async def test_other_login_conflict_does_not_fall_back():
             await client.get_access_token()
         mock.assert_called_once()
         await client.close()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Replace the clock that access-token expiry is measured on by one that tests set."""
+    now = [0.0]
+    # raising=False, so that these tests fail on their assertions, not on the patch, against a client without the clock.
+    monkeypatch.setattr(
+        "flexmeasures_client.client._monotonic", lambda: now[0], raising=False
+    )
+    return now
+
+
+def sensor_request_tokens(mock, client) -> list[str]:
+    """Return the access tokens that the GET requests for sensors were sent with."""
+    return [
+        call.kwargs["headers"]["Authorization"]
+        for call in mock.requests[("GET", client.build_url("sensors"))]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_access_token_is_refreshed_ahead_of_expiry(clock):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={
+                "auth_token": "access1",
+                "refresh-token": "refresh1",
+                "expires-in": 1000,
+            },
+        )
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={
+                "auth_token": "access2",
+                "refresh-token": "refresh2",
+                "expires-in": 1000,
+            },
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[], repeat=True)
+        client = FlexMeasuresClient("password", "test@test.test")
+        await client.get_sensors(parse_json_fields=False)
+        # 10% of the lifetime is more than 60 seconds, so 150 seconds before the expiry, the token is still used.
+        clock[0] = 850.0
+        await client.get_sensors(parse_json_fields=False)
+        # Less than 10% of the lifetime is left.
+        clock[0] = 950.0
+        await client.get_sensors(parse_json_fields=False)
+        assert sensor_request_tokens(mock, client) == ["access1", "access1", "access2"]
+        refreshes = mock.requests[
+            ("POST", client.build_url("refreshAuthToken", path="/api/"))
+        ]
+        assert [call.kwargs["json"] for call in refreshes] == [
+            {"refresh-token": "refresh1"}
+        ]
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_short_lived_access_token_is_refreshed_halfway(clock):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={
+                "auth_token": "access1",
+                "refresh-token": "refresh1",
+                "expires-in": 30,
+            },
+        )
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={
+                "auth_token": "access2",
+                "refresh-token": "refresh2",
+                "expires-in": 30,
+            },
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[], repeat=True)
+        client = FlexMeasuresClient("password", "test@test.test")
+        await client.get_sensors(parse_json_fields=False)
+        clock[0] = 14.0
+        await client.get_sensors(parse_json_fields=False)
+        clock[0] = 16.0
+        await client.get_sensors(parse_json_fields=False)
+        assert sensor_request_tokens(mock, client) == ["access1", "access1", "access2"]
+        await client.close()
+
+
+@pytest.mark.parametrize("token_response", [{"expires-in": 0}, {}])
+@pytest.mark.asyncio
+async def test_access_token_without_known_expiry_is_not_refreshed_ahead(
+    clock, token_response
+):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={"auth_token": "access1", "refresh-token": "refresh1"}
+            | token_response,
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[], repeat=True)
+        client = FlexMeasuresClient("password", "test@test.test")
+        await client.get_sensors(parse_json_fields=False)
+        clock[0] = 10**9
+        await client.get_sensors(parse_json_fields=False)
+        assert sensor_request_tokens(mock, client) == ["access1", "access1"]
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_refresh_ahead_of_expiry_only_once(clock):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "refreshAuthToken",
+            payload={
+                "auth_token": "access2",
+                "refresh-token": "refresh2",
+                "expires-in": 1000,
+            },
+        )
+        mock.get(BASE + "v3_0/sensors", payload=[], repeat=True)
+        client = FlexMeasuresClient(
+            "password",
+            "test@test.test",
+            access_token="access1",
+            refresh_token="refresh1",
+        )
+        client._access_token_expiry = ("access1", 30.0, 1000.0)
+        await asyncio.gather(
+            client.get_sensors(parse_json_fields=False),
+            client.get_sensors(parse_json_fields=False),
+        )
+        assert sensor_request_tokens(mock, client) == ["access2", "access2"]
+        assert client.refresh_token == "refresh2"
+        assert (
+            len(
+                mock.requests[
+                    ("POST", client.build_url("refreshAuthToken", path="/api/"))
+                ]
+            )
+            == 1
+        )
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_refresh_ahead_of_expiry_keeps_using_the_valid_token(
+    clock, caplog
+):
+    with aioresponses() as mock:
+        mock.post(
+            BASE + "requestAuthToken",
+            payload={
+                "auth_token": "access1",
+                "refresh-token": "refresh1",
+                "expires-in": 1000,
+            },
+        )
+        mock.post(BASE + "refreshAuthToken", status=503, payload={})
+        mock.get(BASE + "v3_0/sensors", payload=[], repeat=True)
+        client = FlexMeasuresClient("password", "test@test.test")
+        await client.get_sensors(parse_json_fields=False)
+        clock[0] = 950.0
+        with caplog.at_level(logging.WARNING):
+            await client.get_sensors(parse_json_fields=False)
+        assert sensor_request_tokens(mock, client) == ["access1", "access1"]
+        assert "Could not renew the access token ahead of its expiry" in caplog.text
+        await client.close()
