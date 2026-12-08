@@ -19,7 +19,7 @@ Unreleased
 Changed
 -------
 
-* The HEMS tutorial's synthetic solar data has one value per quarter hour instead of repeating one hourly value, and a fast cloud ripple makes consecutive quarter hours differ. The weather station's ``irradiation``, ``irradiation-forecast`` and ``cloud-coverage`` sensors now use ``PT15M``, like the other HEMS sensors, and the synthetic weather forecasts follow the same resolution.
+* The HEMS tutorial's synthetic solar data has one value per quarter hour instead of repeating one hourly value, and a fast cloud ripple makes consecutive quarter hours differ. The weather station's ``irradiation``, ``irradiation-forecast`` and ``cloud-coverage`` sensors now use ``PT15M``, like the other HEMS sensors, and the synthetic weather forecasts follow the same resolution [`#300 <https://github.com/FlexMeasures/flexmeasures-client/pull/300>`__]
 
 Fixed
 -----
