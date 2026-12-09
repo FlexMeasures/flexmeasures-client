@@ -272,28 +272,29 @@ in the same unit as the values:
         "duration": "P1D",
         "unit": "kW",
         "values": [4.4, ...],
-        "reaction": [{"reference": -0.4, "react": 1, "band": [[1.4, 7.4]], "headroom": [0, 12.6]}, ...],
+        "reaction": [{"reference": -4.4, "curve": [[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]], "react": 1, "band": [[0, 0], [1.4, 7.4]]}, ...],
     }
 
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
-the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation;
-and where the operation modes make the plan miss the kink, the balance point itself (see the worked example below).
-``react`` is the share of the excess (the part of the deviation from that balance point outside the headroom) the device absorbs: 0 (follow the plan) or 1 (absorb it one to one) in this version,
-with the shares in between reserved for a later version.
-``band`` lists the power ranges within which deviating keeps the device's own constraints satisfiable:
-its power capacity, its operation modes (see below) and the state of charge it must still reach.
-Every side of a range is a number, because the planner always knows the device's power capacity.
-``headroom`` is the range ``[low, high]`` of deviations the device lets pass, with ``low`` at most 0 and ``high`` at least 0:
-on a kink (the price kink, or a site capacity that binds) it is ``[0, 0]``, so the device absorbs every deviation,
-and off the kink each side is the distance from the planned connection power to the nearest kink that way, the price kink or a site capacity,
-so the device lets a deviation pass until it would cross that kink, and absorbs only what lies beyond it.
-Every reacting device of the site gets the same headroom, and keeps react 1 however large it is,
-except that a device which must cross a hole between its modes to absorb towards the price kink (an idle charger that charges from 1.4 kW)
-gets that side shrunk by the hole's width, so it is in its next mode by the time the connection would cross the kink.
-A side is ``null`` where the device never reacts that way; the client reads it as infinite.
-A rule served without a headroom, by a server from before it, gets ``[0, 0]``, which is what such a server meant.
+the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation.
+``curve`` is the device's setpoint per deviation from that reference, as ``[deviation, setpoint]`` pairs with ascending deviations:
+linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies).
+The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross the price kink or a site capacity,
+and it never runs through a hole between the device's operation modes.
+``react`` (0 or 1) and ``band`` (the power ranges the curve reaches) are derived from the curve, for clients from before it.
+The client follows the curve where it is served, and takes the band from what the curve reaches.
+
+FlexMeasures v1.2.0rc1 to v1.2.0rc3 serve no curve, only ``reference``, ``react`` and ``band``;
+the client then evaluates ``clip(p - react * deviation, band)``, as these servers mean, so the same controller works against both.
 A schedule served without rules has no ``reaction`` key and reads exactly as before.
-When ``get_schedule`` converts the unit itself (for servers older than v0.32.0), it converts the rules along with the values, headroom included.
+When ``get_schedule`` converts the unit itself (for servers older than v0.32.0), it converts the rules along with the values, curves and groups included.
+
+Where a device belongs to a group of devices with its own capacities (a feeder, a hybrid inverter), its rule lists them under ``groups``:
+each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow)
+and its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited).
+:func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do,
+and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
+The curve and the groups are experimental on the server: their design may still change.
 
 A single reacting device
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -320,25 +321,27 @@ which the sections below introduce in turn:
     deviation = (meter_power - charger_power) - plan.rules[slot].reference
     setpoint = plan.react_at(now, residual=deviation)
 
-The setpoint is ``clip(p - react * excess, band)``, with ``p`` the slot's schedule value
-and ``excess = deviation - clip(deviation, low, high)`` the part of the deviation outside the headroom (:func:`flexmeasures_client.reaction.excess`).
-When the house behaves as forecast and the plan sits on its balance point, the deviation is zero and the setpoint is the plan.
+The setpoint is the curve's value at the deviation (:func:`flexmeasures_client.reaction.curve_at`), kept in the band.
+When the house behaves as forecast, the deviation is zero and the setpoint is the plan.
 
 Take a battery planned to discharge 1.137 kW of its 5 kW, on a site that imports 11.363 kW in that slot,
 with the price kink at 0 kW and a breach-priced import limit at 12 kW.
-Between the two, every kWh costs the same import price, so absorbing a deviation there gains nothing.
-The rule's headroom is the distance from the planned 11.363 kW to each of them, ``[-11.363, 0.637]``,
-and the battery absorbs only the part of a deviation beyond it:
+Between the two, every kWh costs the same import price, so absorbing a deviation there gains nothing:
+the curve is flat at the plan from a deviation of -11.363 kW (the site at the kink) to 0.637 kW (the site at its limit),
+and beyond each end the battery absorbs one to one, until it reaches its power capacity:
 
 .. code-block:: python
 
     from flexmeasures_client.reaction import ReactionRule
 
     # The reference: 1.5 kW of base load plus an EV, without react, planned at 11 kW.
-    rule = ReactionRule(reference=12.5, react=1, band=[(-5.0, 5.0)], headroom=(-11.363, 0.637))
-    rule.react_to(p=-1.137, residual=2.0)  # 1.363 kW beyond the headroom: -2.5, so the site imports 12 kW
-    rule.react_to(p=-1.137, residual=0.5)  # within the headroom: -1.137, the plan; the site imports 11.863 kW
+    curve = ((-17.5, 5.0), (-11.363, -1.137), (0.637, -1.137), (4.5, -5.0))
+    rule = ReactionRule(reference=12.5, react=1, band=[(-5.0, 5.0)], curve=curve)
+    rule.react_to(p=-1.137, residual=2.0)  # 1.363 kW beyond the limit: -2.5, so the site imports 12 kW
+    rule.react_to(p=-1.137, residual=0.5)  # within the flat stretch: -1.137, the plan; the site imports 11.863 kW
     rule.react_to(p=-1.137, residual=-2.0)  # far from the price kink: -1.137; the site imports 9.363 kW
+
+A rule from a server before the curve has ``curve=None`` and absorbs every deviation one to one within its band.
 
 Devices with operation modes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -459,12 +462,11 @@ The device itself reacts neither to its own deviation beyond its setpoint, which
 so a battery covering a PV's shortfall does not make the PV curtail against that cover.
 Without them, a device's whole deviation from its plan counts as its reaction, which only the devices after it are handed.
 Each device then evaluates its own rule with the residual it is given, in place of the deviation.
-The headroom is a distance at the connection, so it is the same for each device in the chain, and each applies it to the residual it is given:
-the first absorbs the excess beyond the headroom, and the next is given the deviation minus what the first moved,
-which lies beyond the headroom only by what the first could not absorb.
-So together the chain absorbs what would cross the site capacity, as far as their bands allow.
-What the last device leaves of its excess, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
-a deviation the headroom lets pass is no band exit.
+The server draws each device's curve for its place in the chain, so the next device is given the deviation minus what the first moved,
+and its curve starts to move where the first device's curve stops.
+So together the chain absorbs what would cross a kink or a site capacity, as far as their curves reach.
+What the last device leaves, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
+with a curve, only a deviation beyond the curve's ends, so a flat stretch the curve lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
@@ -574,7 +576,7 @@ Retriggering after absorbing
 The exit gate only sees what went past the band; what a device absorbs inside its band never reaches it.
 Yet absorbing moves the device's state of charge away from the plan, and nothing in the rules gives it back:
 what the device absorbs is what would cross a kink, which tends to lie on one side, so the drift even accumulates in one direction.
-A deviation within the headroom is not absorbed, so it causes no drift and no retrigger.
+A deviation on a flat stretch of the curve is not absorbed, so it causes no drift and no retrigger.
 The rule is therefore: a controller that follows the rules retriggers after absorbing,
 once the state of charge has drifted by a set amount from the plan, and in any case before a target.
 
