@@ -1,16 +1,20 @@
 """Reaction rules served with a schedule, the pure functions that evaluate them, and the controller-side helpers.
 
 FlexMeasures can serve, next to a schedule's ``values``, a ``reaction`` array with one rule per slot:
-a ``reference`` (the uncontrolled power the plan is balanced against), a ``react`` share in [0, 1], a ``band`` (a list of ranges)
-and a ``headroom`` (the deviations the device lets pass, below and above),
-all in the schedule's unit (see FlexMeasures/flexmeasures#2894 and FlexMeasures/flexmeasures-client#297).
-A home controller evaluates the rule locally at meter speed:
+a ``reference`` (the uncontrolled power the plan is balanced against) and a ``curve``, the device's setpoint per deviation from the reference,
+as ``[deviation, setpoint]`` pairs, all in the schedule's unit (see FlexMeasures/flexmeasures#2894 and FlexMeasures/flexmeasures-client#297).
+A home controller evaluates the curve locally at meter speed: ``setpoint = curve(residual)`` (see :func:`curve_at`).
+The curve is linear between two points and flat beyond its ends; a repeated deviation is a jump between two operation modes.
+Next to the curve, servers serve a ``react`` share in [0, 1] and a ``band`` (a list of ranges), derived from it, for clients from before it.
+Servers from before the curve (FlexMeasures v1.2.0rc1 to v1.2.0rc3) serve only those;
+for such a rule without a curve, the controller evaluates
 
     setpoint = clip(p - react * excess, band)
     excess = residual - clip(residual, low, high)
 
 where ``p`` is the slot's schedule value, ``residual`` is the deviation handed to this device,
-and ``(low, high)`` its headroom, so ``excess`` is the part of the residual outside the headroom.
+and ``(low, high)`` a ``headroom`` (the deviations the device lets pass, below and above), so ``excess`` is the part of the residual outside the headroom.
+No release served a headroom; it is read where a development server serves one.
 The deviation is what the uncontrolled part of the meter shows against the reference, ``(meter − Σ device power) − reference``,
 the deviation from the balance point the plan rests on,
 with ``Σ device power`` summed over the devices that got reaction rules (that set ``react``), and over no others:
@@ -51,6 +55,11 @@ __all__ = [
     "excess",
     "unabsorbed",
     "residuals",
+    "cap_to_bounds",
+    "curve_at",
+    "curve_slope",
+    "group_bounds",
+    "GroupLimit",
     "convert_reaction_units",
     "ExitGate",
     "DriftGate",
@@ -68,6 +77,10 @@ Range = tuple[float, float]
 """One allowed range of a band, as ``(low, high)``; both sides are finite numbers."""
 
 Device = TypeVar("Device", bound=Hashable)
+
+
+#: The largest difference between two deviations of a curve that is still taken as one deviation: a jump, rather than a segment through a hole.
+CURVE_JUMP_TOLERANCE = 1e-9
 
 
 def _resolve(
@@ -100,6 +113,37 @@ class InvalidReactionError(ValueError):
 
 
 @dataclass(frozen=True)
+class GroupLimit:
+    """A group of devices that a device belongs to (a feeder, a hybrid inverter), with its own reference and range, for one schedule slot.
+
+    :param group:     The group's reference in the flex-model, as a label, such as ``"asset:12"`` for ``{"asset": 12}``.
+    :param members:   The power sensor IDs of the group's devices (served as sensor references, such as ``{"sensor": 15}``).
+    :param reference: The group's planned flow, in the schedule's unit.
+    :param low:       The lowest deviation of the group's flow from its reference (``-inf`` where it has no lower limit).
+    :param high:      The highest deviation of the group's flow from its reference (``inf`` where it has no upper limit).
+    """
+
+    group: str
+    members: tuple[int, ...]
+    reference: float
+    low: float = -math.inf
+    high: float = math.inf
+    #: Where a breach-priced limit narrows the range: how far the group's flow pays to deviate per deviation of the uncontrolled power,
+    #: as ``(deviation, group deviation)`` points read like a curve (see :func:`curve_at`), so the group gives way where breaching its limit pays (see :func:`group_bounds`).
+    #: The server keeps the curve within the group's hard power capacity.
+    curve: tuple[tuple[float, float], ...] | None = None
+
+    def room(self, deviation: float | None = None) -> tuple[float, float]:
+        """The range the group's flow may deviate within at a deviation of the uncontrolled power: its range, widened as far as its curve goes."""
+        low, high = self.low, self.high
+        if self.curve and deviation is not None:
+            move = curve_at(self.curve, deviation)
+            high = max(high, move)
+            low = min(low, move)
+        return low, high
+
+
+@dataclass(frozen=True)
 class ReactionRule:
     """The reaction rule for one device and one schedule slot.
 
@@ -120,6 +164,11 @@ class ReactionRule:
     react: float
     band: list[Range]
     headroom: tuple[float, float] = (0.0, 0.0)
+    #: The curve, where the server serves one: ``(deviation, setpoint)`` points with ascending deviations, a repeated deviation being a jump.
+    #: Where present, it replaces the line ``p - react * excess`` (see :func:`curve_at`), and ``react`` and ``band`` are derived from it.
+    curve: tuple[tuple[float, float], ...] | None = None
+    #: The groups of devices the device belongs to, each to be kept within its range (see :func:`group_bounds`).
+    groups: tuple[GroupLimit, ...] = ()
 
     def react_to(
         self, p: float, residual: float, current: Range | None = None
@@ -281,12 +330,40 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
         raise InvalidReactionError(
             f"Reaction entry {index} should be an object, but got {type(entry).__name__}."
         )
-    missing = [key for key in ("reference", "react", "band") if key not in entry]
+    curve = _parse_curve(entry.get("curve"), index)
+    required = ("reference",) if curve is not None else ("reference", "react", "band")
+    missing = [key for key in required if key not in entry]
     if missing:
         raise InvalidReactionError(
             f"Reaction entry {index} misses {', '.join(missing)}."
         )
     reference = _number(entry["reference"], f"reaction entry {index}: reference")
+    if curve is not None and ("react" not in entry or "band" not in entry):
+        # A server that no longer serves the deprecated fields: derive them from the curve.
+        band = _curve_reach(curve)
+        return ReactionRule(
+            reference=reference,
+            react=1.0 if band[0][0] != band[-1][1] else 0.0,
+            band=band,
+            curve=curve,
+            groups=_parse_groups(entry.get("groups"), index),
+        )
+    if curve is not None:
+        # The band is what the curve reaches: a served band derived from it with float noise across a jump would merge two modes,
+        # and the mode policy would then let the device switch between them at will (seen on the demo rig, 9 Dec 2026).
+        react = _number(entry["react"], f"reaction entry {index}: react")
+        if not 0 <= react <= 1:
+            raise InvalidReactionError(
+                f"Reaction entry {index}: react should be a share in [0, 1], but got {react}."
+            )
+        return ReactionRule(
+            reference=reference,
+            react=react,
+            band=_curve_reach(curve),
+            headroom=_parse_headroom(entry.get("headroom"), index),
+            curve=curve,
+            groups=_parse_groups(entry.get("groups"), index),
+        )
     react = _number(entry["react"], f"reaction entry {index}: react")
     if not 0 <= react <= 1:
         raise InvalidReactionError(
@@ -314,7 +391,172 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
         react=react,
         band=ranges,
         headroom=_parse_headroom(entry.get("headroom"), index),
+        curve=curve,
+        groups=_parse_groups(entry.get("groups"), index),
     )
+
+
+def _group_label(reference: object, position: int) -> str:
+    """A group's reference, as the flex-model's ``group`` field gives it (such as ``{"asset": 8}``), as a label (``"asset:8"``) for logs."""
+    if isinstance(reference, Mapping) and len(reference) == 1:
+        ((kind, value),) = reference.items()
+        return f"{kind}:{value}"
+    return str(position if reference is None else reference)
+
+
+def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
+    """Parse the ``groups`` of a reaction entry: absent is no groups."""
+    if groups is None:
+        return ()
+    if not isinstance(groups, (list, tuple)):
+        raise InvalidReactionError(
+            f"Reaction entry {index}: groups should be a list, but got {type(groups).__name__}."
+        )
+    result = []
+    for position, group in enumerate(groups):
+        where = f"reaction entry {index}: group {position}"
+        if not isinstance(group, Mapping):
+            raise InvalidReactionError(f"{where} should be an object.")
+        span = group.get("range")
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            raise InvalidReactionError(f"{where}: range should be a [low, high] pair.")
+        low = -math.inf if span[0] is None else _number(span[0], f"{where}: low")
+        high = math.inf if span[1] is None else _number(span[1], f"{where}: high")
+        if low > high:
+            raise InvalidReactionError(
+                f"{where} has its low ({low}) above its high ({high})."
+            )
+        members = group.get("members") or []
+        if not isinstance(members, (list, tuple)) or not all(
+            isinstance(m, Mapping)
+            and isinstance(m.get("sensor"), int)
+            and not isinstance(m.get("sensor"), bool)
+            for m in members
+        ):
+            raise InvalidReactionError(
+                f'{where}: members should be sensor references, such as {{"sensor": 15}}.'
+            )
+        curve = (
+            _parse_curve(group.get("curve"), index)
+            if group.get("curve") is not None
+            else None
+        )
+        result.append(
+            GroupLimit(
+                group=_group_label(group.get("group"), position),
+                members=tuple(m["sensor"] for m in members),
+                reference=_number(group.get("reference"), f"{where}: reference"),
+                low=low,
+                high=high,
+                curve=curve,
+            )
+        )
+    return tuple(result)
+
+
+def group_bounds(
+    rule: ReactionRule,
+    sensor_id: int | None,
+    p: float,
+    departures: Mapping[int, float],
+    deviation: float | None = None,
+) -> tuple[float, float]:
+    """Return the lowest and highest setpoint that keeps each of the device's groups within its range, given what the group's other members do.
+
+    Pure and stateless.
+    A group's flow is its reference plus the departures of its members from their plans;
+    so the device may depart from its own plan by the group's range less the other members' departures.
+    A member not in ``departures`` (a device the controller does not know) counts at its plan.
+
+    :param rule:       The slot's reaction rule.
+    :param sensor_id:  The device's own power sensor ID, which is no other member.
+    :param p:          The device's plan for the slot.
+    :param departures: Per power sensor ID, what the device runs (or is about to be commanded) less its plan.
+    :param deviation:  The deviation of the uncontrolled power from the reference, for a group with a breach-priced limit, which gives way as far as its curve goes (see :meth:`GroupLimit.room`).
+    :returns:          ``(low, high)``, infinite where no group limits the device that way.
+    """
+    low, high = -math.inf, math.inf
+    for group in rule.groups:
+        group_low, group_high = group.room(deviation)
+        others = sum(
+            departures.get(member, 0.0)
+            for member in group.members
+            if member != sensor_id
+        )
+        low = max(low, p + group_low - others)
+        high = min(high, p + group_high - others)
+    return low, high
+
+
+def cap_to_bounds(
+    value: float, low: float, high: float, band: Sequence[Range]
+) -> float:
+    """Return the value capped to ``[low, high]``, and moved out of a hole of the band to the nearest edge within those bounds.
+
+    Pure and stateless.
+    Where no range of the band reaches within the bounds, the nearest point of the band to them is taken, so the device never runs in a hole.
+    """
+    if low <= value <= high and (not band or _contains(band, value)):
+        return value
+    capped = min(max(value, low), high)
+    if not band or _contains(band, capped):
+        return capped
+    within = [
+        (max(lo, low), min(hi, high)) for lo, hi in band if lo <= high and hi >= low
+    ]
+    if within:
+        return min(
+            (edge for r in within for edge in r), key=lambda edge: abs(edge - capped)
+        )
+    return min(
+        (edge for r in band for edge in r),
+        key=lambda edge: max(low - edge, edge - high, 0.0),
+    )
+
+
+def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...] | None:
+    """Parse the ``curve`` of a reaction entry: absent is ``None``, and the old rule applies."""
+    if curve is None:
+        return None
+    where = f"reaction entry {index}: curve"
+    if not isinstance(curve, (list, tuple)) or not curve:
+        raise InvalidReactionError(
+            f"{where} should be a non-empty list of [deviation, setpoint] pairs."
+        )
+    points = []
+    for i, point in enumerate(curve):
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise InvalidReactionError(
+                f"{where}: point {i} should be a [deviation, setpoint] pair."
+            )
+        points.append(
+            (
+                _number(point[0], f"{where}: point {i}: deviation"),
+                _number(point[1], f"{where}: point {i}: setpoint"),
+            )
+        )
+    if any(b[0] < a[0] for a, b in zip(points, points[1:])):
+        raise InvalidReactionError(f"{where} should have ascending deviations.")
+    # Two points whose deviations differ by float noise are a jump: repeat the deviation, so that no segment runs through the hole between two modes.
+    for i in range(1, len(points)):
+        if points[i][0] - points[i - 1][0] <= CURVE_JUMP_TOLERANCE:
+            points[i] = (points[i - 1][0], points[i][1])
+    return tuple(points)
+
+
+def _curve_reach(curve: Sequence[tuple[float, float]]) -> list[Range]:
+    """Return the setpoints a curve reaches, as sorted, disjoint ranges."""
+    ranges = [(s, s) for _, s in curve]
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d1 > d0:
+            ranges.append((min(s0, s1), max(s0, s1)))
+    merged: list[Range] = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
 
 
 def _parse_headroom(headroom: object, index: int) -> tuple[float, float]:
@@ -459,9 +701,53 @@ def react(
         return p
     if current is None:
         current = _range_containing(rule.band, p)
+    if rule.curve is not None:
+        return clip_to_band(
+            curve_at(rule.curve, residual), rule.band, current, towards=p
+        )
     return clip_to_band(
         p - rule.react * rule.excess(residual), rule.band, current, towards=p
     )
+
+
+def curve_at(curve: Sequence[tuple[float, float]], residual: float) -> float:
+    """Return the setpoint a curve gives for a residual: a pure function of the residual.
+
+    Linear between two points, flat beyond the first and last; a repeated deviation is a jump, and right at it the setpoint on the side of zero deviation applies.
+    Mode hysteresis is not the curve's: the device's :class:`ModePolicy` owns it (its dwell and timing limits).
+    Curves of any number of points are evaluated alike, so a server may serve richer curves later.
+
+    :param curve:    The curve, as ``(deviation, setpoint)`` points with ascending deviations.
+    :param residual: The deviation handed to the device, after the devices before it in the chain (see :func:`residuals`).
+    :returns:        The setpoint.
+    """
+    if residual < curve[0][0]:
+        return curve[0][1]
+    if residual > curve[-1][0]:
+        return curve[-1][1]
+    at = [i for i, (d, _) in enumerate(curve) if d == residual]
+    if at:
+        # Right at a jump, the setpoint on the side of zero deviation applies: the device moves only once it must.
+        return curve[at[-1]][1] if residual < 0 else curve[at[0]][1]
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d0 < residual < d1:
+            return s0 + (s1 - s0) * (residual - d0) / (d1 - d0)
+    return curve[-1][1]
+
+
+def curve_slope(curve: Sequence[tuple[float, float]], residual: float) -> float:
+    """Return the curve's slope at a residual: how much of a further deviation the device absorbs there (negated), 0 where it lets it pass.
+
+    Beyond the ends, and on a flat stretch, the slope is 0; right at a point, the slope of the segment on the side of zero deviation.
+    """
+    for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
+        if d1 <= d0:
+            continue
+        inside = d0 < residual < d1
+        at_end = (residual == d1 and residual < 0) or (residual == d0 and residual >= 0)
+        if inside or at_end:
+            return (s1 - s0) / (d1 - d0)
+    return 0.0
 
 
 def excess(residual: float, headroom: tuple[float, float]) -> float:
@@ -499,6 +785,10 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
     :returns:        The excess the device left, in the rule's unit.
     """
+    if rule.curve is not None:
+        # With a curve, the device was asked for what the curve gives; what lies beyond the curve's ends is left over: the band exit.
+        first, last = rule.curve[0][0], rule.curve[-1][0]
+        return residual - min(max(residual, first), last)
     excess_part = rule.excess(residual)
     left = excess_part + (setpoint - p)
     if excess_part > 0:
@@ -575,7 +865,7 @@ def residuals(
 def convert_reaction_units(
     reaction: Sequence[Mapping], convert: Callable[[list[float]], list[float]]
 ) -> list[dict]:
-    """Return the entries of a ``reaction`` array with reference, band edges and headroom converted.
+    """Return the entries of a ``reaction`` array with reference, band edges, headroom, curve and groups converted.
 
     The same function converts the schedule's values,
     so that values, references and bands stay in one unit.
@@ -588,18 +878,42 @@ def convert_reaction_units(
     for entry in reaction:
         new_entry = dict(entry)
         new_entry["reference"] = convert([entry["reference"]])[0]
-        new_entry["band"] = [
-            [
-                convert([low])[0],
-                convert([high])[0],
+        if entry.get("band") is not None:
+            new_entry["band"] = [
+                [
+                    convert([low])[0],
+                    convert([high])[0],
+                ]
+                for low, high in entry["band"]
             ]
-            for low, high in entry["band"]
-        ]
         if entry.get("headroom") is not None:
             # A null side (the device never reacts that way) stays null.
             new_entry["headroom"] = [
                 None if side is None else convert([side])[0]
                 for side in entry["headroom"]
+            ]
+        if entry.get("curve") is not None:
+            deviations = convert([point[0] for point in entry["curve"]])
+            setpoints = convert([point[1] for point in entry["curve"]])
+            new_entry["curve"] = [list(point) for point in zip(deviations, setpoints)]
+        if entry.get("groups"):
+            new_entry["groups"] = [
+                {
+                    **group,
+                    "reference": convert([group["reference"]])[0],
+                    "range": [
+                        None if side is None else convert([side])[0]
+                        for side in group["range"]
+                    ],
+                    **(
+                        {
+                            "curve": [convert(list(point)) for point in group["curve"]],
+                        }
+                        if group.get("curve") is not None
+                        else {}
+                    ),
+                }
+                for group in entry["groups"]
             ]
         converted.append(new_entry)
     return converted
