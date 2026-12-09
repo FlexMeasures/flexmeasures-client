@@ -38,12 +38,16 @@ Control = Literal["limits", "profile"]
 """How a device is steered: within power limits it chooses its own power in (``"limits"``), or to the profile the limits narrow down to (``"profile"``)."""
 CONTROLS: tuple[str, ...] = ("limits", "profile")
 
-LimitReason = Literal["plan", "react", "hold", "grid-limit", "ramp", "failsafe"]
-"""Why a limit was set: the schedule's plan, a live reaction to the meter, a mode the device's mode policy holds against what the reaction curve asks, a change of the site's grid limit, a ramp towards a higher command, or the failsafe when no fresh plan is there."""
+LimitReason = Literal[
+    "plan", "react", "hold", "group-limit", "grid-limit", "ramp", "failsafe"
+]
+"""Why a limit was set: the schedule's plan, a live reaction to the meter, a mode the device's mode policy holds against what the reaction curve asks,
+the room a group of devices it belongs to (a feeder) leaves it, a change of the site's grid limit, a ramp towards a higher command, or the failsafe when no fresh plan is there."""
 LIMIT_REASONS: tuple[str, ...] = (
     "plan",
     "react",
     "hold",
+    "group-limit",
     "grid-limit",
     "ramp",
     "failsafe",
