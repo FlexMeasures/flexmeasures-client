@@ -34,6 +34,7 @@ from flexmeasures_client.exceptions import (
     WrongAPIVersionError,
     WrongHostError,
 )
+from flexmeasures_client.reaction import convert_reaction_units
 from flexmeasures_client.response_handling import check_for_status, check_response
 from flexmeasures_client.utils import apply_deprecated_parameter_aliases, merge_updates
 
@@ -71,6 +72,10 @@ REPORT_TRIGGER_MIN_SERVER_VERSION = "1.1.0"
 
 # The asset automation endpoints landed in FlexMeasures v1.1.0
 AUTOMATIONS_MIN_SERVER_VERSION = "1.1.0"
+
+# The flex-model field ``react`` and the ``reaction`` array in the schedule landed in FlexMeasures v1.2.0;
+# an older server refuses ``react`` as an unknown field.
+REACTION_MIN_SERVER_VERSION = "1.2.0"
 
 
 def _parse_json_field(data: dict, field_name: str) -> None:
@@ -208,6 +213,9 @@ class FlexMeasuresClient:
     _sensor_asset_id_cache: dict[int, int] = field(
         default_factory=dict, init=False, repr=False
     )
+    # When the server accepted this client's triggers (schedules and forecasts, which a server counts together),
+    # for the budget of refresh_forecasts().
+    _trigger_times: list[float] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(
         self,
@@ -318,9 +326,13 @@ class FlexMeasuresClient:
         minimum_server_version: str,
         minimum_server_version_msg: str | None = None,
     ):
-        """Ensure that the server version meets a minimum requirement."""
+        """Ensure that the server version meets a minimum requirement.
+
+        Release generations are compared, as in :meth:`server_version_at_least`,
+        so a release candidate such as ``1.2.0rc1`` or a development build such as ``1.2.0.dev3`` meets a minimum of ``1.2.0``.
+        """
         await self._resolve_server_version()
-        if Version(cast(str, self.server_version)) < Version(minimum_server_version):
+        if not _server_version_at_least(self.server_version, minimum_server_version):
             msg = (
                 "This functionality requires FlexMeasures server of "
                 f"{minimum_server_version} or above. Current server has version "
@@ -1066,6 +1078,8 @@ class FlexMeasuresClient:
                       'duration': 'PT45M',
                       'unit': 'MW'
                   }
+                  A server that serves reaction rules adds a 'reaction' list with one entry per value,
+                  in the same unit as the values; parse it with ``flexmeasures_client.reaction.parse_reaction``.
         """
         params = {}
         if duration is not None:
@@ -1095,6 +1109,12 @@ class FlexMeasuresClient:
         if unit is not None and not server_handles_unit:
             from_unit = schedule["unit"]
             schedule["values"] = convert_units(schedule["values"], from_unit, unit)
+            if schedule.get("reaction") is not None:
+                # The reaction rules are in the schedule's unit too, so they move along with the values.
+                schedule["reaction"] = convert_reaction_units(
+                    schedule["reaction"],
+                    lambda numbers: convert_units(numbers, from_unit, unit),
+                )
             schedule["unit"] = unit
 
         return schedule
@@ -1997,6 +2017,7 @@ class FlexMeasuresClient:
             raise ContentTypeError(
                 f"Expected a schedule job ID, but got {type(schedule_id)}",
             )
+        self._trigger_times.append(time.monotonic())
         self.logger.info(f"Schedule triggered successfully. Schedule ID: {schedule_id}")
         return schedule_id
 
@@ -2079,12 +2100,26 @@ class FlexMeasuresClient:
         if config:
             json_payload["config"] = config
 
+        forecast_id = await self._post_forecast_trigger(sensor_id, json_payload)
+        assert forecast_id is not None  # only a status passed through gives None
+        return forecast_id
+
+    async def _post_forecast_trigger(
+        self,
+        sensor_id: int,
+        json_payload: dict[str, Any],
+        pass_through_statuses: frozenset[int] = frozenset(),
+    ) -> str | None:
+        """Post a forecast trigger, and return the job's ID, or None if the server answered with one of ``pass_through_statuses``."""
         response, status = await self.request(
             uri=f"sensors/{sensor_id}/forecasts/trigger",
             json_payload=json_payload,
             method="POST",
             minimum_server_version="0.31.0",
+            pass_through_statuses=pass_through_statuses,
         )
+        if status in pass_through_statuses:
+            return None
         check_for_status(status, 200)
 
         if not isinstance(response, dict):
@@ -2097,6 +2132,7 @@ class FlexMeasuresClient:
             raise ContentTypeError(
                 f"Expected a forecast job ID, but got {type(forecast_id)}",
             )
+        self._trigger_times.append(time.monotonic())
         self.logger.info(f"Forecast triggered successfully. Forecast ID: {forecast_id}")
         return forecast_id
 
@@ -2246,6 +2282,105 @@ class FlexMeasuresClient:
                 f"Expected a job status string, but got {type(response.get('status'))}",
             )
         return response
+
+    async def refresh_forecasts(
+        self,
+        sensor_ids: list[int],
+        horizon: str | timedelta = timedelta(hours=2),
+        timeout: float = 60.0,
+        budget: int = 10,
+        budget_period: float = 300.0,
+    ) -> dict[int, str]:
+        """Forecast the given sensors afresh from now, and wait for the forecasts to be recorded, before a schedule is triggered.
+
+        A schedule rests on the forecasts recorded for its inflexible sensors, such as a house's load,
+        and a new plan made from the same forecasts is the same plan.
+        Forecasting them again just before a trigger lets the plan take the latest measurements into account,
+        so post those first, for example with :meth:`post_sensor_data`.
+        The forecasts are recorded on the sensors as usual, under the forecaster's own source, so the plan stays traceable.
+
+        A refresh never holds a schedule back for long, and never fails it.
+        A server limits how many triggers an account may make, schedules and forecasts together (FlexMeasures: 10 per 5 minutes by default),
+        so the refresh keeps a budget of the triggers this client made, and leaves one of them for the schedule that follows:
+        a sensor whose forecast would use that one is skipped, as is one the server refuses for its limit (rather than retried until it clears).
+        A forecast that fails is reported and left, and whatever is not done within ``timeout`` (triggers and waits together) is reported as timed out.
+        Trigger the schedule afterwards in any case, for example with :meth:`trigger_and_get_schedule`.
+
+        Do not refresh sensors whose measurements depend on their own forecasts,
+        such as a simulated panel that follows the latest forecast of its production; that would feed the forecast back into itself.
+
+        :param sensor_ids:    The sensors to forecast, normally the inflexible sensors in the flex-context.
+        :param horizon:       How far ahead to forecast, from now.
+        :param timeout:       Seconds for the whole refresh: triggering all forecasts and waiting for them.
+        :param budget:        How many triggers, schedules and forecasts together, this client may make within ``budget_period``;
+                              set it to the server's trigger limit. One of them is kept for the schedule that follows.
+        :param budget_period: The period of the budget, in seconds.
+        :returns:             Per sensor, ``"refreshed"``, ``"skipped: budget"``, ``"skipped: server limit"``,
+                              ``"failed: <reason>"`` or ``"timed out"``.
+        """
+        outcomes: dict[int, str] = {}
+        started = time.monotonic()
+        deadline = started + timeout
+        self._trigger_times[:] = [
+            t for t in self._trigger_times if started - t < budget_period
+        ]
+        payload = {"duration": pd.Timedelta(horizon).isoformat()}
+        server_limit = False
+        jobs: dict[int, str] = {}
+        for sensor_id in sensor_ids:
+            remaining = deadline - time.monotonic()
+            if server_limit:
+                outcomes[sensor_id] = "skipped: server limit"
+            elif len(self._trigger_times) >= budget - 1:
+                outcomes[sensor_id] = "skipped: budget"
+            elif remaining <= 0:
+                outcomes[sensor_id] = "timed out"
+            else:
+                try:
+                    async with async_timeout.timeout(remaining):
+                        job_id = await self._post_forecast_trigger(
+                            sensor_id, payload, pass_through_statuses=frozenset({429})
+                        )
+                except asyncio.TimeoutError:
+                    outcomes[sensor_id] = "timed out"
+                except Exception as error:  # a refresh never fails the schedule
+                    outcomes[sensor_id] = f"failed: {error}"
+                else:
+                    if job_id is None:
+                        server_limit = True
+                        outcomes[sensor_id] = "skipped: server limit"
+                    else:
+                        jobs[sensor_id] = job_id
+
+        async def wait(sensor_id: int, job_id: str) -> None:
+            try:
+                if self._supports_job_status_api():
+                    await self.wait_for_job(
+                        job_id=job_id, timeout=max(deadline - time.monotonic(), 0)
+                    )
+                else:
+                    await self.get_forecast(sensor_id=sensor_id, forecast_id=job_id)
+                outcomes[sensor_id] = "refreshed"
+            except (JobTimeoutError, asyncio.TimeoutError):
+                outcomes[sensor_id] = "timed out"
+            except Exception as error:  # a refresh never fails the schedule
+                outcomes[sensor_id] = f"failed: {error}"
+
+        waits = [
+            asyncio.ensure_future(wait(sensor_id, job_id))
+            for sensor_id, job_id in jobs.items()
+        ]
+        remaining = deadline - time.monotonic()
+        if waits and remaining > 0:
+            done, pending = await asyncio.wait(waits, timeout=remaining)
+        else:
+            pending = set(waits)
+        for task in pending:
+            task.cancel()
+        for sensor_id in jobs:
+            outcomes.setdefault(sensor_id, "timed out")
+        self.logger.info(f"Forecasts refreshed before scheduling: {outcomes}")
+        return {sensor_id: outcomes[sensor_id] for sensor_id in sensor_ids}
 
     async def wait_for_job(
         self,
