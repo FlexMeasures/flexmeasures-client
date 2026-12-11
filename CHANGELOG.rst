@@ -25,6 +25,11 @@ Added
 * ``examples/reaction_rules.py`` triggers a schedule with ``react: true`` and walks a day sample by sample through the smoother, the rule, the mode policy and both gates, with a scripted deviation or a recorded one (``--deviation-csv``, also while it grows with ``--follow``, refetching with ``--refetch``), every knob an option with its unit, and one CSV row per sample with ``--log``; its exit code (0, 1 or 2) makes it a smoke test against a server. ``examples/reaction_rules_saldering.py`` and ``examples/reaction_rules_retrigger.py`` draw the pictures in the scheduling guide (matplotlib, in the new ``examples`` dependency group) [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
 * ``refresh_forecasts`` forecasts a list of sensors afresh from now and waits for the forecasts to be recorded, so that a schedule triggered next takes the latest measurements into account; it keeps a budget of triggers, schedules and forecasts together as a server counts them, with one left for the schedule, skips rather than waits (also when the server refuses a forecast for its trigger limit), and reports per sensor whether it refreshed, skipped, failed or timed out [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
 
+Changed
+-------
+
+* The HEMS tutorial's synthetic solar data has one value per quarter hour instead of repeating one hourly value, and a fast cloud ripple makes consecutive quarter hours differ. The weather station's ``irradiation``, ``irradiation-forecast`` and ``cloud-coverage`` sensors now use ``PT15M``, like the other HEMS sensors, and the synthetic weather forecasts follow the same resolution [`#300 <https://github.com/FlexMeasures/flexmeasures-client/pull/300>`__]
+
 Fixed
 -----
 
