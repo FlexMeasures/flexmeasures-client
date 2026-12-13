@@ -724,7 +724,7 @@ class Loop:
             self.policy.start_slot(p, rule.band)
             self._slot_index = index
         deviation = self.smoother.update(when, raw)
-        raw_setpoint = p if rule.react == 0 else p - rule.react * rule.excess(deviation)
+        raw_setpoint = p if rule.react == 0 else p - rule.react * deviation
         setpoint = p if rule.react == 0 else self.policy.observe(when, raw_setpoint)
         if (
             rule.band

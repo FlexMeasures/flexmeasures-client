@@ -13,7 +13,6 @@ from flexmeasures_client.reaction import (
     ReactionSchedule,
     clip_to_band,
     convert_reaction_units,
-    excess,
     parse_reaction,
     react,
     residuals,
@@ -454,75 +453,13 @@ def test_convert_reaction_units_moves_reference_and_band_edges():
     assert reaction[0]["band"] == [[-7.4, 7.4], [8, 10]]
 
 
-def test_parse_reaction_without_a_headroom_absorbs_every_residual():
-    """A server from before the headroom serves none, which means a headroom of 0 on both sides."""
-    (rule,) = parse_reaction(
-        make_schedule([1.0], [{"reference": 0.0, "react": 1, "band": [[-5, 5]]}])
-    )
-    assert rule.headroom == (0.0, 0.0)
-    assert react(rule, 1.0, 0.3) == pytest.approx(0.7)
+#: A battery planned at -1.137 kW, 0.637 kW below a site limit, within [-5, 5] kW: its curve lets a rise pass up to the limit, and absorbs what lies beyond it, and every drop.
+BATTERY_BELOW_LIMIT = [(-6.137, 5.0), (0.0, -1.137), (0.637, -1.137), (4.5, -5.0)]
 
 
-def test_parse_reaction_reads_the_headroom_with_null_for_never():
-    (rule,) = parse_reaction(
-        make_schedule(
-            [-1.137],
-            [
-                {
-                    "reference": 1.5,
-                    "react": 1,
-                    "band": [[-5, 5]],
-                    "headroom": [None, 0.637],
-                }
-            ],
-            unit="kW",
-        )
-    )
-    assert rule.headroom == (float("-inf"), 0.637)
-
-
-@pytest.mark.parametrize(
-    "headroom, match",
-    [
-        ([0.5], "pair"),
-        (0.5, "pair"),
-        ([0.1, 0.5], "hold zero"),
-        ([-0.5, -0.1], "hold zero"),
-        (["0", 1], "low"),
-        ([0, float("inf")], "finite"),
-    ],
-)
-def test_parse_reaction_rejects_a_malformed_headroom(headroom, match):
-    reaction = [{"reference": 0, "react": 1, "band": [[-1, 1]], "headroom": headroom}]
-    with pytest.raises(InvalidReactionError, match=match):
-        parse_reaction(make_schedule([0.0], reaction))
-
-
-@pytest.mark.parametrize(
-    "residual, expected",
-    [
-        (0.0, 0.0),
-        (0.5, 0.0),  # within the headroom above
-        (0.637, 0.0),
-        (2.0, 2.0 - 0.637),  # beyond it, only the part beyond
-        (-0.3, 0.0),  # within the headroom below
-        (-1.0, -0.5),
-    ],
-)
-def test_excess_is_the_part_outside_the_headroom(residual, expected):
-    assert excess(residual, (-0.5, 0.637)) == pytest.approx(expected)
-
-
-def test_an_infinite_headroom_side_lets_every_residual_that_way_pass():
-    assert excess(1e9, (0.0, float("inf"))) == 0.0
-    assert excess(-2.0, (0.0, float("inf"))) == -2.0
-
-
-def test_react_absorbs_only_the_excess_within_the_band():
+def test_a_flat_stretch_of_the_curve_lets_a_rise_pass():
     """A battery 0.637 kW below a site limit lets a rise pass up to the limit, absorbs what lies beyond it, and every drop."""
-    rule = ReactionRule(
-        reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
-    )
+    rule = ReactionRule.from_curve(reference=1.5, curve=BATTERY_BELOW_LIMIT)
     p = -1.137
     assert react(rule, p, 0.5) == pytest.approx(p)
     assert react(rule, p, 2.0) == pytest.approx(p - (2.0 - 0.637))
@@ -534,7 +471,7 @@ def test_react_absorbs_only_the_excess_within_the_band():
     assert unabsorbed(rule, p, 2.0, react(rule, p, 2.0)) == pytest.approx(0.0)
 
 
-def test_unabsorbed_without_a_headroom_is_the_residual_plus_the_move():
+def test_unabsorbed_without_a_curve_is_the_residual_plus_the_move():
     rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 3.0)])
     assert unabsorbed(rule, 1.0, -4.0, 3.0) == pytest.approx(-4.0 + 2.0)
     follows = ReactionRule(reference=0.0, react=0, band=[(1.0, 1.0)])
@@ -542,13 +479,14 @@ def test_unabsorbed_without_a_headroom_is_the_residual_plus_the_move():
 
 
 def test_an_overshoot_into_a_mode_leaves_nothing_for_the_exit_gate():
-    """An idle charger (modes: idle, or 1.4 to 7.4 kW) that its mode policy switched to charging, asked to take up 0.5 kW of surplus, charges at 1.4 kW.
+    """An idle charger (modes: idle, or 1.4 to 7.4 kW) whose curve jumps to 1.4 kW once the surplus passes 0.2 kW charges at 1.4 kW for 0.7 kW of surplus.
 
-    It moves 0.9 kW further than asked; that is not left over in the excess's direction, so the exit gate gets 0, not the opposite sign.
-    Asked for 2 kW, it takes all of it, and asked for 9 kW, it leaves what lies past its 7.4 kW edge.
+    It moves 0.9 kW further than the surplus beyond 0.2 kW; that is not left over, so the exit gate gets 0, not the opposite sign.
+    For 2.2 kW of surplus, it takes 2 kW, and for 9.2 kW, it leaves what lies past its 7.4 kW edge.
     """
-    charger = ReactionRule(
-        reference=0.0, react=1, band=[(0.0, 0.0), (1.4, 7.4)], headroom=(-0.2, 0.0)
+    charger = ReactionRule.from_curve(
+        reference=0.0,
+        curve=[(-7.6, 7.4), (-1.6, 1.4), (-0.2, 1.4), (-0.2, 0.0), (0.0, 0.0)],
     )
     setpoint = react(charger, 0.0, -0.7, current=(1.4, 7.4))
     assert setpoint == pytest.approx(1.4)
@@ -566,9 +504,9 @@ def test_an_overshoot_into_a_mode_leaves_nothing_for_the_exit_gate():
 @pytest.mark.parametrize(
     "deviation, expected_setpoints, expected_connection_change",
     [
-        # Within the headroom: neither battery moves, and the connection takes the whole rise.
+        # Within the flat stretch: neither battery moves, and the connection takes the whole rise.
         (0.5, [-1.137, 0.0], 0.5),
-        # Beyond it, within the first battery's band: the first absorbs the excess, the second nothing.
+        # Beyond it, within the first battery's band: the first absorbs what lies beyond, the second nothing.
         (2.0, [-1.137 - 1.363, 0.0], 0.637),
         # Beyond the first battery's band: the second absorbs what the first could not.
         (5.0, [-5.0, -0.5], 0.637),
@@ -578,21 +516,19 @@ def test_an_overshoot_into_a_mode_leaves_nothing_for_the_exit_gate():
         (-2.0, [-1.137 + 2.0, 0.0], 0.0),
     ],
 )
-def test_a_chain_absorbs_together_what_lies_beyond_the_headroom(
+def test_a_chain_absorbs_together_what_lies_beyond_the_limit(
     deviation, expected_setpoints, expected_connection_change
 ):
-    """Two batteries in series share one headroom, a distance at the connection, applied to the residual each is given.
+    """Two batteries in series, each with a curve that lets a rise up to a site limit pass, applied to the residual each is given.
 
     The site imports 0.637 kW below a limit: the first battery plans -1.137 kW and the second 0 kW, each with the band [-5, 5] kW.
-    The first absorbs the excess of the deviation beyond the headroom; the second is given the deviation minus what the first moved,
-    whose excess is what the first could not absorb.
+    The first absorbs the deviation beyond the limit; the second is given the deviation minus what the first moved,
+    which lies beyond the limit by what the first could not absorb.
     """
     rules = {
-        "first": ReactionRule(
-            reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
-        ),
-        "second": ReactionRule(
-            reference=1.5, react=1, band=[(-5.0, 5.0)], headroom=(0.0, 0.637)
+        "first": ReactionRule.from_curve(reference=1.5, curve=BATTERY_BELOW_LIMIT),
+        "second": ReactionRule.from_curve(
+            reference=1.5, curve=[(-5.0, 5.0), (0.0, 0.0), (0.637, 0.0), (5.637, -5.0)]
         ),
     }
     plans = {"first": -1.137, "second": 0.0}
@@ -608,22 +544,6 @@ def test_a_chain_absorbs_together_what_lies_beyond_the_headroom(
     assert unabsorbed(rules["second"], 0.0, last, realized["second"]) == (
         pytest.approx(max(connection_change - 0.637, 0.0))
     )
-
-
-def test_convert_reaction_units_moves_the_headroom_and_keeps_null():
-    reaction = [
-        {
-            "reference": 0.4,
-            "react": 1,
-            "band": [[-7.4, 7.4]],
-            "headroom": [None, 0.637],
-        },
-        {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]},
-    ]
-    converted = convert_reaction_units(reaction, lambda xs: [x * 1000 for x in xs])
-    assert converted[0]["headroom"] == [None, 637.0]
-    assert "headroom" not in converted[1]
-    assert reaction[0]["headroom"] == [None, 0.637]
 
 
 T0 = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)

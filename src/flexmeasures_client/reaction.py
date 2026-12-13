@@ -13,9 +13,9 @@ a flexible device without ``react`` is part of the reference (its plan is in it)
 Signs are those of the schedule values: consumption positive, so import at the connection is positive.
 
 For testers of the release candidates before the curve (v1.2.0rc1 to v1.2.0rc3), a rule without a curve is still read from its ``react`` share and ``band``,
-as ``setpoint = clip(p - react * excess, band)``, where ``excess`` is the residual outside a ``headroom`` that only development servers served (``(0, 0)`` without one).
+as ``setpoint = clip(p - react * residual, band)``.
 
-The rule functions (:func:`parse_reaction`, :func:`react`, :func:`excess`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
+The rule functions (:func:`parse_reaction`, :func:`react`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
 :class:`Smoother` the window of recent samples, and :class:`ModePolicy` the operation mode the device is in.
@@ -45,7 +45,6 @@ __all__ = [
     "parse_reaction",
     "clip_to_band",
     "react",
-    "excess",
     "unabsorbed",
     "residuals",
     "cap_to_bounds",
@@ -142,23 +141,18 @@ class ReactionRule:
 
     :param reference: The uncontrolled power the plan is balanced against, in the schedule's unit:
                       usually the forecast, and where the operation modes make the plan miss the kink, the balance point.
-    :param react:     The share of the excess (the residual beyond the headroom) the device absorbs, in [0, 1]: 0 follows the plan, 1 absorbs it one to one.
+    :param react:     The share of the residual the device absorbs, in [0, 1]: 0 follows the plan, 1 absorbs it one to one.
                       The server serves 0 or 1 for now; intermediate shares are reserved for a later version.
     :param band:      The ranges within which deviating keeps the device's own constraints satisfiable,
                       as ``(low, high)`` tuples of finite numbers (a device's power capacity always bounds it).
                       A band with more than one range has holes, for devices with operation modes.
-    :param headroom:  The residuals the device lets pass, as ``(low, high)`` with ``low <= 0 <= high``;
-                      the device absorbs only the part of a residual outside it.
-                      A side is infinite where the device never reacts that way (``null`` in the served rule).
-                      The default ``(0, 0)`` makes the device absorb every residual, as a rule served without a headroom does.
     """
 
     reference: float
     react: float
     band: list[Range]
-    headroom: tuple[float, float] = (0.0, 0.0)
     #: The curve, where the server serves one: ``(deviation, setpoint)`` points with ascending deviations, a repeated deviation being a jump.
-    #: Where present, it replaces the line ``p - react * excess`` (see :func:`curve_at`), and ``react`` and ``band`` are derived from it.
+    #: Where present, it replaces the line ``p - react * residual`` (see :func:`curve_at`), and ``react`` and ``band`` are derived from it.
     curve: tuple[tuple[float, float], ...] | None = None
     #: The groups of devices the device belongs to, each to be kept within its range (see :func:`group_bounds`).
     groups: tuple[GroupLimit, ...] = ()
@@ -193,10 +187,6 @@ class ReactionRule:
         """
         return react(self, p, residual, current)
 
-    def excess(self, residual: float) -> float:
-        """Return the part of the residual outside this rule's headroom; see :func:`excess`."""
-        return excess(residual, self.headroom)
-
     def contains(self, value: float) -> bool:
         """Return whether the value lies within one of the band's ranges."""
         return _contains(self.band, value)
@@ -211,7 +201,7 @@ class ReactionSchedule:
 
     :param start:      Start of the first slot.
     :param resolution: Length of each slot.
-    :param unit:       The unit of the values, references, band edges and headrooms.
+    :param unit:       The unit of the values, references, band edges and curves.
     :param values:     The planned power per slot.
     :param rules:      The reaction rule per slot, or ``None`` when the schedule has none.
     :param sensor:     The sensor the schedule is for, when the schedule names it.
@@ -369,7 +359,6 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
             reference=reference,
             react=react,
             band=_curve_reach(curve),
-            headroom=_parse_headroom(entry.get("headroom"), index),
             curve=curve,
             groups=_parse_groups(entry.get("groups"), index),
         )
@@ -399,7 +388,6 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
         reference=reference,
         react=react,
         band=ranges,
-        headroom=_parse_headroom(entry.get("headroom"), index),
         curve=curve,
         groups=_parse_groups(entry.get("groups"), index),
     )
@@ -568,23 +556,6 @@ def _curve_reach(curve: Sequence[tuple[float, float]]) -> list[Range]:
     return merged
 
 
-def _parse_headroom(headroom: object, index: int) -> tuple[float, float]:
-    """Parse the ``headroom`` of a reaction entry: absent is ``(0, 0)``, and a ``null`` side is infinite."""
-    if headroom is None:
-        # A server from before the headroom serves none, and meant the device to absorb every deviation.
-        return (0.0, 0.0)
-    where = f"reaction entry {index}: headroom"
-    if not isinstance(headroom, (list, tuple)) or len(headroom) != 2:
-        raise InvalidReactionError(f"{where} should be a [low, high] pair.")
-    low = -math.inf if headroom[0] is None else _number(headroom[0], f"{where}: low")
-    high = math.inf if headroom[1] is None else _number(headroom[1], f"{where}: high")
-    if not low <= 0 <= high:
-        raise InvalidReactionError(
-            f"{where} should hold zero, with its low at most 0 and its high at least 0, but got [{low}, {high}]."
-        )
-    return (low, high)
-
-
 def _number(value: object, where: str) -> float:
     """Return the value as a float, refusing anything that is not a plain number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -690,7 +661,7 @@ def clip_to_band(
 def react(
     rule: ReactionRule, p: float, residual: float, current: Range | None = None
 ) -> float:
-    """Return the setpoint for one device and slot: ``clip(p - react * excess, band)``, with ``excess`` the part of the residual outside the headroom.
+    """Return the setpoint for one device and slot: the curve's value at the residual, clipped to the band, or ``clip(p - react * residual, band)`` for a rule without a curve.
 
     Pure and stateless.
     With react 0 the plan value is returned as is.
@@ -714,9 +685,7 @@ def react(
         return clip_to_band(
             curve_at(rule.curve, residual), rule.band, current, towards=p
         )
-    return clip_to_band(
-        p - rule.react * rule.excess(residual), rule.band, current, towards=p
-    )
+    return clip_to_band(p - rule.react * residual, rule.band, current, towards=p)
 
 
 def curve_at(curve: Sequence[tuple[float, float]], residual: float) -> float:
@@ -759,50 +728,33 @@ def curve_slope(curve: Sequence[tuple[float, float]], residual: float) -> float:
     return 0.0
 
 
-def excess(residual: float, headroom: tuple[float, float]) -> float:
-    """Return the part of a residual outside the headroom: ``residual - clip(residual, low, high)``.
-
-    Pure and stateless.
-    A residual within the headroom has no excess; one beyond it keeps only what lies beyond, with its sign.
-    An infinite side lets every residual that way pass.
-
-    :param residual: The deviation handed to the device, in the rule's unit.
-    :param headroom: The residuals the device lets pass, as ``(low, high)`` with ``low <= 0 <= high``.
-    :returns:        The excess, in the rule's unit.
-    """
-    low, high = headroom
-    return residual - min(max(residual, low), high)
-
-
 def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -> float:
-    """Return what the device was asked to absorb and did not: the excess of the residual, minus how far the setpoint moved down from the plan.
+    """Return what the device was asked to absorb and did not.
 
     Pure and stateless.
     This is what is left past the band, to feed to the :class:`ExitGate`.
-    A residual the headroom lets pass is not left over: the rule never asked the device to absorb it.
-    With a headroom of ``(0, 0)`` it is the residual plus what the setpoint moved away from the plan.
-    Only what is left in the direction of the excess counts, so the result is 0 or has the excess's sign.
+    With a curve, it is the part of the residual beyond the curve's ends: within them, the curve answered, including on a flat stretch that lets a residual pass.
+    For a rule without a curve, it is the residual plus what the setpoint moved away from the plan.
+    Only what is left in the direction of the residual counts, so the result is 0 or has the residual's sign.
     A device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
     leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away,
     and whether to switch modes for it is up to the controller's mode policy (see :class:`ModePolicy`).
-    The next device in the chain is still given the whole residual minus what this device moved (see :func:`residuals`),
-    since the headroom is a distance at the connection that each device applies to the residual it is given.
+    The next device in the chain is still given the whole residual minus what this device moved (see :func:`residuals`).
 
     :param rule:     The slot's reaction rule.
     :param p:        The slot's schedule value, in the rule's unit.
     :param residual: The deviation handed to this device, in the rule's unit.
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
-    :returns:        The excess the device left, in the rule's unit.
+    :returns:        What the device left, in the rule's unit.
     """
     if rule.curve is not None:
         # With a curve, the device was asked for what the curve gives; what lies beyond the curve's ends is left over: the band exit.
         first, last = rule.curve[0][0], rule.curve[-1][0]
         return residual - min(max(residual, first), last)
-    excess_part = rule.excess(residual)
-    left = excess_part + (setpoint - p)
-    if excess_part > 0:
+    left = residual + (setpoint - p)
+    if residual > 0:
         return max(left, 0.0)
-    if excess_part < 0:
+    if residual < 0:
         return min(left, 0.0)
     return 0.0
 
@@ -837,10 +789,8 @@ def residuals(
     That makes the residuals non-linear in the deviation where ``setpoints`` are given:
     pass the deviation in, rather than adding it to residuals computed for a deviation of 0.
     Without ``setpoints``, each device's realized power counts as its setpoint, so its whole deviation from its plan is its reaction.
-    The headroom does not enter here: it is a distance at the connection, the same for every device in the chain,
-    so each device applies it to the residual it is given (see :func:`react`).
-    The first device absorbs the excess beyond the headroom; the next is given the residual minus what the first moved,
-    which lies beyond the headroom only by what the first could not absorb.
+    Each device applies its own curve to the residual it is given (see :func:`react`):
+    the next is given the residual minus what the devices before it moved.
 
     :param deviation: Δ, the deviation of the uncontrolled part of the meter from the reference: ``(m − Σ d) − reference``.
     :param chain:    The devices that react, in order.
@@ -874,7 +824,7 @@ def residuals(
 def convert_reaction_units(
     reaction: Sequence[Mapping], convert: Callable[[list[float]], list[float]]
 ) -> list[dict]:
-    """Return the entries of a ``reaction`` array with reference, band edges, headroom, curve and groups converted.
+    """Return the entries of a ``reaction`` array with reference, band edges, curve and groups converted.
 
     The same function converts the schedule's values,
     so that values, references and bands stay in one unit.
@@ -894,12 +844,6 @@ def convert_reaction_units(
                     convert([high])[0],
                 ]
                 for low, high in entry["band"]
-            ]
-        if entry.get("headroom") is not None:
-            # A null side (the device never reacts that way) stays null.
-            new_entry["headroom"] = [
-                None if side is None else convert([side])[0]
-                for side in entry["headroom"]
             ]
         if entry.get("curve") is not None:
             deviations = convert([point[0] for point in entry["curve"]])
@@ -992,7 +936,7 @@ class ExitGate:
         :param when:     The sample's time; samples must be fed in order.
         :param residual: What the chain left over, in the gate's ``unit``:
                          for the last device in the chain, what :func:`unabsorbed` returns,
-                         so that a deviation the headroom lets pass does not count as an exit.
+                         so that a deviation the curve lets pass does not count as an exit.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")
@@ -1061,7 +1005,7 @@ class DriftGate:
 
     The :class:`ExitGate` only sees the residual past the band; energy the device absorbs inside its band never reaches it.
     Yet absorbing a deviation moves the device's state of charge away from the plan, and nothing in the rules gives it back:
-    the device absorbs only what would cross a kink (its headroom lets the rest pass), so a device that absorbed a surplus is not asked to give it back later,
+    the device absorbs only what would cross a kink (its curve lets the rest pass), so a device that absorbed a surplus is not asked to give it back later,
     and the drift ratchets in one direction.
     The two gates answer two different questions, and so stay separate:
     the exit gate asks whether the rule could not cope, this gate asks whether the device has left its plan.
@@ -1467,7 +1411,7 @@ class ModePolicy:
         """Feed the raw setpoint of one sample, the curve's value at the residual (:func:`curve_at`), and return the setpoint to command.
 
         :param when: The sample's time; samples must be fed in order.
-        :param raw:  The rule's answer before it is held to the device's mode: the curve's value, or ``p - react * excess`` for a rule without a curve.
+        :param raw:  The rule's answer before it is held to the device's mode: the curve's value, or ``p - react * residual`` for a rule without a curve.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")

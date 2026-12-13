@@ -28,13 +28,12 @@ CURVE = [
 ]
 
 
-def _rule(curve=CURVE, headroom=(-1.1, 7.5)):
+def _rule(curve=CURVE):
     """A rule as a server from before the curve serves it, with a curve next to it where given (an older spike server served both)."""
     entry = {
         "reference": -7.5,
         "react": 1,
         "band": CHARGER_BAND,
-        "headroom": list(headroom),
     }
     if curve is not None:
         entry["curve"] = curve
@@ -77,8 +76,8 @@ def test_without_a_curve_the_old_rule_applies():
     """A rule served without a curve (an older server) keeps clip(p - react * excess, band)."""
     rule = _rule(curve=None)
     assert rule.curve is None
-    # Excess 0.5 beyond the shrunk headroom lands in the hole, and is rounded to the current, idle side.
-    assert react(rule, 0.0, -1.6, current=(0.0, 0.0)) == 0
+    # A raw 1.0 lands in the hole, and is rounded to the current, idle side.
+    assert react(rule, 0.0, -1.0, current=(0.0, 0.0)) == 0
 
 
 def test_with_a_curve_only_what_lies_beyond_its_ends_is_left_over():
@@ -118,8 +117,8 @@ def test_a_curve_alone_derives_react_and_band():
     assert react(flat, 3.2, -5.0) == 3.2
 
 
-def test_a_curve_beyond_react_band_and_headroom_is_followed_point_by_point():
-    """A battery whose slope changes within its band (a soft group limit and a stepped tariff): no react share, band and headroom give this."""
+def test_a_curve_beyond_react_and_band_is_followed_point_by_point():
+    """A battery whose slope changes within its band (a soft group limit and a stepped tariff): no react share and band give this."""
     from flexmeasures_client.reaction import curve_slope
 
     curve = [[-1.0, 1.0], [1.0, -1.0], [3.0, -1.0], [4.0, -2.0]]
@@ -138,7 +137,6 @@ def test_units_convert_the_curve_too():
         "reference": -7.5,
         "react": 1,
         "band": CHARGER_BAND,
-        "headroom": [-1.1, 7.5],
         "curve": CURVE,
     }
     converted = convert_reaction_units(
@@ -172,7 +170,6 @@ def test_in_series_the_charger_jumps_where_the_battery_band_ends_and_nothing_is_
                     "reference": -7.5,
                     "react": 1,
                     "band": [[-5, 5]],
-                    "headroom": [-2.5, 7.5],
                     "curve": BATTERY_CURVE,
                 }
             ],
@@ -352,14 +349,14 @@ def test_group_members_must_be_sensor_references():
 
 
 def test_a_rule_as_v1_2_0rc3_serves_it_is_followed_by_react_and_band():
-    """FlexMeasures v1.2.0rc3 serves reference, react and band, without a curve, groups or headroom: the device absorbs the deviation one to one, within its band."""
+    """FlexMeasures v1.2.0rc3 serves reference, react and band, without a curve or groups: the device absorbs the deviation one to one, within its band."""
     rule = parse_reaction(
         {
             "values": [3.0],
             "reaction": [{"reference": -2.0, "react": 1, "band": [[0, 0], [1.4, 7.4]]}],
         }
     )[0]
-    assert rule.curve is None and rule.groups == () and rule.headroom == (0.0, 0.0)
+    assert rule.curve is None and rule.groups == ()
     assert react(rule, 3.0, -1.5) == pytest.approx(4.5)
     # Beyond the band, the device stops at idle, the band's nearest point, and leaves the rest.
     assert react(rule, 3.0, 10.0) == 0
