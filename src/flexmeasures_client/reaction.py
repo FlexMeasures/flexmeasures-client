@@ -1,28 +1,19 @@
 """Reaction rules served with a schedule, the pure functions that evaluate them, and the controller-side helpers.
 
-FlexMeasures can serve, next to a schedule's ``values``, a ``reaction`` array with one rule per slot:
+FlexMeasures v1.2.0 serves, next to a schedule's ``values``, a ``reaction`` array with one rule per slot for each device that opted in with ``react: true``:
 a ``reference`` (the uncontrolled power the plan is balanced against) and a ``curve``, the device's setpoint per deviation from the reference,
-as ``[deviation, setpoint]`` pairs, all in the schedule's unit (see FlexMeasures/flexmeasures#2894 and FlexMeasures/flexmeasures-client#297).
-FlexMeasures serves the curve from v1.2.0rc4 on (FlexMeasures/flexmeasures#2965),
-with a curve per group of devices whose limit is breach-priced (FlexMeasures/flexmeasures#2986, see :class:`GroupLimit`).
-A home controller evaluates the curve locally at meter speed: ``setpoint = curve(residual)`` (see :func:`curve_at`).
+as ``[deviation, setpoint]`` pairs, all in the schedule's unit (see FlexMeasures/flexmeasures#2965 and FlexMeasures/flexmeasures-client#297),
+with the groups of devices the device belongs to (FlexMeasures/flexmeasures#2986, see :class:`GroupLimit`).
+A home controller evaluates the curve locally at meter speed: ``setpoint = curve(deviation)`` (see :func:`curve_at`).
 The curve is linear between two points and flat beyond its ends; a repeated deviation is a jump between two operation modes.
-Next to the curve, servers serve a ``react`` share in [0, 1] and a ``band`` (a list of ranges), derived from it, for clients from before it.
-Servers from before the curve (FlexMeasures v1.2.0rc1 to v1.2.0rc3) serve only those;
-for such a rule without a curve, the controller evaluates
-
-    setpoint = clip(p - react * excess, band)
-    excess = residual - clip(residual, low, high)
-
-where ``p`` is the slot's schedule value, ``residual`` is the deviation handed to this device,
-and ``(low, high)`` a ``headroom`` (the deviations the device lets pass, below and above), so ``excess`` is the part of the residual outside the headroom.
-No release served a headroom, which the curve replaced (FlexMeasures/flexmeasures#2965); it is read where a development server serves one.
 The deviation is what the uncontrolled part of the meter shows against the reference, ``(meter − Σ device power) − reference``,
 the deviation from the balance point the plan rests on,
 with ``Σ device power`` summed over the devices that got reaction rules (that set ``react``), and over no others:
 a flexible device without ``react`` is part of the reference (its plan is in it), so it is uncontrolled as this rule sees it.
-A headroom of ``(0, 0)``, which is what a rule without one gets, makes the excess the whole residual.
 Signs are those of the schedule values: consumption positive, so import at the connection is positive.
+
+For testers of the release candidates before the curve (v1.2.0rc1 to v1.2.0rc3), a rule without a curve is still read from its ``react`` share and ``band``,
+as ``setpoint = clip(p - react * excess, band)``, where ``excess`` is the residual outside a ``headroom`` that only development servers served (``(0, 0)`` without one).
 
 The rule functions (:func:`parse_reaction`, :func:`react`, :func:`excess`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
@@ -171,6 +162,27 @@ class ReactionRule:
     curve: tuple[tuple[float, float], ...] | None = None
     #: The groups of devices the device belongs to, each to be kept within its range (see :func:`group_bounds`).
     groups: tuple[GroupLimit, ...] = ()
+
+    @classmethod
+    def from_curve(
+        cls,
+        reference: float,
+        curve: Sequence[tuple[float, float]],
+        groups: Sequence[GroupLimit] = (),
+    ) -> "ReactionRule":
+        """Make the rule a FlexMeasures v1.2.0 server serves: a reference and a curve, with the device's groups.
+
+        The band is what the curve reaches, one range per operation mode, and the device reacts unless its curve is flat.
+        """
+        points = tuple((float(d), float(s)) for d, s in curve)
+        band = _curve_reach(points)
+        return cls(
+            reference=float(reference),
+            react=1.0 if band[0][0] != band[-1][1] else 0.0,
+            band=band,
+            curve=points,
+            groups=tuple(groups),
+        )
 
     def react_to(
         self, p: float, residual: float, current: Range | None = None
@@ -342,13 +354,8 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
     reference = _number(entry["reference"], f"reaction entry {index}: reference")
     if curve is not None and ("react" not in entry or "band" not in entry):
         # A server that no longer serves the deprecated fields: derive them from the curve.
-        band = _curve_reach(curve)
-        return ReactionRule(
-            reference=reference,
-            react=1.0 if band[0][0] != band[-1][1] else 0.0,
-            band=band,
-            curve=curve,
-            groups=_parse_groups(entry.get("groups"), index),
+        return ReactionRule.from_curve(
+            reference, curve, _parse_groups(entry.get("groups"), index)
         )
     if curve is not None:
         # The band is what the curve reaches: a served band derived from it with float noise across a jump would merge two modes,
@@ -1457,10 +1464,10 @@ class ModePolicy:
         self._note_change(previous, when)
 
     def observe(self, when: datetime, raw: float) -> float:
-        """Feed the raw setpoint of one sample, ``p - react * excess``, and return the setpoint to command.
+        """Feed the raw setpoint of one sample, the curve's value at the residual (:func:`curve_at`), and return the setpoint to command.
 
         :param when: The sample's time; samples must be fed in order.
-        :param raw:  The continuous answer of the rule, before rounding to the band.
+        :param raw:  The rule's answer before it is held to the device's mode: the curve's value, or ``p - react * excess`` for a rule without a curve.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")

@@ -8,6 +8,7 @@ import pytest
 
 from flexmeasures_client.reaction import (
     InvalidReactionError,
+    ReactionRule,
     convert_reaction_units,
     group_bounds,
     parse_reaction,
@@ -390,3 +391,18 @@ def test_a_curve_wins_over_the_react_and_band_served_next_to_it():
     assert rule.band == [(0, 0), (1.4, 7.4), (9, 11)]
     # The old rule would give clip(0 + 3.0, band) = 1.4; the curve keeps the charger idle until -2.5.
     assert react(rule, 0.0, -2.0, current=(0.0, 0.0)) == 0
+
+
+def test_a_rule_made_from_a_curve_takes_its_band_and_react_from_the_curve():
+    """A rule as a v1.2.0 server serves it, a reference and a curve, has the ranges the curve reaches as its band, one per operation mode."""
+    rule = ReactionRule.from_curve(
+        reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]]
+    )
+    assert rule.band == [(0.0, 0.0), (1.4, 7.4)]
+    assert rule.react == 1.0
+    assert rule.react_to(p=4.4, residual=2.0) == pytest.approx(2.4)
+    assert rule.react_to(p=4.4, residual=4.0) == 0.0
+    # A flat curve follows the plan.
+    assert (
+        ReactionRule.from_curve(reference=0.0, curve=[[-1, 2.0], [1, 2.0]]).react == 0.0
+    )
