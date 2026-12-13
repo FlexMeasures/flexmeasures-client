@@ -22,6 +22,20 @@ from flexmeasures_client.reaction import (
 MODES_BAND = [(-0.0074, -0.0014), (0.0, 0.0), (0.0014, 0.0074)]
 
 
+def one_to_one(p: float, band: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The curve of a device that absorbs a deviation one to one from its plan ``p``, within its band.
+
+    Across a hole, it jumps to the next mode's edge at the deviation where it leaves a mode, and stays there until the line reaches that mode.
+    """
+    points: list[tuple[float, float]] = []
+    for low, high in sorted(band, reverse=True):
+        if points:
+            points.append((points[-1][0], high))
+        points.append((p - high, high))
+        points.append((p - low, low))
+    return points
+
+
 def make_schedule(values, reaction=None, **overrides) -> dict:
     schedule = {
         "values": values,
@@ -43,28 +57,22 @@ def test_parse_reaction_one_rule_per_value():
         make_schedule(
             [1.0, 2.0],
             [
-                {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]},
-                {
-                    "reference": 0,
-                    "react": 0,
-                    "band": [[-7.4, -1.4], [0, 0], [1.4, 7.4]],
-                },
+                {"reference": 0.4, "curve": [[-5.4, 7.4], [9.4, -7.4]]},
+                {"reference": 0, "curve": [[0, 2]]},
             ],
         )
     )
     assert rules == [
-        ReactionRule(reference=0.4, react=1.0, band=[(-7.4, 7.4)]),
-        ReactionRule(
-            reference=0.0, react=0.0, band=[(-7.4, -1.4), (0.0, 0.0), (1.4, 7.4)]
-        ),
+        ReactionRule(reference=0.4, curve=[(-5.4, 7.4), (9.4, -7.4)]),
+        ReactionRule(reference=0.0, curve=[(0.0, 2.0)]),
     ]
     assert all(isinstance(rule.reference, float) for rule in rules)
+    assert [rule.band for rule in rules] == [[(-7.4, 7.4)], [(2.0, 2.0)]]
+    assert [rule.reacts for rule in rules] == [True, False]
 
 
 def test_parse_reaction_length_mismatch_rejected():
-    schedule = make_schedule(
-        [1.0, 2.0], [{"reference": 0, "react": 0, "band": [[-7.4, 7.4]]}]
-    )
+    schedule = make_schedule([1.0, 2.0], [{"reference": 0, "curve": [[0, 1.0]]}])
     with pytest.raises(InvalidReactionError, match="1 entries for 2 values"):
         parse_reaction(schedule)
     with pytest.raises(ValueError):
@@ -76,12 +84,11 @@ def test_parse_reaction_length_mismatch_rejected():
     [
         ("not a list", "to be a list"),
         ([42], "should be an object"),
-        ([{"reference": 0, "react": 0}], "misses band"),
-        ([{"reference": "0", "react": 0, "band": []}], "reference"),
-        ([{"reference": 0, "react": True, "band": []}], "react"),
-        ([{"reference": 0, "react": 0, "band": [[1, 2, 3]]}], "pair"),
-        ([{"reference": 0, "react": 0, "band": [[2, 1]]}], "low .* above its high"),
-        ([{"reference": 0, "react": 0, "band": [["1", 2]]}], "low"),
+        ([{"curve": [[0, 1]]}], "misses reference"),
+        ([{"reference": "0", "curve": [[0, 1]]}], "reference"),
+        ([{"reference": 0, "curve": [[1, 2, 3]]}], "pair"),
+        ([{"reference": 0, "curve": [[1, 0], [0, 1]]}], "ascending deviations"),
+        ([{"reference": 0, "curve": [["1", 2]]}], "deviation"),
     ],
 )
 def test_parse_reaction_rejects_malformed_entries(reaction, match):
@@ -89,10 +96,46 @@ def test_parse_reaction_rejects_malformed_entries(reaction, match):
         parse_reaction(make_schedule([1.0], reaction))
 
 
+@pytest.mark.parametrize("curve", [None, "absent"])
+def test_parse_reaction_refuses_an_entry_without_a_curve(curve):
+    """A rule as FlexMeasures v1.2.0rc3 and earlier served it, a react share and a band without a curve, is refused."""
+    entry = {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]}
+    if curve is None:
+        entry["curve"] = None
+    with pytest.raises(
+        InvalidReactionError,
+        match="entry 0 misses its curve; FlexMeasures serves one from v1.2.0 on",
+    ):
+        parse_reaction(make_schedule([1.0], [entry]))
+
+
+def test_parse_reaction_ignores_a_served_react_band_and_headroom():
+    """FlexMeasures v1.2.0 still serves a react share and a band derived from the curve, for older clients; the rule follows the curve alone."""
+    curve = [[-5.4, 7.4], [9.4, -7.4]]
+    (rule,) = parse_reaction(
+        make_schedule(
+            [2.0],
+            [
+                {
+                    "reference": 0.4,
+                    "curve": curve,
+                    "react": 0,
+                    "band": [[-100, 100]],
+                    "headroom": [None, 5],
+                }
+            ],
+        )
+    )
+    assert rule == ReactionRule(reference=0.4, curve=curve)
+    assert rule.band == [(-7.4, 7.4)] and rule.reacts
+    assert react(rule, 2.0, 1.0) == pytest.approx(1.0)
+    assert react(rule, 2.0, 20.0) == -7.4
+
+
 def test_parse_reaction_refuses_a_plan_outside_its_band():
     rules = [
-        {"reference": 0.4, "react": 1, "band": [[1.4, 7.4]]},
-        {"reference": 0.4, "react": 1, "band": [[-7.4, -1.4], [0, 0], [1.4, 7.4]]},
+        {"reference": 0.4, "curve": one_to_one(4.4, [(1.4, 7.4)])},
+        {"reference": 0.4, "curve": one_to_one(2.0, THREE_MODES)},
     ]
     with pytest.raises(
         InvalidReactionError, match="entry 0: the plan value 0.8 lies outside its band"
@@ -102,8 +145,8 @@ def test_parse_reaction_refuses_a_plan_outside_its_band():
         InvalidReactionError, match="entry 1: the plan value 0.7 lies outside"
     ):
         parse_reaction(make_schedule([2.0, 0.7], rules, unit="kW"))
-    # A plan with react 0 must lie in its band too, as the rule rests on the plan being feasible.
-    rules[0]["react"] = 0
+    # A plan with a flat curve must lie in its band too, as the rule rests on the plan being feasible.
+    rules[0]["curve"] = [[0, 1.4]]
     with pytest.raises(InvalidReactionError, match="entry 0"):
         parse_reaction(make_schedule([0.8, 2.0], rules, unit="kW"))
 
@@ -118,7 +161,7 @@ def test_parse_reaction_refuses_a_plan_outside_its_band():
     ],
 )
 def test_parse_reaction_allows_half_a_watt_of_rounding(unit, just_outside, too_far):
-    rules = [{"reference": 0.0, "react": 1, "band": [[1.0, 2.0]]}]
+    rules = [{"reference": 0.0, "curve": [[-1.0, 2.0], [0.0, 1.0]]}]
     (rule,) = parse_reaction(make_schedule([1.0 - just_outside], rules, unit=unit))
     assert rule.band == [(1.0, 2.0)]
     (rule,) = parse_reaction(make_schedule([2.0 + just_outside], rules, unit=unit))
@@ -126,12 +169,6 @@ def test_parse_reaction_allows_half_a_watt_of_rounding(unit, just_outside, too_f
         parse_reaction(make_schedule([1.0 - too_far], rules, unit=unit))
     with pytest.raises(InvalidReactionError, match="lies outside its band"):
         parse_reaction(make_schedule([2.0 + too_far], rules, unit=unit))
-
-
-def test_parse_reaction_does_not_check_a_plan_against_an_empty_band():
-    rules = [{"reference": 0.4, "react": 0, "band": []}]
-    (rule,) = parse_reaction(make_schedule([123.0], rules))
-    assert rule.band == []
 
 
 def test_reaction_schedule_without_reaction_follows_the_plan():
@@ -155,8 +192,8 @@ def test_reaction_schedule_with_rules():
         make_schedule(
             [1.0, 2.0],
             [
-                {"reference": 0.4, "react": 1, "band": [[0, 3]]},
-                {"reference": 0.4, "react": 0, "band": [[0, 3]]},
+                {"reference": 0.4, "curve": one_to_one(1.0, [(0, 3)])},
+                {"reference": 0.4, "curve": [[0, 2.0]]},
             ],
         )
     )
@@ -182,63 +219,42 @@ def test_reaction_schedule_empty_values():
     assert schedule.resolution == timedelta(hours=1)
 
 
-@pytest.mark.parametrize("share", [0, 1, 0.5])
 @pytest.mark.parametrize("band", [[(0.0, 7.4)], MODES_BAND, [(-7.4, -1.4), (1.4, 7.4)]])
 @pytest.mark.parametrize("p", [-0.0074, -0.002, 0.0, 0.0014, 0.003, 0.0074])
-def test_zero_residual_returns_the_plan(share, band, p):
-    rule = ReactionRule(reference=0.0, react=share, band=band)
-    if rule.contains(p):
-        assert react(rule, p, 0.0) == p
-        assert rule.react_to(p, 0.0) == p
+def test_zero_residual_returns_the_plan(band, p):
+    if any(low <= p <= high for low, high in band):
+        rule = ReactionRule(reference=0.0, curve=one_to_one(p, band))
+        assert react(rule, p, 0.0) == pytest.approx(p)
+        assert rule.react_to(p, 0.0) == pytest.approx(p)
 
 
-def test_react_zero_returns_the_plan_whatever_the_residual():
-    rule = ReactionRule(reference=0.0, react=0, band=[(1.0, 2.0)])
+def test_a_flat_curve_returns_the_plan_whatever_the_residual():
+    rule = ReactionRule(reference=0.0, curve=[(-1.0, 1.5), (1.0, 1.5)])
+    assert not rule.reacts
     for residual in (-10.0, -1.0, 0.0, 1.0, 10.0):
         assert react(rule, 1.5, residual) == 1.5
-    # Even a plan outside the band is returned as is, since react 0 means "follow the plan".
+    # Even a plan outside the band is returned as is, since a device that does not react follows its plan.
     assert react(rule, 5.0, 1.0) == 5.0
 
 
-def test_react_one_absorbs_the_residual():
-    rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 7.4)])
+def test_a_one_to_one_curve_absorbs_the_residual():
+    rule = ReactionRule(reference=0.0, curve=one_to_one(3.0, [(0.0, 7.4)]))
     assert react(rule, 3.0, 0.5) == 2.5
     assert react(rule, 3.0, -0.5) == 3.5
 
 
-def test_intermediate_react_absorbs_a_share():
-    rule = ReactionRule(reference=0.0, react=0.5, band=[(0.0, 7.4)])
-    assert react(rule, 3.0, 1.0) == 2.5
-    assert react(rule, 3.0, -1.0) == 3.5
-    assert react(rule, 3.0, 100.0) == 0.0
-
-
-@pytest.mark.parametrize("share", [-1, -0.001, 1.001, 2])
-def test_parse_reaction_rejects_react_outside_the_unit_interval(share):
-    reaction = [{"reference": 0, "react": share, "band": [[-7.4, 7.4]]}]
-    with pytest.raises(InvalidReactionError, match=r"share in \[0, 1\]"):
-        parse_reaction(make_schedule([1.0], reaction))
-
-
-@pytest.mark.parametrize("share", [0, 0.5, 1])
-def test_parse_reaction_accepts_react_within_the_unit_interval(share):
-    reaction = [{"reference": 0, "react": share, "band": [[-7.4, 7.4]]}]
-    (rule,) = parse_reaction(make_schedule([1.0], reaction))
-    assert rule.react == share
-
-
 def test_clipping_to_band_edges():
-    rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 7.4)])
+    rule = ReactionRule(reference=0.0, curve=one_to_one(3.0, [(0.0, 7.4)]))
     assert react(rule, 3.0, 10.0) == 0.0
     assert react(rule, 3.0, -10.0) == 7.4
     assert react(rule, 3.0, -4.4) == 7.4
 
 
-def test_null_band_sides_are_rejected():
-    """A device's power capacity always bounds its band, so a null side is a contract violation, not an open end."""
+def test_null_curve_points_are_rejected():
+    """A device's power capacity always bounds its curve, so a null is a contract violation, not an open end."""
     schedule = {
         "values": [1.0],
-        "reaction": [{"reference": 0.0, "react": 1, "band": [[None, 7.4]]}],
+        "reaction": [{"reference": 0.0, "curve": [[None, 7.4]]}],
     }
     with pytest.raises(InvalidReactionError, match="Expected a number"):
         parse_reaction(schedule)
@@ -247,10 +263,10 @@ def test_null_band_sides_are_rejected():
 @pytest.mark.parametrize(
     "entry",
     [
-        {"reference": 0.0, "react": 1, "band": [[0.0, float("inf")]]},
-        {"reference": 0.0, "react": 1, "band": [[float("-inf"), 7.4]]},
-        {"reference": float("nan"), "react": 1, "band": [[0.0, 7.4]]},
-        {"reference": float("inf"), "react": 1, "band": [[0.0, 7.4]]},
+        {"reference": 0.0, "curve": [[0.0, float("inf")]]},
+        {"reference": 0.0, "curve": [[float("-inf"), 7.4]]},
+        {"reference": float("nan"), "curve": [[0.0, 7.4]]},
+        {"reference": float("inf"), "curve": [[0.0, 7.4]]},
     ],
 )
 def test_non_finite_numbers_are_rejected(entry):
@@ -264,57 +280,57 @@ def test_non_finite_numbers_are_rejected(entry):
 
 
 def test_a_value_in_a_hole_is_never_returned():
-    rule = ReactionRule(reference=0.0, react=1, band=MODES_BAND)
     p = 0.003
+    rule = ReactionRule(reference=0.0, curve=one_to_one(p, MODES_BAND))
+    assert rule.band == MODES_BAND
     for step in range(-2000, 2001):
         residual = step / 100_000
         setpoint = react(rule, p, residual)
         assert rule.contains(setpoint), (residual, setpoint)
         continuous = p - residual
         if rule.contains(continuous):
-            assert setpoint == continuous
+            assert setpoint == pytest.approx(continuous)
 
 
 def test_hole_resolves_to_the_edge_on_the_side_of_the_current_mode():
-    rule = ReactionRule(reference=0.0, react=1, band=MODES_BAND)
-    # p = 0.003 lies in (0.0014, 0.0074): a raw value in the hole below rounds up to 0.0014, nearer to 0 or not.
-    assert react(rule, 0.003, 0.0025) == 0.0014  # raw 0.0005, nearer to 0
-    assert react(rule, 0.003, 0.0021) == 0.0014  # raw 0.0009, nearer to 0.0014
+    charging, discharging = (0.0014, 0.0074), (-0.0074, -0.0014)
+    # A device charging between 0.0014 and 0.0074: a raw value in the hole below rounds up to 0.0014, nearer to 0 or not.
+    assert clip_to_band(0.0005, MODES_BAND, current=charging) == 0.0014
+    assert clip_to_band(0.0009, MODES_BAND, current=charging) == 0.0014
     # A raw value in the next hole down rounds to that hole's upper edge, idle.
-    assert react(rule, 0.003, 0.0035) == 0.0  # raw -0.0005
+    assert clip_to_band(-0.0005, MODES_BAND, current=charging) == 0.0
     # Past the outermost edges, the outermost edge.
-    assert react(rule, 0.003, 0.1) == -0.0074
-    assert react(rule, 0.003, -0.1) == 0.0074
+    assert clip_to_band(-0.097, MODES_BAND, current=charging) == -0.0074
+    assert clip_to_band(0.103, MODES_BAND, current=charging) == 0.0074
     # From the discharging side the same holes round the other way.
-    assert react(rule, -0.003, -0.0025) == -0.0014  # raw -0.0005
-    assert react(rule, -0.003, -0.0035) == 0.0  # raw 0.0005
+    assert clip_to_band(-0.0005, MODES_BAND, current=discharging) == -0.0014
+    assert clip_to_band(0.0005, MODES_BAND, current=discharging) == 0.0
 
 
 def test_the_documented_operation_modes_examples():
     band = [(-7.4, -1.4), (0.0, 0.0), (1.4, 7.4)]
-    rule = ReactionRule(reference=-0.4, react=1, band=band)
-    assert rule.react_to(p=2.0, residual=1.2) == 1.4  # raw 0.8
-    assert rule.react_to(p=2.0, residual=1.4) == 1.4  # raw 0.6, no longer 0.0
-    assert (
-        rule.react_to(p=2.0, residual=2.5) == 0.0
-    )  # raw -0.5: the edge of that hole on the charging side
+    assert clip_to_band(0.8, band, current=(1.4, 7.4)) == 1.4
+    assert clip_to_band(0.6, band, current=(1.4, 7.4)) == 1.4
+    # The edge of that hole on the charging side.
+    assert clip_to_band(-0.5, band, current=(1.4, 7.4)) == 0.0
     assert clip_to_band(0.8, band, current=(0.0, 0.0)) == 0.0
     assert clip_to_band(-0.5, band, current=(-7.4, -1.4)) == -1.4
-    assert rule.react_to(p=2.0, residual=1.2, current=(0.0, 0.0)) == 0.0
-    # The worked example: idle or 1.4 to 7.4 kW, a forecast surplus of 0.5 kW, a plan of 1.4 kW and a reference of -1.4 kW.
-    rule = ReactionRule(reference=-1.4, react=1, band=[(0.0, 0.0), (1.4, 7.4)])
-    as_forecast = -0.5 - rule.reference
-    assert (
-        rule.react_to(p=1.4, residual=as_forecast) == 1.4
-    )  # raw 0.5, in the hole: stays charging
-    extra_sun = -1.5 - rule.reference
-    assert rule.react_to(p=1.4, residual=extra_sun) == 1.5
+    # The charger of the scheduling guide, planned at 4.4 kW: its curve jumps from its lowest charging power to idle.
+    rule = ReactionRule(
+        reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]]
+    )
+    assert rule.band == [(0.0, 0.0), (1.4, 7.4)] and rule.reacts
+    assert rule.react_to(p=4.4, residual=0.0) == pytest.approx(4.4)
+    assert rule.react_to(p=4.4, residual=2.0) == pytest.approx(2.4)
+    assert rule.react_to(p=4.4, residual=3.5) == 1.4
+    assert rule.react_to(p=4.4, residual=4.0) == 0.0
 
 
 def test_a_value_inside_another_range_passes_the_pure_function():
     band = [(-7.4, -1.4), (0.0, 0.0), (1.4, 7.4)]
     assert clip_to_band(-2.0, band, current=(1.4, 7.4)) == -2.0
-    assert react(ReactionRule(0.0, 1, band), 2.0, 4.0) == -2.0
+    rule = ReactionRule(0.0, one_to_one(2.0, band))
+    assert react(rule, 2.0, 4.0, current=(1.4, 7.4)) == pytest.approx(-2.0)
 
 
 def test_without_a_current_range_the_nearest_edge_wins_and_ties_go_towards_the_plan():
@@ -328,8 +344,6 @@ def test_without_a_current_range_the_nearest_edge_wins_and_ties_go_towards_the_p
     assert clip_to_band(0.0007, band, towards=0.0007) == 0.0
     assert clip_to_band(0.0, [(-5.0, -1.0), (1.0, 5.0)], towards=2.0) == 1.0
     assert clip_to_band(0.0, [(-5.0, -1.0), (1.0, 5.0)], towards=-2.0) == -1.0
-    # A plan outside every range leaves react() without a current range: the nearest edge, ties towards the plan.
-    assert react(ReactionRule(0.0, 1, band), 0.0009, 0.0) == 0.0014
 
 
 def test_clip_to_band_ignores_range_order():
@@ -348,14 +362,13 @@ def test_a_current_range_the_band_lacks_falls_back_to_the_nearest_edge():
 
 def test_empty_band_leaves_the_value():
     assert clip_to_band(5.0, []) == 5.0
-    assert react(ReactionRule(0.0, 1, []), 3.0, 1.0) == 2.0
 
 
 def test_residuals_walk_the_chain():
     plans = {"battery": -2.0, "charger": 7.4, "pv": -3.0, "heat pump": 1.0}
     realized = {"battery": -1.5, "charger": 7.4, "pv": -2.0, "heat pump": 0.0}
     surprise = 0.8
-    # The heat pump has react 0 this slot, so it sits outside the chain and its deviation is handed to everyone.
+    # The heat pump does not react this slot, so it sits outside the chain and its deviation is handed to everyone.
     chain = ["battery", "charger", "pv"]
     result = residuals(surprise, chain, plans, realized)
     assert list(result) == chain
@@ -402,8 +415,8 @@ def test_a_shortfall_beyond_the_setpoint_settles_without_swinging(chain):
     Each sample, every device reacts to the setpoints and realized powers of the sample before.
     """
     rules = {
-        "battery": ReactionRule(reference=0.0, react=1, band=[(-5.0, 5.0)]),
-        "pv": ReactionRule(reference=0.0, react=1, band=[(-5.0, 0.0)]),
+        "battery": ReactionRule(reference=0.0, curve=one_to_one(0.0, [(-5.0, 5.0)])),
+        "pv": ReactionRule(reference=0.0, curve=one_to_one(-3.0, [(-5.0, 0.0)])),
     }
     plans = {"battery": 0.0, "pv": -3.0}
     plans = {device: plans[device] for device in chain}
@@ -438,19 +451,19 @@ def test_residuals_missing_realized_power_is_an_error():
         residuals(0.0, ["a"], {"a": 1.0}, {})
 
 
-def test_convert_reaction_units_moves_reference_and_band_edges():
+def test_convert_reaction_units_moves_reference_and_curve():
     reaction = [
-        {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4], [8, 10]]},
-        {"reference": -0.1, "react": 0, "band": []},
+        {"reference": 0.4, "curve": [[-7.0, 7.4], [7.8, -7.4]]},
+        {"reference": -0.1, "curve": [[0, 1.4]]},
     ]
     converted = convert_reaction_units(reaction, lambda xs: [x * 1000 for x in xs])
     assert converted == [
-        {"reference": 400.0, "react": 1, "band": [[-7400.0, 7400.0], [8000, 10000]]},
-        {"reference": -100.0, "react": 0, "band": []},
+        {"reference": 400.0, "curve": [[-7000.0, 7400.0], [7800.0, -7400.0]]},
+        {"reference": -100.0, "curve": [[0, 1400.0]]},
     ]
     # The served entries are left alone.
     assert reaction[0]["reference"] == 0.4
-    assert reaction[0]["band"] == [[-7.4, 7.4], [8, 10]]
+    assert reaction[0]["curve"] == [[-7.0, 7.4], [7.8, -7.4]]
 
 
 #: A battery planned at -1.137 kW, 0.637 kW below a site limit, within [-5, 5] kW: its curve lets a rise pass up to the limit, and absorbs what lies beyond it, and every drop.
@@ -459,7 +472,7 @@ BATTERY_BELOW_LIMIT = [(-6.137, 5.0), (0.0, -1.137), (0.637, -1.137), (4.5, -5.0
 
 def test_a_flat_stretch_of_the_curve_lets_a_rise_pass():
     """A battery 0.637 kW below a site limit lets a rise pass up to the limit, absorbs what lies beyond it, and every drop."""
-    rule = ReactionRule.from_curve(reference=1.5, curve=BATTERY_BELOW_LIMIT)
+    rule = ReactionRule(reference=1.5, curve=BATTERY_BELOW_LIMIT)
     p = -1.137
     assert react(rule, p, 0.5) == pytest.approx(p)
     assert react(rule, p, 2.0) == pytest.approx(p - (2.0 - 0.637))
@@ -471,20 +484,13 @@ def test_a_flat_stretch_of_the_curve_lets_a_rise_pass():
     assert unabsorbed(rule, p, 2.0, react(rule, p, 2.0)) == pytest.approx(0.0)
 
 
-def test_unabsorbed_without_a_curve_is_the_residual_plus_the_move():
-    rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 3.0)])
-    assert unabsorbed(rule, 1.0, -4.0, 3.0) == pytest.approx(-4.0 + 2.0)
-    follows = ReactionRule(reference=0.0, react=0, band=[(1.0, 1.0)])
-    assert unabsorbed(follows, 1.0, 0.7, 1.0) == pytest.approx(0.7)
-
-
 def test_an_overshoot_into_a_mode_leaves_nothing_for_the_exit_gate():
     """An idle charger (modes: idle, or 1.4 to 7.4 kW) whose curve jumps to 1.4 kW once the surplus passes 0.2 kW charges at 1.4 kW for 0.7 kW of surplus.
 
     It moves 0.9 kW further than the surplus beyond 0.2 kW; that is not left over, so the exit gate gets 0, not the opposite sign.
     For 2.2 kW of surplus, it takes 2 kW, and for 9.2 kW, it leaves what lies past its 7.4 kW edge.
     """
-    charger = ReactionRule.from_curve(
+    charger = ReactionRule(
         reference=0.0,
         curve=[(-7.6, 7.4), (-1.6, 1.4), (-0.2, 1.4), (-0.2, 0.0), (0.0, 0.0)],
     )
@@ -526,8 +532,8 @@ def test_a_chain_absorbs_together_what_lies_beyond_the_limit(
     which lies beyond the limit by what the first could not absorb.
     """
     rules = {
-        "first": ReactionRule.from_curve(reference=1.5, curve=BATTERY_BELOW_LIMIT),
-        "second": ReactionRule.from_curve(
+        "first": ReactionRule(reference=1.5, curve=BATTERY_BELOW_LIMIT),
+        "second": ReactionRule(
             reference=1.5, curve=[(-5.0, 5.0), (0.0, 0.0), (0.637, 0.0), (5.637, -5.0)]
         ),
     }
@@ -568,10 +574,10 @@ def _feed(policy: ModePolicy, values: list[float], start: int = 0) -> list[float
 
 @pytest.mark.parametrize("band", FIXTURE_BANDS)
 def test_the_plan_is_the_setpoint_at_zero_residual_in_every_mode(band):
-    rule = ReactionRule(reference=0.4, react=1, band=band)
     policy = ModePolicy()
     for low, high in band:
         for p in (low, (low + high) / 2, high):
+            rule = ReactionRule(reference=0.4, curve=one_to_one(p, band))
             assert react(rule, p, 0.0) == p
             assert rule.react_to(p, 0.0) == p
             policy.start_slot(p, band)

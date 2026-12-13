@@ -56,6 +56,23 @@ class StandInClient:
         self.closed = True
 
 
+def one_to_one(p: float, band: list[list[float]]) -> list[list[float]]:
+    """The curve of a device that absorbs a deviation one to one from its plan ``p``, within its band.
+
+    Across a hole, it jumps to the next mode's edge at the deviation where it leaves a mode, and stays there until the line reaches that mode.
+    """
+    points: list[list[float]] = []
+    for low, high in sorted(band, reverse=True):
+        if points:
+            points.append([points[-1][0], high])
+        points.append([p - high, high])
+        points.append([p - low, low])
+    return points
+
+
+THREE_MODES = [[-7.4, -1.4], [0, 0], [1.4, 7.4]]
+
+
 def served_schedule(with_rules: bool) -> dict:
     schedule = {
         "values": [4.4, 0.0, 7.4, -1.4, 2.0, 2.0, 0.0, 1.4],
@@ -64,15 +81,16 @@ def served_schedule(with_rules: bool) -> dict:
         "unit": "kW",
     }
     if with_rules:
+        # Each device absorbs the deviation one to one within its band, or follows its plan where its curve is flat.
         schedule["reaction"] = [
-            {"reference": 0.4, "react": 1, "band": [[1.4, 7.4]]},
-            {"reference": 0.4, "react": 0, "band": [[0, 0]]},
-            {"reference": 0.4, "react": 1, "band": [[-7.4, -1.4], [0, 0], [1.4, 7.4]]},
-            {"reference": 0.4, "react": 1, "band": [[-7.4, -1.4], [0, 0], [1.4, 7.4]]},
-            {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]},
-            {"reference": 0.4, "react": 1, "band": [[-7.4, 7.4]]},
-            {"reference": 0.4, "react": 0, "band": []},
-            {"reference": 0.4, "react": 1, "band": [[1.4, 7.4]]},
+            {"reference": 0.4, "curve": one_to_one(4.4, [[1.4, 7.4]])},
+            {"reference": 0.4, "curve": [[0, 0.0]]},
+            {"reference": 0.4, "curve": one_to_one(7.4, THREE_MODES)},
+            {"reference": 0.4, "curve": one_to_one(-1.4, THREE_MODES)},
+            {"reference": 0.4, "curve": one_to_one(2.0, [[-7.4, 7.4]])},
+            {"reference": 0.4, "curve": one_to_one(2.0, [[-7.4, 7.4]])},
+            {"reference": 0.4, "curve": [[0, 0.0]]},
+            {"reference": 0.4, "curve": one_to_one(1.4, [[1.4, 7.4]])},
         ]
     return schedule
 
@@ -498,7 +516,7 @@ def test_the_log_is_in_kw_whatever_the_schedule_unit(tmp_path):
     in_w["values"] = [1000 * v for v in in_w["values"]]
     for entry in in_w["reaction"]:
         entry["reference"] *= 1000
-        entry["band"] = [[1000 * low, 1000 * high] for low, high in entry["band"]]
+        entry["curve"] = [[1000 * d, 1000 * s] for d, s in entry["curve"]]
     samples = example.samples_from_csv(
         write_csv(tmp_path / "deviation.csv", recorded_series()), "kW", "kW"
     )

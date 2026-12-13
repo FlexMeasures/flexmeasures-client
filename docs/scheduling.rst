@@ -297,7 +297,9 @@ the forecast of the uncontrolled load and generation, plus the plans of the flex
 linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies).
 The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross a price kink or a site capacity,
 and it never runs through a hole between the device's operation modes.
-The power ranges the curve reaches, one per operation mode, are the device's band (``ReactionRule.band``), which the client takes from the curve.
+The power ranges the curve reaches, one per operation mode, are the device's band (``ReactionRule.band``), which the client takes from the curve,
+as it does whether the device reacts at all (``ReactionRule.reacts``), which a flat curve does not.
+A rule is made from a reference and a curve, as in ``ReactionRule(reference=..., curve=...)``, with the device's ``groups`` where it has any.
 
 A single reacting device
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -339,7 +341,7 @@ and beyond each end the battery absorbs one to one, until it reaches its power c
 
     # The reference: 1.5 kW of base load plus an EV, without react, planned at 11 kW.
     curve = ((-17.5, 5.0), (-11.363, -1.137), (0.637, -1.137), (4.5, -5.0))
-    rule = ReactionRule.from_curve(reference=12.5, curve=curve)
+    rule = ReactionRule(reference=12.5, curve=curve)
     rule.react_to(p=-1.137, residual=2.0)  # 1.363 kW beyond the limit: -2.5, so the site imports 12 kW
     rule.react_to(p=-1.137, residual=0.5)  # within the flat stretch: -1.137, the plan; the site imports 11.863 kW
     rule.react_to(p=-1.137, residual=-2.0)  # far from the price kink: -1.137; the site imports 9.363 kW
@@ -371,8 +373,9 @@ less when it uses more, down to its lowest charging power of 1.4 kW, and stops b
 
     from flexmeasures_client.reaction import ReactionRule
 
-    rule = ReactionRule.from_curve(reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]])
+    rule = ReactionRule(reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]])
     rule.band  # [(0.0, 0.0), (1.4, 7.4)]: idle, and charging
+    rule.reacts  # True: the curve moves; a flat curve follows the plan
     rule.react_to(p=4.4, residual=0.0)  # as forecast: 4.4, the plan
     rule.react_to(p=4.4, residual=2.0)  # 2 kW more load than forecast: 2.4
     rule.react_to(p=4.4, residual=3.5)  # 1.4, its lowest charging power
@@ -708,17 +711,19 @@ account an appropriate plan.
 
 .. [#live] A band says what a device may do over the slot, as its flex-model allows; it cannot say what the device can do right now.
    A car whose onboard charger takes at most 3.7 kW, on a 7.4 kW charger, is one example; a full car, or a battery at its lowest state of charge, are others.
-   So clip the setpoint to what the device can do now, command that, and pass it to ``unabsorbed``, so that what the device cannot take reaches the exit gate:
+   So clip the setpoint to what the device can do now, command that, and add what it falls short of the curve's value to what ``unabsorbed`` returns,
+   so that what the device cannot take reaches the exit gate (``unabsorbed`` itself sees only a deviation beyond the curve's ends):
 
    .. code-block:: python
 
        from flexmeasures_client.reaction import ReactionRule, unabsorbed
 
-       rule = ReactionRule(reference=0.0, react=1, band=[(0.0, 0.0), (1.4, 7.4)])
-       setpoint = rule.react_to(p=2.0, residual=-3.0)  # 3 kW of extra sun: 5.0
-       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint)  # 0.0: the gate is told the car took it all
-       setpoint = min(setpoint, 3.7)  # the car takes no more than 3.7 kW
-       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint)  # -1.3: 1.3 kW of export the plan did not foresee
+       # A charger planned at 2 kW, idle or charging 1.4 to 7.4 kW, absorbing extra sun one to one.
+       rule = ReactionRule(reference=0.0, curve=[(-5.4, 7.4), (0.6, 1.4), (0.6, 0.0)])
+       asked = rule.react_to(p=2.0, residual=-3.0)  # 3 kW of extra sun: 5.0
+       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=asked)  # 0.0: the gate is told the car took it all
+       setpoint = min(asked, 3.7)  # the car takes no more than 3.7 kW
+       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint) + (setpoint - asked)  # -1.3: 1.3 kW of export the plan did not foresee
 
    The deviation subtracts the charger's measured power, so it stays at -3 kW for as long as the extra sun lasts;
    without the clip, the gate would never fire, and the site would export 1.3 kW more than planned until something else asked for a new plan.
@@ -726,7 +731,7 @@ account an appropriate plan.
 
    Few devices state what they can do now.
    It can be learnt from a shortfall instead: a device that realizes less than it was commanded, towards zero, can do no more than what it realizes,
-   so clip the setpoint given to ``unabsorbed`` to the realized power.
+   so clip the setpoint to the realized power before taking its shortfall.
    That works only once the device has been asked for more than it can do, so the first sample after a change still passes the full setpoint.
    While a device falls short, there is also little use in commanding it further in the same direction:
    a PV under a cloud is not asked to produce more, nor a car to charge harder, than it was commanded already.

@@ -5,7 +5,7 @@ fetches the schedule, parses its ``reaction`` array and walks the day sample by 
 the way a home controller's loop does, with the real pieces of ``flexmeasures_client.reaction``:
 the deviation at the meter (what its uncontrolled part shows against the reference) goes through the :class:`Smoother`, the rule gives the setpoint,
 rounded to the device's operation modes by the :class:`ModePolicy` (which holds the plan's mode unless ``--mode-dwell`` lets it switch),
-what the device could not absorb (with a curve, what lies beyond its ends) is the residual, and the :class:`ExitGate` says when a retrigger is due.
+what the device could not absorb (what lies beyond the curve's ends, and what the mode policy held back of the curve's value) is the residual, and the :class:`ExitGate` says when a retrigger is due.
 The :class:`DriftGate` watches what the device absorbed inside its band, the commanded setpoint against the plan,
 and says when that has moved it far enough from its plan (``--drift``), or, with ``--drift-lead``, when a target given with ``--target-at`` is near;
 a target that falls due within a window is given with ``--target-window START/END``, and ``--drift-in-window`` holds the drift to a tighter threshold inside it.
@@ -82,6 +82,7 @@ from flexmeasures_client.reaction import (
     ModePolicy,
     ReactionSchedule,
     Smoother,
+    curve_at,
     react,
     switching_profile,
     to_unit,
@@ -604,7 +605,8 @@ LOG_COLUMNS = [
 class Loop:
     """The local loop of one device, fed one sample at a time: smoother, rule, mode policy, exit gate and drift gate.
 
-    With one reacting device, the residual is what the rule leaves of the deviation (see :func:`unabsorbed`): with a curve, what lies beyond its ends.
+    With one reacting device, the residual is what the rule leaves of the deviation: what lies beyond the curve's ends (see :func:`unabsorbed`),
+    and what the mode policy held back of the curve's value.
     The mode policy starts every slot in the mode that contains the plan and rounds the rule's answer relative to it.
     The drift gate sees the commanded setpoint as the realised power and the plan value as the planned power, both in kW.
     A retrigger, from whichever gate fires first, is printed with its reason, and both gates are told a request went out;
@@ -692,11 +694,12 @@ class Loop:
         """Note every slot whose rule breaks an invariant."""
         assert schedule.rules is not None
         for index, (p, rule) in enumerate(zip(schedule.values, schedule.rules)):
-            if react(rule, p, 0.0) != p:
+            # The curve is interpolated, so the plan comes back up to float noise.
+            if not math.isclose(react(rule, p, 0.0), p, rel_tol=1e-9, abs_tol=1e-9):
                 self.result.problems.append(
                     f"slot {index}: a zero deviation does not return the plan"
                 )
-            if rule.react != 0 and rule.band and not rule.contains(p):
+            if rule.reacts and not rule.contains(p):
                 self.result.problems.append(
                     f"slot {index}: the plan {p} is outside its own band"
                 )
@@ -724,10 +727,10 @@ class Loop:
             self.policy.start_slot(p, rule.band)
             self._slot_index = index
         deviation = self.smoother.update(when, raw)
-        raw_setpoint = p if rule.react == 0 else p - rule.react * deviation
-        setpoint = p if rule.react == 0 else self.policy.observe(when, raw_setpoint)
+        raw_setpoint = curve_at(rule.curve, deviation) if rule.reacts else p
+        setpoint = self.policy.observe(when, raw_setpoint) if rule.reacts else p
         if (
-            rule.band
+            rule.reacts
             and not rule.contains(setpoint)
             and index not in self._outside_reported
         ):
@@ -735,7 +738,9 @@ class Loop:
             result.problems.append(
                 f"slot {index}: setpoint {setpoint} is outside the band"
             )
-        residual = unabsorbed(rule, p, deviation, setpoint)
+        residual = _left_over(
+            unabsorbed(rule, p, deviation, setpoint), deviation, raw_setpoint, setpoint
+        )
         outside = abs(residual) > knobs.tolerance
         current = self._current
         if outside:
@@ -783,7 +788,7 @@ class Loop:
                     _kw(deviation * to_kw),
                     (schedule.start + schedule.resolution * index).isoformat(),
                     _kw(p * to_kw),
-                    f"{rule.react:g}",
+                    int(rule.reacts),
                     _kw(raw_setpoint * to_kw),
                     _kw(setpoint * to_kw),
                     _kw(residual * to_kw),
@@ -811,6 +816,20 @@ class Loop:
         """Return what the walk found so far."""
         self.result.mode_switches = self.policy.switches
         return self.result
+
+
+def _left_over(beyond: float, deviation: float, asked: float, setpoint: float) -> float:
+    """Return what the device left of the deviation: what lies beyond the curve's ends, plus what the mode policy held back of the curve's value.
+
+    :func:`unabsorbed` sees only the first, so the loop adds the second, counted only in the deviation's direction:
+    a device that moves further than the curve asked, into a mode, leaves nothing over.
+    """
+    left = beyond + (setpoint - asked)
+    if deviation > 0:
+        return max(left, 0.0)
+    if deviation < 0:
+        return min(left, 0.0)
+    return 0.0
 
 
 def _kw(value: float) -> str:
@@ -842,20 +861,15 @@ def print_slots(schedule: ReactionSchedule, result: Walk) -> None:
     """Print the plan, the rule and the last sample's deviation and setpoint per slot."""
     assert schedule.rules is not None
     print(
-        f"{'slot start':<25} {'plan':>8} {'reference':>10} {'react':>5} {'deviation':>9} {'setpoint':>9}  band [{schedule.unit}]"
+        f"{'slot start':<25} {'plan':>8} {'reference':>10} {'reacts':>6} {'deviation':>9} {'setpoint':>9}  band [{schedule.unit}]"
     )
     for index, (slot_start, p, rule) in enumerate(schedule):
         assert rule is not None
         band = ", ".join(f"[{low:g}, {high:g}]" for low, high in rule.band)
-        # A server from before the curve (FlexMeasures v1.2.0rc3 and earlier) serves none; v1.2.0rc4 and later serve one.
-        curve = (
-            ""
-            if rule.curve is None
-            else "  curve " + ", ".join(f"[{d:g}, {s:g}]" for d, s in rule.curve)
-        )
+        curve = ", ".join(f"[{d:g}, {s:g}]" for d, s in rule.curve)
         print(
-            f"{slot_start.isoformat():<25} {p:>8.3f} {rule.reference:>10.3f} {rule.react:>5.2g}"
-            f" {_number(result.slot_deviation[index], 9)} {_number(result.slot_setpoint[index], 9)}  {band}{curve}"
+            f"{slot_start.isoformat():<25} {p:>8.3f} {rule.reference:>10.3f} {'yes' if rule.reacts else 'no':>6}"
+            f" {_number(result.slot_deviation[index], 9)} {_number(result.slot_setpoint[index], 9)}  {band}  curve {curve}"
         )
 
 
@@ -1193,7 +1207,7 @@ async def run(
     if result.problems:
         print("\n".join(result.problems), file=sys.stderr)
         return 1
-    reacting = sum(1 for rule in schedule.rules if rule.react != 0)
+    reacting = sum(1 for rule in schedule.rules if rule.reacts)
     print(
         f"All setpoints respect the rules; {reacting} of {len(schedule)} slots absorb the deviation."
     )

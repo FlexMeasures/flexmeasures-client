@@ -12,9 +12,6 @@ with ``Σ device power`` summed over the devices that got reaction rules (that s
 a flexible device without ``react`` is part of the reference (its plan is in it), so it is uncontrolled as this rule sees it.
 Signs are those of the schedule values: consumption positive, so import at the connection is positive.
 
-For testers of the release candidates before the curve (v1.2.0rc1 to v1.2.0rc3), a rule without a curve is still read from its ``react`` share and ``band``,
-as ``setpoint = clip(p - react * residual, band)``.
-
 The rule functions (:func:`parse_reaction`, :func:`react`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
@@ -137,46 +134,38 @@ class GroupLimit:
 
 @dataclass(frozen=True)
 class ReactionRule:
-    """The reaction rule for one device and one schedule slot.
+    """The reaction rule for one device and one schedule slot, as FlexMeasures v1.2.0 serves it.
 
     :param reference: The uncontrolled power the plan is balanced against, in the schedule's unit:
                       usually the forecast, and where the operation modes make the plan miss the kink, the balance point.
-    :param react:     The share of the residual the device absorbs, in [0, 1]: 0 follows the plan, 1 absorbs it one to one.
-                      The server serves 0 or 1 for now; intermediate shares are reserved for a later version.
-    :param band:      The ranges within which deviating keeps the device's own constraints satisfiable,
-                      as ``(low, high)`` tuples of finite numbers (a device's power capacity always bounds it).
-                      A band with more than one range has holes, for devices with operation modes.
+    :param curve:     The device's setpoint per deviation from the reference, as ``(deviation, setpoint)`` points with ascending deviations,
+                      a repeated deviation being a jump between two operation modes (see :func:`curve_at`).
+    :param groups:    The groups of devices the device belongs to, each to be kept within its range (see :func:`group_bounds`).
+    :raises InvalidReactionError: When the curve is empty or its deviations do not ascend.
+
+    Two fields are derived from the curve:
+    ``band``, the setpoints the curve reaches, as sorted, disjoint ``(low, high)`` ranges, one per operation mode (a band with more than one range has holes);
+    and ``reacts``, whether the curve moves at all, which a flat curve does not: such a device follows its plan.
     """
 
     reference: float
-    react: float
-    band: list[Range]
-    #: The curve, where the server serves one: ``(deviation, setpoint)`` points with ascending deviations, a repeated deviation being a jump.
-    #: Where present, it replaces the line ``p - react * residual`` (see :func:`curve_at`), and ``react`` and ``band`` are derived from it.
-    curve: tuple[tuple[float, float], ...] | None = None
-    #: The groups of devices the device belongs to, each to be kept within its range (see :func:`group_bounds`).
-    groups: tuple[GroupLimit, ...] = ()
+    curve: Sequence[tuple[float, float]]
+    groups: Sequence[GroupLimit] = ()
+    #: The setpoints the curve reaches, one range per operation mode.
+    band: list[Range] = field(init=False)
+    #: Whether the curve moves at all; a device whose curve is flat follows its plan.
+    reacts: bool = field(init=False)
 
-    @classmethod
-    def from_curve(
-        cls,
-        reference: float,
-        curve: Sequence[tuple[float, float]],
-        groups: Sequence[GroupLimit] = (),
-    ) -> "ReactionRule":
-        """Make the rule a FlexMeasures v1.2.0 server serves: a reference and a curve, with the device's groups.
-
-        The band is what the curve reaches, one range per operation mode, and the device reacts unless its curve is flat.
-        """
-        points = tuple((float(d), float(s)) for d, s in curve)
-        band = _curve_reach(points)
-        return cls(
-            reference=float(reference),
-            react=1.0 if band[0][0] != band[-1][1] else 0.0,
-            band=band,
-            curve=points,
-            groups=tuple(groups),
+    def __post_init__(self) -> None:
+        curve = _normalise_curve(
+            [(float(d), float(s)) for d, s in self.curve], "ReactionRule.curve"
         )
+        band = _curve_reach(curve)
+        object.__setattr__(self, "reference", float(self.reference))
+        object.__setattr__(self, "curve", curve)
+        object.__setattr__(self, "groups", tuple(self.groups))
+        object.__setattr__(self, "band", band)
+        object.__setattr__(self, "reacts", band[0][0] != band[-1][1])
 
     def react_to(
         self, p: float, residual: float, current: Range | None = None
@@ -283,7 +272,8 @@ def parse_reaction(schedule: Mapping) -> list[ReactionRule] | None:
 
     Every plan value must lie in its own band, within half a watt (a planner rounds its output),
     since the rule rests on the plan being feasible; an array where one does not is refused as a whole.
-    A slot with an empty band has no band to lie in and is not checked.
+    Each entry needs its ``reference`` and its ``curve``;
+    the ``react`` share and ``band`` that FlexMeasures v1.2.0 still serves for older clients follow from the curve, and are ignored.
 
     :param schedule: The dictionary that ``get_schedule`` returns, with ``values`` and possibly ``reaction``.
     :returns:        One rule per value, or ``None`` when the schedule carries no ``reaction``.
@@ -307,7 +297,7 @@ def parse_reaction(schedule: Mapping) -> list[ReactionRule] | None:
     rules = [_parse_rule(entry, index) for index, entry in enumerate(reaction)]
     tolerance = _plan_tolerance(schedule.get("unit"))
     for index, (value, rule) in enumerate(zip(values, rules)):
-        if rule.band and not any(
+        if not any(
             low - tolerance <= value <= high + tolerance for low, high in rule.band
         ):
             raise InvalidReactionError(
@@ -334,61 +324,18 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
         raise InvalidReactionError(
             f"Reaction entry {index} should be an object, but got {type(entry).__name__}."
         )
-    curve = _parse_curve(entry.get("curve"), index)
-    required = ("reference",) if curve is not None else ("reference", "react", "band")
-    missing = [key for key in required if key not in entry]
-    if missing:
+    if "reference" not in entry:
+        raise InvalidReactionError(f"Reaction entry {index} misses reference.")
+    if entry.get("curve") is None:
         raise InvalidReactionError(
-            f"Reaction entry {index} misses {', '.join(missing)}."
+            f"Reaction entry {index} misses its curve; FlexMeasures serves one from v1.2.0 on."
         )
-    reference = _number(entry["reference"], f"reaction entry {index}: reference")
-    if curve is not None and ("react" not in entry or "band" not in entry):
-        # A server that no longer serves the deprecated fields: derive them from the curve.
-        return ReactionRule.from_curve(
-            reference, curve, _parse_groups(entry.get("groups"), index)
-        )
-    if curve is not None:
-        # The band is what the curve reaches: a served band derived from it with float noise across a jump would merge two modes,
-        # and the mode policy would then let the device switch between them at will (seen on the demo rig, 9 Dec 2026).
-        react = _number(entry["react"], f"reaction entry {index}: react")
-        if not 0 <= react <= 1:
-            raise InvalidReactionError(
-                f"Reaction entry {index}: react should be a share in [0, 1], but got {react}."
-            )
-        return ReactionRule(
-            reference=reference,
-            react=react,
-            band=_curve_reach(curve),
-            curve=curve,
-            groups=_parse_groups(entry.get("groups"), index),
-        )
-    react = _number(entry["react"], f"reaction entry {index}: react")
-    if not 0 <= react <= 1:
-        raise InvalidReactionError(
-            f"Reaction entry {index}: react should be a share in [0, 1], but got {react}."
-        )
-    band = entry["band"]
-    if not isinstance(band, (list, tuple)):
-        raise InvalidReactionError(
-            f"Reaction entry {index}: band should be a list of ranges, but got {type(band).__name__}."
-        )
-    ranges: list[Range] = []
-    for position, item in enumerate(band):
-        where = f"reaction entry {index}: band range {position}"
-        if not isinstance(item, (list, tuple)) or len(item) != 2:
-            raise InvalidReactionError(f"{where} should be a [low, high] pair.")
-        low = _number(item[0], f"{where}: low")
-        high = _number(item[1], f"{where}: high")
-        if low > high:
-            raise InvalidReactionError(
-                f"{where} has its low ({low}) above its high ({high})."
-            )
-        ranges.append((low, high))
+    # The band is what the curve reaches: a served band derived from it with float noise across a jump would merge two modes,
+    # and the mode policy would then let the device switch between them at will (seen on the demo rig, 9 Dec 2026).
+    # So a served react and band are ignored, as is any other key.
     return ReactionRule(
-        reference=reference,
-        react=react,
-        band=ranges,
-        curve=curve,
+        reference=_number(entry["reference"], f"reaction entry {index}: reference"),
+        curve=_parse_curve(entry["curve"], index),
         groups=_parse_groups(entry.get("groups"), index),
     )
 
@@ -434,7 +381,7 @@ def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
                 f'{where}: members should be sensor references, such as {{"sensor": 15}}.'
             )
         curve = (
-            _parse_curve(group.get("curve"), index)
+            _parse_curve(group["curve"], index)
             if group.get("curve") is not None
             else None
         )
@@ -511,10 +458,8 @@ def cap_to_bounds(
     )
 
 
-def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...] | None:
-    """Parse the ``curve`` of a reaction entry: absent is ``None``, and the old rule applies."""
-    if curve is None:
-        return None
+def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...]:
+    """Parse the ``curve`` of a reaction entry, or of one of its groups."""
     where = f"reaction entry {index}: curve"
     if not isinstance(curve, (list, tuple)) or not curve:
         raise InvalidReactionError(
@@ -531,6 +476,20 @@ def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...] |
                 _number(point[0], f"{where}: point {i}: deviation"),
                 _number(point[1], f"{where}: point {i}: setpoint"),
             )
+        )
+    return _normalise_curve(points, where)
+
+
+def _normalise_curve(
+    points: list[tuple[float, float]], where: str
+) -> tuple[tuple[float, float], ...]:
+    """Check that a curve has points with ascending deviations, and return it with every jump's deviations made equal.
+
+    :raises InvalidReactionError: When the curve is empty or its deviations do not ascend.
+    """
+    if not points:
+        raise InvalidReactionError(
+            f"{where} should have at least one (deviation, setpoint) point."
         )
     if any(b[0] < a[0] for a, b in zip(points, points[1:])):
         raise InvalidReactionError(f"{where} should have ascending deviations.")
@@ -661,10 +620,10 @@ def clip_to_band(
 def react(
     rule: ReactionRule, p: float, residual: float, current: Range | None = None
 ) -> float:
-    """Return the setpoint for one device and slot: the curve's value at the residual, clipped to the band, or ``clip(p - react * residual, band)`` for a rule without a curve.
+    """Return the setpoint for one device and slot: the curve's value at the residual, clipped to the band.
 
     Pure and stateless.
-    With react 0 the plan value is returned as is.
+    A device whose curve is flat (see :attr:`ReactionRule.reacts`) follows its plan: the plan value is returned as is.
     A continuous answer in a hole of the band becomes the edge of that hole on the side of ``current``,
     the range the device is in now, which at the start of a slot is the range that contains ``p``;
     that is the default, so a stateless caller keeps the plan's side of every dead zone.
@@ -677,15 +636,11 @@ def react(
     :param current:  The range the device is in now, by default the one containing ``p``.
     :returns:        The setpoint, in the rule's unit.
     """
-    if rule.react == 0:
+    if not rule.reacts:
         return p
     if current is None:
         current = _range_containing(rule.band, p)
-    if rule.curve is not None:
-        return clip_to_band(
-            curve_at(rule.curve, residual), rule.band, current, towards=p
-        )
-    return clip_to_band(p - rule.react * residual, rule.band, current, towards=p)
+    return clip_to_band(curve_at(rule.curve, residual), rule.band, current, towards=p)
 
 
 def curve_at(curve: Sequence[tuple[float, float]], residual: float) -> float:
@@ -733,9 +688,8 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
 
     Pure and stateless.
     This is what is left past the band, to feed to the :class:`ExitGate`.
-    With a curve, it is the part of the residual beyond the curve's ends: within them, the curve answered, including on a flat stretch that lets a residual pass.
-    For a rule without a curve, it is the residual plus what the setpoint moved away from the plan.
-    Only what is left in the direction of the residual counts, so the result is 0 or has the residual's sign.
+    It is the part of the residual beyond the curve's ends: within them, the curve answered, including on a flat stretch that lets a residual pass.
+    So the result is 0 or has the residual's sign, and ``p`` and ``setpoint`` do not enter.
     A device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
     leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away,
     and whether to switch modes for it is up to the controller's mode policy (see :class:`ModePolicy`).
@@ -747,16 +701,9 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
     :returns:        What the device left, in the rule's unit.
     """
-    if rule.curve is not None:
-        # With a curve, the device was asked for what the curve gives; what lies beyond the curve's ends is left over: the band exit.
-        first, last = rule.curve[0][0], rule.curve[-1][0]
-        return residual - min(max(residual, first), last)
-    left = residual + (setpoint - p)
-    if residual > 0:
-        return max(left, 0.0)
-    if residual < 0:
-        return min(left, 0.0)
-    return 0.0
+    # The device was asked for what the curve gives; what lies beyond the curve's ends is left over: the band exit.
+    first, last = rule.curve[0][0], rule.curve[-1][0]
+    return residual - min(max(residual, first), last)
 
 
 def residuals(
@@ -775,8 +722,8 @@ def residuals(
         x_i = Δ + Σ_{j outside the chain}(d_j − p_j) + Σ_{j before i}(d_j − p_j) + Σ_{j after i}(d_j − s_j)
         r_i = the value closest to zero between x_i and x_i + (d_i − s_i)
 
-    The chain is the devices with a nonzero react share for the slot, in the order in which they react;
-    pass only those, as a device with react 0 sits outside the chain for the slot.
+    The chain is the devices that react in the slot (see :attr:`ReactionRule.reacts`), in the order in which they react;
+    pass only those, as a device whose curve is flat sits outside the chain for the slot.
     A device in the chain deviates from its plan in two ways: by the move it was commanded (its setpoint ``s_j`` minus its plan),
     and by what it does beyond that, such as a curtailed PV that gets less sun than its setpoint allows, or an EV that stops charging early.
     Only the commanded move is the device's reaction, which the devices after it build on;
@@ -824,27 +771,19 @@ def residuals(
 def convert_reaction_units(
     reaction: Sequence[Mapping], convert: Callable[[list[float]], list[float]]
 ) -> list[dict]:
-    """Return the entries of a ``reaction`` array with reference, band edges, curve and groups converted.
+    """Return the entries of a ``reaction`` array with reference, curve and groups converted.
 
     The same function converts the schedule's values,
     so that values, references and bands stay in one unit.
 
     :param reaction: The ``reaction`` array as served, one entry per slot.
     :param convert:  Converts a list of numbers from the served unit to the requested one.
-    :returns:        New entries, with ``react`` and any other fields kept as they are.
+    :returns:        New entries, with any other fields (such as a served ``react`` and ``band``, which :func:`parse_reaction` ignores) kept as they are.
     """
     converted = []
     for entry in reaction:
         new_entry = dict(entry)
         new_entry["reference"] = convert([entry["reference"]])[0]
-        if entry.get("band") is not None:
-            new_entry["band"] = [
-                [
-                    convert([low])[0],
-                    convert([high])[0],
-                ]
-                for low, high in entry["band"]
-            ]
         if entry.get("curve") is not None:
             deviations = convert([point[0] for point in entry["curve"]])
             setpoints = convert([point[1] for point in entry["curve"]])
@@ -1411,7 +1350,7 @@ class ModePolicy:
         """Feed the raw setpoint of one sample, the curve's value at the residual (:func:`curve_at`), and return the setpoint to command.
 
         :param when: The sample's time; samples must be fed in order.
-        :param raw:  The rule's answer before it is held to the device's mode: the curve's value, or ``p - react * residual`` for a rule without a curve.
+        :param raw:  The rule's answer before it is held to the device's mode: the curve's value at the residual.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")

@@ -1263,12 +1263,8 @@ async def test_get_schedule_unit_client_side_conversion_moves_reaction_along():
                 "duration": "PT30M",
                 "unit": "MW",
                 "reaction": [
-                    {"reference": 0.0004, "react": 1, "band": [[0, 0.0074]]},
-                    {
-                        "reference": -0.001,
-                        "react": 0,
-                        "band": [[-0.0074, -0.0014], [0, 0], [0.0014, 0.0074]],
-                    },
+                    {"reference": 0.0004, "curve": [[-0.0054, 0.0074], [0.002, 0]]},
+                    {"reference": -0.001, "curve": [[0, -0.003]]},
                 ],
             },
         )
@@ -1286,8 +1282,8 @@ async def test_get_schedule_unit_client_side_conversion_moves_reaction_along():
     assert schedule["unit"] == "kW"
     assert schedule["values"] == [2.0, -3.0]
     assert schedule["reaction"] == [
-        {"reference": 0.4, "react": 1, "band": [[0, 7.4]]},
-        {"reference": -1.0, "react": 0, "band": [[-7.4, -1.4], [0, 0], [1.4, 7.4]]},
+        {"reference": 0.4, "curve": [[-5.4, 7.4], [2.0, 0]]},
+        {"reference": -1.0, "curve": [[0, -3.0]]},
     ]
 
 

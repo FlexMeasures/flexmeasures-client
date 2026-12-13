@@ -29,14 +29,13 @@ CURVE = [
 
 
 def _rule(curve=CURVE):
-    """A rule as a server from before the curve serves it, with a curve next to it where given (an older spike server served both)."""
+    """A rule as FlexMeasures v1.2.0 serves it: a reference and a curve, with the react share and band it still serves for older clients."""
     entry = {
         "reference": -7.5,
         "react": 1,
         "band": CHARGER_BAND,
+        "curve": curve,
     }
-    if curve is not None:
-        entry["curve"] = curve
     return parse_reaction({"values": [0], "reaction": [entry]})[0]
 
 
@@ -72,14 +71,6 @@ def test_the_curve_is_a_pure_function_of_the_residual():
     assert react(rule, 0.0, -2.5, current=(1.4, 7.4)) == 0
 
 
-def test_without_a_curve_the_old_rule_applies():
-    """A rule served without a curve (an older server) keeps clip(p - react * excess, band)."""
-    rule = _rule(curve=None)
-    assert rule.curve is None
-    # A raw 1.0 lands in the hole, and is rounded to the current, idle side.
-    assert react(rule, 0.0, -1.0, current=(0.0, 0.0)) == 0
-
-
 def test_with_a_curve_only_what_lies_beyond_its_ends_is_left_over():
     """The band exit: a deviation beyond the curve's first or last point; anything within it the curve answered, including a flat stretch it lets pass."""
     rule = _rule()
@@ -103,22 +94,22 @@ def test_a_malformed_curve_is_refused(curve):
         _rule(curve=curve)
 
 
-def test_a_curve_alone_derives_react_and_band():
-    """A server that serves only the curve: react and band follow from it."""
+def test_a_curve_alone_derives_the_band_and_whether_the_device_reacts():
+    """A server that serves only the curve: the band and whether the device reacts follow from it."""
     rule = parse_reaction(
         {"values": [0], "reaction": [{"reference": -7.5, "curve": CURVE}]}
     )[0]
-    assert rule.react == 1
+    assert rule.reacts
     assert rule.band == [(0, 0), (1.4, 7.4), (9, 11)]
     flat = parse_reaction(
         {"values": [3.2], "reaction": [{"reference": 0, "curve": [[0, 3.2]]}]}
     )[0]
-    assert flat.react == 0
+    assert not flat.reacts
     assert react(flat, 3.2, -5.0) == 3.2
 
 
 def test_a_curve_beyond_react_and_band_is_followed_point_by_point():
-    """A battery whose slope changes within its band (a soft group limit and a stepped tariff): no react share and band give this."""
+    """A battery whose slope changes within its band (a soft group limit and a stepped tariff), which no single slope within a band gives."""
     from flexmeasures_client.reaction import curve_slope
 
     curve = [[-1.0, 1.0], [1.0, -1.0], [3.0, -1.0], [4.0, -2.0]]
@@ -144,6 +135,8 @@ def test_units_convert_the_curve_too():
     )[0]
     assert converted["curve"][0] == pytest.approx([-13500, 11000])
     assert converted["curve"][-1][1] == 0
+    # The served react and band, which the rule takes from the curve instead, are left as served.
+    assert (converted["react"], converted["band"]) == (1, CHARGER_BAND)
 
 
 BATTERY_CURVE = [[-7.5, 5], [-2.5, 0]]
@@ -237,8 +230,6 @@ def test_group_bounds_leave_the_room_the_other_members_do_not_take():
 
     rule = ReactionRule(
         reference=1.5,
-        react=1.0,
-        band=[(0.0, 11.0)],
         curve=((-6.5, 11.0), (4.5, 0.0)),
         groups=(GroupLimit("asset:12", (3, 4, 5), 4.5, -10.5, 1.5),),
     )
@@ -348,29 +339,8 @@ def test_group_members_must_be_sensor_references():
         parse_reaction(reaction)
 
 
-def test_a_rule_as_v1_2_0rc3_serves_it_is_followed_by_react_and_band():
-    """FlexMeasures v1.2.0rc3 serves reference, react and band, without a curve or groups: the device absorbs the deviation one to one, within its band."""
-    rule = parse_reaction(
-        {
-            "values": [3.0],
-            "reaction": [{"reference": -2.0, "react": 1, "band": [[0, 0], [1.4, 7.4]]}],
-        }
-    )[0]
-    assert rule.curve is None and rule.groups == ()
-    assert react(rule, 3.0, -1.5) == pytest.approx(4.5)
-    # Beyond the band, the device stops at idle, the band's nearest point, and leaves the rest.
-    assert react(rule, 3.0, 10.0) == 0
-    assert unabsorbed(rule, 3.0, 10.0, 0.0) == pytest.approx(10.0 - 3.0)
-    converted = convert_reaction_units(
-        [{"reference": -2.0, "react": 1, "band": [[0, 0], [1.4, 7.4]]}],
-        lambda values: [1000 * value for value in values],
-    )
-    assert converted[0]["band"] == [[0, 0], [1400, 7400]]
-    assert "curve" not in converted[0] and "groups" not in converted[0]
-
-
 def test_a_curve_wins_over_the_react_and_band_served_next_to_it():
-    """A server with curves serves react and band derived from the curve too; the client follows the curve, and takes its band from what the curve reaches."""
+    """FlexMeasures v1.2.0 serves react and band derived from the curve too; the client follows the curve, and takes its band from what the curve reaches."""
     rule = parse_reaction(
         {
             "values": [0],
@@ -386,20 +356,25 @@ def test_a_curve_wins_over_the_react_and_band_served_next_to_it():
     )[0]
     assert rule.curve is not None
     assert rule.band == [(0, 0), (1.4, 7.4), (9, 11)]
-    # The old rule would give clip(0 + 3.0, band) = 1.4; the curve keeps the charger idle until -2.5.
+    # Absorbing one to one within the band would give 1.4; the curve keeps the charger idle until -2.5.
     assert react(rule, 0.0, -2.0, current=(0.0, 0.0)) == 0
 
 
-def test_a_rule_made_from_a_curve_takes_its_band_and_react_from_the_curve():
+def test_a_rule_made_from_a_curve_takes_its_band_and_whether_it_reacts_from_the_curve():
     """A rule as a v1.2.0 server serves it, a reference and a curve, has the ranges the curve reaches as its band, one per operation mode."""
-    rule = ReactionRule.from_curve(
+    rule = ReactionRule(
         reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]]
     )
+    assert rule.curve == ((-3.0, 7.4), (3.0, 1.4), (3.7, 1.4), (3.7, 0.0))
     assert rule.band == [(0.0, 0.0), (1.4, 7.4)]
-    assert rule.react == 1.0
+    assert rule.reacts
     assert rule.react_to(p=4.4, residual=2.0) == pytest.approx(2.4)
     assert rule.react_to(p=4.4, residual=4.0) == 0.0
     # A flat curve follows the plan.
-    assert (
-        ReactionRule.from_curve(reference=0.0, curve=[[-1, 2.0], [1, 2.0]]).react == 0.0
-    )
+    assert not ReactionRule(reference=0.0, curve=[[-1, 2.0], [1, 2.0]]).reacts
+
+
+@pytest.mark.parametrize("curve", [[], [[1, 2.0], [0, 1.0]]])
+def test_a_rule_refuses_a_curve_without_points_or_with_descending_deviations(curve):
+    with pytest.raises(InvalidReactionError, match="ReactionRule.curve"):
+        ReactionRule(reference=0.0, curve=curve)
