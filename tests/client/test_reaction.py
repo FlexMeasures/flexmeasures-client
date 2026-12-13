@@ -109,6 +109,34 @@ def test_parse_reaction_refuses_an_entry_without_a_curve(curve):
         parse_reaction(make_schedule([1.0], [entry]))
 
 
+@pytest.mark.parametrize("sign_convention", [None, "consumption-positive"])
+def test_parse_reaction_reads_a_consumption_positive_response(sign_convention):
+    """A response that states consumption positive, or states nothing (a server before v1.2.0), is read as it is."""
+    overrides = {} if sign_convention is None else {"sign-convention": sign_convention}
+    rules = parse_reaction(
+        make_schedule([2.0], [{"reference": 0.4, "curve": [[0, 2]]}], **overrides)
+    )
+    assert rules == [ReactionRule(reference=0.4, curve=[(0.0, 2.0)])]
+
+
+@pytest.mark.parametrize("sign_convention", ["production-positive", "wysiwyg", 1])
+def test_parse_reaction_refuses_another_sign_convention(sign_convention):
+    """The rules assume consumption positive, so a response in another sign convention is refused rather than misread."""
+    schedule = make_schedule(
+        [2.0],
+        [{"reference": 0.4, "curve": [[0, 2]]}],
+        **{"sign-convention": sign_convention},
+    )
+    with pytest.raises(InvalidReactionError, match="sign-convention"):
+        parse_reaction(schedule)
+
+
+def test_a_schedule_without_reaction_is_not_refused_for_its_sign_convention():
+    """Without reaction rules there is nothing to misread."""
+    schedule = make_schedule([2.0], **{"sign-convention": "production-positive"})
+    assert parse_reaction(schedule) is None
+
+
 def test_parse_reaction_ignores_a_served_react_band_and_headroom():
     """FlexMeasures v1.2.0 still serves a react share and a band derived from the curve, for older clients; the rule follows the curve alone."""
     curve = [[-5.4, 7.4], [9.4, -7.4]]

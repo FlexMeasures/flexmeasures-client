@@ -290,6 +290,7 @@ in the same unit as the values:
 The rules come in the sign convention of the values, which the schedule states as ``sign-convention``.
 The client asks for FlexMeasures' default, consumption positive, so below consumption is positive,
 and at the connection import is positive and export is negative.
+:func:`~flexmeasures_client.reaction.parse_reaction` reads the rules as consumption positive only: a schedule that states another ``sign-convention`` is refused with an ``InvalidReactionError`` rather than misread.
 
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
 the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation.

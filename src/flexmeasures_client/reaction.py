@@ -274,15 +274,23 @@ def parse_reaction(schedule: Mapping) -> list[ReactionRule] | None:
     since the rule rests on the plan being feasible; an array where one does not is refused as a whole.
     Each entry needs its ``reference`` and its ``curve``;
     the ``react`` share and ``band`` that FlexMeasures v1.2.0 still serves for older clients follow from the curve, and are ignored.
+    The rules are read as consumption positive, so a response whose ``sign-convention`` states another convention is refused rather than misread;
+    a response without one (from a server before v1.2.0) is read as consumption positive.
 
     :param schedule: The dictionary that ``get_schedule`` returns, with ``values`` and possibly ``reaction``.
     :returns:        One rule per value, or ``None`` when the schedule carries no ``reaction``.
     :raises InvalidReactionError: When ``reaction`` is not a list with exactly one valid entry per value,
-                                  or when a plan value lies outside its band.
+                                  when a plan value lies outside its band,
+                                  or when the response states a sign convention other than ``consumption-positive``.
     """
     reaction = schedule.get("reaction")
     if reaction is None:
         return None
+    sign_convention = schedule.get("sign-convention", "consumption-positive")
+    if sign_convention != "consumption-positive":
+        raise InvalidReactionError(
+            f"The schedule states sign-convention {sign_convention!r}; reaction rules are read as consumption-positive only."
+        )
     if not isinstance(reaction, (list, tuple)):
         raise InvalidReactionError(
             f"Expected the schedule's reaction to be a list, but got {type(reaction).__name__}."
