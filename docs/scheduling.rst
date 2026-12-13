@@ -381,6 +381,12 @@ less when it uses more, down to its lowest charging power of 1.4 kW, and stops b
     rule.react_to(p=4.4, residual=3.5)  # 1.4, its lowest charging power
     rule.react_to(p=4.4, residual=4.0)  # past the jump: 0.0, idle
 
+Drawn, next to the battery of the previous section (``examples/reaction_rules_curves.py``):
+
+.. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-curves.png
+    :alt: Two panels with a setpoint per deviation: a battery curve, flat between the price kink and the import limit and absorbing one to one beyond them, and a charger curve that falls to its lowest charging power and then jumps to idle across its dead zone.
+    :width: 100%
+
 Which mode the device is in is state, and switching modes is the slow, wearing transition on a real charger,
 so :class:`flexmeasures_client.reaction.ModePolicy` keeps that state next to the pure function.
 ``start_slot(p, rule.band)`` puts the device in the mode that contains the plan; ``observe(when, raw)`` takes the curve's value at the residual
