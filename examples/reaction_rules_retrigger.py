@@ -57,19 +57,54 @@ CYCLE_AT_S, CYCLE_FOR_S, CYCLE_KW = (
     -1.0,
 )  # the oven's heating element cycles off for a moment
 
+
+def one_to_one_curve(
+    p: float, band: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """The curve FlexMeasures would serve for a device that absorbs every deviation one to one within its band, from its plan ``p``, as ``(deviation, setpoint)`` points.
+
+    Its setpoint is ``p - deviation``, held at the edge of the mode it is in across a hole until the line reaches the next mode,
+    which the curve draws as a jump (a repeated deviation); beyond the band's outer edges it is flat.
+    """
+    ranges = sorted(band)
+    current = next(r for r in ranges if r[0] <= p <= r[1])
+    points = []
+    # Towards higher setpoints (negative deviations): the modes above, nearest first.
+    up = [current] + [r for r in ranges if r[0] > current[1]]
+    for i, (low, high) in enumerate(up):
+        if i:
+            points += [(p - low, up[i - 1][1]), (p - low, low)]
+        points.append((p - high, high))
+    points.sort(key=lambda point: (point[0], -point[1]))
+    # Towards lower setpoints (positive deviations): the modes below, nearest first.
+    down = [current] + sorted((r for r in ranges if r[1] < current[0]), reverse=True)
+    for i, (low, high) in enumerate(down):
+        if i:
+            points += [(p - high, down[i - 1][0]), (p - high, high)]
+        points.append((p - low, low))
+    curve = []
+    for d, s in points:
+        point = (d + 0.0, s + 0.0)
+        if not curve or curve[-1] != point:
+            curve.append(point)
+    return curve
+
+
 # The installed plan: the car covers the house in the expensive evening, but must keep energy for the morning,
 # so its discharge band is narrow. The new plan trades that energy for cheap night charging and discharges harder.
 OLD_PLAN_KW = -2.0
 OLD_RULE = ReactionRule(
     reference=2.0,
-    react=1,
-    band=[(-3.5, -MIN_POWER_KW), (0.0, 0.0), (MIN_POWER_KW, 7.4)],
+    curve=one_to_one_curve(
+        OLD_PLAN_KW, [(-3.5, -MIN_POWER_KW), (0.0, 0.0), (MIN_POWER_KW, 7.4)]
+    ),
 )
 NEW_PLAN_KW = -5.0
 NEW_RULE = ReactionRule(
     reference=6.5,
-    react=1,
-    band=[(-6.5, -MIN_POWER_KW), (0.0, 0.0), (MIN_POWER_KW, 7.4)],
+    curve=one_to_one_curve(
+        NEW_PLAN_KW, [(-6.5, -MIN_POWER_KW), (0.0, 0.0), (MIN_POWER_KW, 7.4)]
+    ),
 )
 
 REACTION = "#2a78d6"

@@ -38,7 +38,7 @@ def test_reacting_beats_following_the_plan_blindly():
 
 def test_reacting_keeps_the_connection_closer_to_the_plan_where_it_reacts():
     day = example.simulate()
-    reacting = [index for index, rule in enumerate(day.rules) if rule.react > 0]
+    reacting = [index for index, rule in enumerate(day.rules) if rule.reacts]
     assert reacting, "the day should have slots that react"
     plain = sum(abs(day.plain_meter[i] - day.planned_meter[i]) for i in reacting)
     reaction = sum(abs(day.reaction_meter[i] - day.planned_meter[i]) for i in reacting)
@@ -56,7 +56,7 @@ def test_setpoints_stay_inside_the_band():
 def test_without_a_surprise_the_reaction_is_the_plan():
     day = example.simulate()
     for rule, p in zip(day.rules, day.plan):
-        assert example.react(rule, p, 0.0) == p
+        assert example.react(rule, p, 0.0) == pytest.approx(p)
 
 
 def test_the_numbers_need_no_plotting_library(capsys):
