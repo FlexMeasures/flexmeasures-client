@@ -233,6 +233,7 @@ The controller evaluates the rule itself, with no new scheduling request,
 and asks for a new schedule only when the rules no longer cover what happens (see the gates below).
 
 Reaction rules are opt-in, per device, and need FlexMeasures v1.2.0 or later.
+They are experimental, on the server and in this client: their format and :mod:`flexmeasures_client.reaction` may still change in a minor release, without a deprecation period.
 A schedule requested without them is served, and read by the client, exactly as before.
 
 Reaction rules carry the economic intent of the plan; they are not a protection function.

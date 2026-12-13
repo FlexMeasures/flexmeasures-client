@@ -12,6 +12,8 @@ with ``Σ device power`` summed over the devices that got reaction rules (that s
 a flexible device without ``react`` is part of the reference (its plan is in it), so it is uncontrolled as this rule sees it.
 Signs are those of the schedule values: consumption positive, so import at the connection is positive.
 
+This module is experimental, as the reaction rules are on the server: their format and this module's API may still change in a minor release, without a deprecation period.
+
 The rule functions (:func:`parse_reaction`, :func:`react`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
