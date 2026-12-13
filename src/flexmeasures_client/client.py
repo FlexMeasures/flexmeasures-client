@@ -2301,7 +2301,7 @@ class FlexMeasuresClient:
 
         A refresh never holds a schedule back for long, and never fails it.
         A server limits how many triggers an account may make, schedules and forecasts together (FlexMeasures: 10 per 5 minutes by default),
-        so the refresh keeps a budget of the triggers this client made, and leaves one of them for the schedule that follows:
+        so the refresh keeps a budget of the triggers this client object made (not those of other clients on the same account, so lower ``budget`` to leave room for them), and leaves one of them for the schedule that follows:
         a sensor whose forecast would use that one is skipped, as is one the server refuses for its limit (rather than retried until it clears).
         A forecast that fails is reported and left, and whatever is not done within ``timeout`` (triggers and waits together) is reported as timed out.
         Trigger the schedule afterwards in any case, for example with :meth:`trigger_and_get_schedule`.

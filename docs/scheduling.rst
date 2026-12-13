@@ -575,6 +575,8 @@ a median over a few samples kills one-second spikes and a mean over a window of 
 at the price of about half a window of lag. Smooth the deviation and feed the smoothed residual to the gate; never smooth the controller's own load balancing, which these rules do not replace. The timings in the picture are placeholders, except the scheduling round trip,
 which takes 20 to 30 seconds in practice.
 
+.. _refresh_forecasts:
+
 Fresh forecasts before a trigger
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

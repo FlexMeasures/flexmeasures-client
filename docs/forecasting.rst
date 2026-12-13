@@ -16,6 +16,9 @@ These are exposed through three client methods:
 - :meth:`get_forecast` — retrieve results, with legacy result polling when needed
 - :meth:`trigger_and_get_forecast` — trigger, wait, and retrieve
 
+To refresh the forecasts a schedule rests on just before triggering it, use
+:meth:`refresh_forecasts` (see :ref:`refresh_forecasts_short` below).
+
 .. note::
 
     Forecasting requires a FlexMeasures server of version **0.31.0** or above.
@@ -128,6 +131,33 @@ Trigger and retrieve separately to handle the job UUID yourself:
         forecast_id=forecast_id,
     )
     print(forecast)
+
+
+.. _refresh_forecasts_short:
+
+Refreshing forecasts before a schedule
+--------------------------------------
+
+A schedule rests on the forecasts recorded for its inflexible sensors, such as a house's load.
+``refresh_forecasts`` forecasts a list of sensors afresh from now and waits until the forecasts are recorded,
+so that a schedule triggered next takes the latest measurements into account:
+
+.. code-block:: python
+
+    await client.post_sensor_data(...)  # the latest measurements first
+    outcomes = await client.refresh_forecasts([586, 587, 588], horizon="PT2H")
+    schedule = await client.trigger_and_get_schedule(...)
+
+It returns, per sensor, ``"refreshed"``, ``"skipped: budget"``, ``"skipped: server limit"``,
+``"failed: <reason>"`` or ``"timed out"``, and never raises for a forecast that did not work out,
+so trigger the schedule afterwards in any case.
+
+A server limits the triggers of an account, schedules and forecasts together (FlexMeasures: 10 per 5 minutes by default).
+The client counts the triggers it made itself within ``budget_period`` and always keeps one of ``budget`` for the schedule that follows.
+Triggers made by other clients or processes on the same account are not counted, so lower ``budget`` to leave room for them.
+``timeout`` (default 60 s) bounds the whole refresh, triggers and waits together.
+Leave out sensors whose measurements follow their own forecast, which would feed the forecast back into itself.
+See :ref:`refresh_forecasts` in the scheduling guide for why a retrigger needs fresh forecasts.
 
 
 Waiting and legacy polling
