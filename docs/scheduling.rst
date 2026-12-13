@@ -593,6 +593,7 @@ and trigger the schedule:
     schedule = await client.trigger_and_get_schedule(...)
 
 The forecasts are recorded as usual, so the plan stays traceable to them.
+:meth:`~flexmeasures_client.client.FlexMeasuresClient.refresh_forecasts` is experimental: FlexMeasures may come to refresh the forecasts itself when a schedule is triggered, so it may still change in a minor release, without a deprecation period.
 The refresh never holds the schedule back for long and never fails it. A server limits triggers per account, schedules and forecasts together
 (FlexMeasures: 10 per 5 minutes by default), so the client counts the triggers it made and skips a forecast that would use the last one, which is left for the schedule
 (set ``budget`` to the server's trigger limit), as it skips one the server refuses for its limit; one that fails or takes longer than ``timeout`` is reported per sensor.

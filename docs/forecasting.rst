@@ -140,7 +140,9 @@ Refreshing forecasts before a schedule
 
 A schedule rests on the forecasts recorded for its inflexible sensors, such as a house's load.
 ``refresh_forecasts`` forecasts a list of sensors afresh from now and waits until the forecasts are recorded,
-so that a schedule triggered next takes the latest measurements into account:
+so that a schedule triggered next takes the latest measurements into account.
+It is experimental: FlexMeasures may come to refresh the forecasts itself when a schedule is triggered, so it may still change in a minor release, without a deprecation period.
+For example:
 
 .. code-block:: python
 

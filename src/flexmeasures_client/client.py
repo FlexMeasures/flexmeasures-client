@@ -2299,6 +2299,9 @@ class FlexMeasuresClient:
         so post those first, for example with :meth:`post_sensor_data`.
         The forecasts are recorded on the sensors as usual, under the forecaster's own source, so the plan stays traceable.
 
+        This method is experimental: FlexMeasures may come to refresh the forecasts itself when a schedule is triggered,
+        so its parameters and its use may still change in a minor release, without a deprecation period.
+
         A refresh never holds a schedule back for long, and never fails it.
         A server limits how many triggers an account may make, schedules and forecasts together (FlexMeasures: 10 per 5 minutes by default),
         so the refresh keeps a budget of the triggers this client object made (not those of other clients on the same account, so lower ``budget`` to leave room for them), and leaves one of them for the schedule that follows:
