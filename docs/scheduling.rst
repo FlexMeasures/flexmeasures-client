@@ -218,15 +218,25 @@ conversion server-side.  For older servers, the client converts between
 Reacting to surprises with reaction rules
 -----------------------------------------
 
-A schedule is optimal given a forecast of everything else behind the meter, and that forecast is wrong within minutes.
-A FlexMeasures server that computes reaction rules serves, with every schedule, one rule per slot and device:
-how to react to a surprise at the meter, and within which band that reaction keeps the rest of the plan feasible.
-The controller evaluates the rule locally, at meter speed, without a new scheduling request.
-All quantities below carry the sign convention of the schedule values: consumption is positive,
-so at the connection import is positive and export is negative.
+A schedule is optimal given a forecast of everything else behind the meter, and that forecast is wrong within minutes:
+a cloud passes, a kettle boils, a car leaves early.
+A new schedule takes tens of seconds and counts against the server's trigger limit, so a controller cannot ask for one at every surprise.
+Yet a surprise left alone costs money once exported energy earns less than imported energy costs (in the Netherlands from 2027, when net metering ends),
+and it can push a site or a group of devices over a capacity the plan kept to.
+Reaction rules let a controller react to such surprises locally, at meter speed, between two schedules.
+
+Whether reacting pays, and how far a device may go, depends on what only the scheduler knows:
+the prices and where they kink, the site's capacities and the price of breaching them, the plans of the other devices,
+and the room each device keeps for its own targets, such as a car's charge by its departure.
+So FlexMeasures serves, with every schedule, a rule per slot and device: the device's setpoint for each deviation from what the plan assumed.
+The controller evaluates the rule itself, with no new scheduling request,
+and asks for a new schedule only when the rules no longer cover what happens (see the gates below).
+
+Reaction rules are opt-in, per device, and need FlexMeasures v1.2.0 or later.
+A schedule requested without them is served, and read by the client, exactly as before.
 
 Reaction rules carry the economic intent of the plan; they are not a protection function.
-They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their bands,
+They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their curves,
 and on the controller's own measurements, timing and communication.
 Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection,
 which should work independently of FlexMeasures and of these rules.
@@ -235,13 +245,14 @@ usually set with a margin below the physical rating or at a contracted capacity:
 Keep it in place; where its limit is also a site capacity in the flex-context, the plan avoids it, and the rules and the load balancer lean against the same limit.
 What the load balancer curtails shows to the rules as a deviation from the plan (or from the forecast, for a load FlexMeasures does not schedule),
 which lowers what the reacting devices are asked to absorb; so whichever of the two reacts first takes the rise.
-A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures enforces.
+A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures physically enforces.
 The helpers in :mod:`flexmeasures_client.reaction` are provided as they are, without warranty (see the license);
 a controller that uses them keeps the installation's own protection and load balancing in place.
 
 Opt in with ``react: true`` on the flex-model of each device that is to react:
 
 .. code-block:: python
+    :emphasize-lines: 14
 
     schedule = await client.trigger_and_get_schedule(
         sensor_id=8,
@@ -271,34 +282,22 @@ in the same unit as the values:
         "start": "2026-11-30T00:00:00+01:00",
         "duration": "P1D",
         "unit": "kW",
+        "sign-convention": "consumption-positive",
         "values": [4.4, ...],
-        "reaction": [{"reference": -4.4, "curve": [[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]], "react": 1, "band": [[0, 0], [1.4, 7.4]]}, ...],
+        "reaction": [{"reference": -4.4, "curve": [[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]]}, ...],
     }
+
+The rules come in the sign convention of the values, which the schedule states as ``sign-convention``.
+The client asks for FlexMeasures' default, consumption positive, so below consumption is positive,
+and at the connection import is positive and export is negative.
 
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
 the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation.
 ``curve`` is the device's setpoint per deviation from that reference, as ``[deviation, setpoint]`` pairs with ascending deviations:
 linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies).
-The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross the price kink or a site capacity,
+The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross a price kink or a site capacity,
 and it never runs through a hole between the device's operation modes.
-``react`` (0 or 1) and ``band`` (the power ranges the curve reaches) are derived from the curve, for clients from before it.
-The client follows the curve where it is served, and takes the band from what the curve reaches.
-
-FlexMeasures serves the curve from v1.2.0rc4 on (`FlexMeasures#2965 <https://github.com/FlexMeasures/flexmeasures/pull/2965>`_).
-FlexMeasures v1.2.0rc1 to v1.2.0rc3 serve no curve, only ``reference``, ``react`` and ``band``;
-the client then evaluates ``clip(p - react * deviation, band)``, as these servers mean, so the same controller works against both.
-A schedule served without rules has no ``reaction`` key and reads exactly as before.
-When ``get_schedule`` converts the unit itself (for servers older than v0.32.0), it converts the rules along with the values, curves and groups included.
-
-Where a device belongs to a group of devices with its own capacities (a feeder, a hybrid inverter), its rule lists them under ``groups``:
-each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow)
-and its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited).
-A group whose limit is breach-priced also has a ``curve``, as ``[deviation, group deviation]`` pairs: how far the group's flow pays to deviate from its reference per deviation of the uncontrolled power,
-so the group may go past its range where breaching its limit pays, but never past its hard capacity (`FlexMeasures#2986 <https://github.com/FlexMeasures/flexmeasures/pull/2986>`_).
-:func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do;
-for a group with a curve, that range is widened as far as the curve goes at the deviation (:meth:`flexmeasures_client.reaction.GroupLimit.room`),
-and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
-The curve and the groups are experimental on the server: their design may still change.
+The power ranges the curve reaches, one per operation mode, are the device's band (``ReactionRule.band``), which the client takes from the curve.
 
 A single reacting device
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -340,18 +339,16 @@ and beyond each end the battery absorbs one to one, until it reaches its power c
 
     # The reference: 1.5 kW of base load plus an EV, without react, planned at 11 kW.
     curve = ((-17.5, 5.0), (-11.363, -1.137), (0.637, -1.137), (4.5, -5.0))
-    rule = ReactionRule(reference=12.5, react=1, band=[(-5.0, 5.0)], curve=curve)
+    rule = ReactionRule.from_curve(reference=12.5, curve=curve)
     rule.react_to(p=-1.137, residual=2.0)  # 1.363 kW beyond the limit: -2.5, so the site imports 12 kW
     rule.react_to(p=-1.137, residual=0.5)  # within the flat stretch: -1.137, the plan; the site imports 11.863 kW
     rule.react_to(p=-1.137, residual=-2.0)  # far from the price kink: -1.137; the site imports 9.363 kW
-
-A rule from a server before the curve has ``curve=None`` and absorbs every deviation one to one within its band.
 
 Devices with operation modes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A charger that delivers nothing between zero and 1.4 kW in either direction declares that in its flex-model,
-so that neither the plan nor a band lands in that dead zone:
+so that neither the plan nor the curve lands in that dead zone:
 
 .. code-block:: python
 
@@ -365,31 +362,26 @@ so that neither the plan nor a band lands in that dead zone:
         ],
     }
 
-Its band then has one range per operation mode, ``[[-7.4, -1.4], [0, 0], [1.4, 7.4]]`` in kW.
-A continuous answer that falls in a hole between two ranges becomes the edge of that hole on the side of the mode the device is in,
-which at the start of a slot is the mode that contains ``p``; a value beyond the outermost edge becomes that edge:
+Where moving further would take the device into a hole between two modes, its curve jumps across it:
+the same deviation appears twice, with the edge of one mode and then the next mode.
+Take the rule served above, for a charger planned at 4.4 kW: it charges more when the house uses less than forecast,
+less when it uses more, down to its lowest charging power of 1.4 kW, and stops beyond a deviation of 3.7 kW:
 
 .. code-block:: python
 
     from flexmeasures_client.reaction import ReactionRule
 
-    rule = ReactionRule(reference=-0.4, react=1, band=[(-7.4, -1.4), (0.0, 0.0), (1.4, 7.4)])
-    rule.react_to(p=2.0, residual=1.2)  # 0.8 kW lies in the dead zone below the charging mode: returns 1.4
-    rule.react_to(p=2.0, residual=1.4)  # 0.6 kW, nearer to 0, but still this side of the dead zone: 1.4
-    rule.react_to(p=2.0, residual=2.5)  # -0.5 kW lies in the next hole down; its edge on the charging side is idle: 0.0
-    rule.react_to(p=2.0, residual=1.2, current=(0.0, 0.0))  # the same 0.8 kW from idle: 0.0
-
-Rounding to the mode's side rather than to the nearest edge keeps a device from idling on a deviation it was meant to absorb.
-Take a charger with the modes idle and 1.4 to 7.4 kW, a forecast surplus of 0.5 kW behind the meter, a plan of 1.4 kW,
-and a reference of -1.4 kW: the modes make the plan miss the kink, so the server serves the balance point rather than the forecast.
-When the house behaves as forecast, the deviation from that balance point is 0.9 kW, expected and non-zero;
-the rule's continuous answer is 0.5 kW, in the hole, and the rounding brings the charger back to its plan of 1.4 kW where the nearest edge would have idled it.
-1.0 kW of extra sun makes it charge at 1.5 kW.
+    rule = ReactionRule.from_curve(reference=-4.4, curve=[[-3, 7.4], [3, 1.4], [3.7, 1.4], [3.7, 0]])
+    rule.band  # [(0.0, 0.0), (1.4, 7.4)]: idle, and charging
+    rule.react_to(p=4.4, residual=0.0)  # as forecast: 4.4, the plan
+    rule.react_to(p=4.4, residual=2.0)  # 2 kW more load than forecast: 2.4
+    rule.react_to(p=4.4, residual=3.5)  # 1.4, its lowest charging power
+    rule.react_to(p=4.4, residual=4.0)  # past the jump: 0.0, idle
 
 Which mode the device is in is state, and switching modes is the slow, wearing transition on a real charger,
 so :class:`flexmeasures_client.reaction.ModePolicy` keeps that state next to the pure function.
-``start_slot(p, band)`` puts the device in the mode that contains the plan; ``observe(when, raw)`` takes the rule's continuous answer
-(``p - react * residual``) and returns the setpoint, rounded relative to the current mode.
+``start_slot(p, rule.band)`` puts the device in the mode that contains the plan; ``observe(when, raw)`` takes the curve's value at the residual
+(``curve_at(rule.curve, residual)``) and returns the setpoint, held to the current mode.
 By default the policy never switches within a slot: it holds the plan's mode, and every raw value outside that mode,
 in a hole, inside another mode or beyond the band, is clipped to the mode's nearer edge (1.4 kW for a charging car asked to idle or to discharge).
 Crossing to idle is a mode change like any other, and happens only through a switch.
@@ -436,11 +428,11 @@ A bare number is refused, since its unit would only be implied.
 Several reacting devices
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The devices that react in a slot (``react`` 1) form the chain for that slot, in the order in which the flex-model lists them.
+The devices with reaction rules form the chain, in the order in which the flex-model lists them.
 They react in series: instead of the whole deviation at the meter, each device is given a residual,
 which is that deviation, plus how far the devices outside the chain deviate from their plans,
 plus how far the devices before it in the chain deviate from theirs.
-:func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not they react in the slot.
+:func:`residuals` computes these from the plans and the realized powers of the devices that got reaction rules, whether or not their curve moves them in the slot.
 A flexible device without ``react`` belongs in none of these, nor in the power subtracted from the meter: its plan is part of the reference already.
 So the controller needs to know every device that set ``react``, and their order, which the flex-model it sent says.
 Where ``react`` is set in a flex-model stored on the server instead, those devices are the sensors in the finished job's ``outputs`` (as ``wait_for_job`` returns it) whose schedule comes with a ``reaction`` array,
@@ -453,8 +445,8 @@ A controller that cannot measure one of them, or knows no plan for it, cannot co
 
     given = residuals(
         deviation=-3.0,  # 3 kW more export than forecast
-        chain=["battery", "charger"],  # the devices with react = 1, in order
-        # every device that got reaction rules; the pv has react 0 this slot
+        chain=["battery", "charger"],  # the devices that react, in order
+        # every device that got reaction rules, also the pv, which does not react this slot
         plans={"battery": 0.0, "charger": 4.4, "pv": -5.0},
         realized={"battery": 3.0, "charger": 4.4, "pv": -5.0},
     )
@@ -470,7 +462,7 @@ The server draws each device's curve for its place in the chain, so the next dev
 and its curve starts to move where the first device's curve stops.
 So together the chain absorbs what would cross a kink or a site capacity, as far as their curves reach.
 What the last device leaves, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
-with a curve, only a deviation beyond the curve's ends, so a flat stretch the curve lets pass is no band exit.
+only a deviation beyond the curve's ends, so a flat stretch the curve lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
@@ -494,6 +486,26 @@ then a new schedule is triggered every so many minutes with the same window and 
 since a scheduling job's schedule never changes, so fetching the first job again would bring nothing new;
 it is used from the next sample on, and both gates are told the plan arrived;
 a refetch that fails or comes back without rules leaves the current schedule in use.
+
+Groups of devices
+~~~~~~~~~~~~~~~~~
+
+Some devices share a capacity of their own, below the site's:
+a battery and solar panels behind one hybrid inverter, or chargers on one feeder or sub-panel.
+FlexMeasures plans each such group within its capacity, but devices reacting to the same surprise could together push the group past it,
+even when the site as a whole has room.
+So a device's rule also says which groups it belongs to, and how far each group's flow may deviate from its plan,
+and the controller keeps every group within that while it moves its devices along their curves.
+
+The rule lists them under ``groups``:
+each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow)
+and its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited).
+A group whose limit is breach-priced also has a ``curve``, as ``[deviation, group deviation]`` pairs: how far the group's flow pays to deviate from its reference per deviation of the uncontrolled power,
+so the group may go past its range where breaching its limit pays, but never past its hard capacity.
+:func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do;
+for a group with a curve, that range is widened as far as the curve goes at the deviation (:meth:`flexmeasures_client.reaction.GroupLimit.room`),
+and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
+The groups are experimental on the server: their design may still change.
 
 A day after saldering
 ~~~~~~~~~~~~~~~~~~~~~
@@ -529,7 +541,7 @@ though still 0.40 EUR above what the planner expected.
 A band exit, second by second
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A rule can only absorb what its band allows. When more is left over for long enough, the controller asks for a new plan,
+A rule can only absorb as far as its curve reaches. When more is left over for long enough, the controller asks for a new plan,
 and ``examples/reaction_rules_retrigger.py`` shows how, at the meter's sampling rate.
 The car must keep energy for the morning, so it can discharge only 1.5 kW more than planned.
 First the kettle adds 3 kW for two minutes: the rule pins the charger to its band edge at once and 1.5 kW are left over,
