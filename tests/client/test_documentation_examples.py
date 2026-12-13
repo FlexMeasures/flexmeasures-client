@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -22,20 +23,15 @@ REAL_CLIENT = flexmeasures_client.FlexMeasuresClient
 
 
 def python_blocks(path: Path) -> list[str]:
-    """Extract Python code blocks while removing their directive indentation."""
+    """Extract Python code blocks while removing their directive indentation, also inside a footnote."""
     matches = re.findall(
         r"\.\. code-block:: python\n"
         r"(?:\n|[ \t]+:[^\n]*\n)*\n"
         r"((?:(?:    ).*(?:\n|$)|\n)+)",
         path.read_text(),
     )
-    return [
-        "\n".join(
-            line[4:] if line.startswith("    ") else line
-            for line in match.rstrip().splitlines()
-        )
-        for match in matches
-    ]
+    # Dedent by the block's own indentation, which is deeper inside a footnote.
+    return [textwrap.dedent(match.rstrip()) for match in matches]
 
 
 @pytest.mark.parametrize("path", PYTHON_DOCUMENTS, ids=lambda path: path.name)
