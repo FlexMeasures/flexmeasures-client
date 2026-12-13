@@ -31,7 +31,7 @@ A number without its unit is refused.
 
 Every retrigger is printed as it happens, with its reason: ``band exit``, ``drift``, ``drift in target window`` or ``drift before target``.
 With ``--log PATH`` every sample becomes one row of a CSV, flushed at once, with the columns of :data:`LOG_COLUMNS`:
-the raw and the smoothed deviation, the slot, the plan, the react share, the raw and the commanded setpoint, the residual,
+the raw and the smoothed deviation, the slot, the plan, whether the device reacts (1 or 0), the raw and the commanded setpoint, the residual,
 whether it is outside the band, the exit gate's energy past the band, the drift, the operation mode, the event (``retrigger`` or ``plan arrived``), the reason and whether a request is in flight;
 powers are in kW and energies in kWh, whatever the schedule's unit.
 It prints the setpoint per slot, every band exit with the energy past the band, every drift retrigger, and a summary,
@@ -587,7 +587,7 @@ LOG_COLUMNS = [
     "smoothed_deviation_kw",
     "slot_start",
     "plan_kw",
-    "react",
+    "reacts",
     "raw_setpoint_kw",
     "setpoint_kw",
     "residual_kw",

@@ -477,7 +477,7 @@ and ``deviation`` (or ``surprise``; in ``--deviation-unit``, kW by default), wal
 So a day's recording can be replayed against a real schedule with different knobs, to see how many exits and retriggers each setting gives.
 Every retrigger is printed as it happens, with the reason the gate gave (``band exit``, ``drift``, ``drift in target window`` or ``drift before target``).
 ``--log PATH`` writes one CSV row per sample, flushed at once so the file can be watched while the probe runs:
-the raw and the smoothed deviation, the slot start, the plan, the react share, the raw and the commanded setpoint, the residual,
+the raw and the smoothed deviation, the slot start, the plan, whether the device reacts (1 or 0), the raw and the commanded setpoint, the residual,
 whether it is outside the band, the exit gate's energy past the band, the drift, the operation mode, the event (``retrigger`` or ``plan arrived``), the reason and whether a request is in flight.
 Powers are in kW and energies in kWh whatever the schedule's unit, as the column names say (``plan_kw``, ``drift_kwh``).
 For a live test next to a recorder that appends to the CSV, ``--follow`` keeps reading it as it grows:

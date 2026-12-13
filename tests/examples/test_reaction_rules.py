@@ -317,6 +317,55 @@ def test_a_higher_min_energy_suppresses_the_retrigger(tmp_path):
     assert len(raised.exits) == len(at_default.exits) == 2
 
 
+@pytest.mark.parametrize(
+    "curve, exits, retriggers, setpoint",
+    [
+        # The second rise falls in a slot whose curve is flat, an exit in every case (see recorded_series).
+        # Absorbing one to one, the first slot absorbs 3 kW of the 5 kW rise and leaves 2 kW past its band.
+        (None, 2, 1, 1.4),
+        # Flat up to 6 kW: the 5 kW rise passes, the plan stays, and nothing is left past the band.
+        ([[-3, 7.4], [0, 4.4], [6, 4.4]], 1, 0, 4.4),
+        # Flat up to 4 kW: 4 kW pass, and the 1 kW beyond is absorbed, within the band.
+        ([[-3, 7.4], [0, 4.4], [4, 4.4], [7, 1.4]], 1, 0, 3.4),
+        # Flat up to 1 kW: 4 kW are left to absorb, 1 kW more than the band allows.
+        ([[-3, 7.4], [0, 4.4], [1, 4.4], [4, 1.4]], 2, 0, 1.4),
+    ],
+)
+def test_a_deviation_the_curve_lets_pass_is_no_band_exit(
+    tmp_path, curve, exits, retriggers, setpoint
+):
+    """The loop follows the curve, and feeds the exit gate only what lies beyond its ends."""
+    served = served_schedule(with_rules=True)
+    if curve is not None:
+        served["reaction"][0]["curve"] = curve
+    schedule = ReactionSchedule.from_schedule(served)
+    samples = example.samples_from_csv(
+        write_csv(tmp_path / "surprise.csv", recorded_series()), "kW", "kW"
+    )
+    knobs = example.Knobs()
+    result = example.walk(schedule, samples, knobs)
+    assert len(result.exits) == exits
+    assert len(result.retriggers) == retriggers
+    loop = example.Loop(schedule, knobs)
+    for when, value in every(10, 0, 300, 5.0):
+        loop.feed(when, value)
+    assert loop.result.slot_setpoint[0] == pytest.approx(setpoint)
+    # A deviation on a flat stretch is not absorbed, so it leaves no drift; one beyond it does.
+    if setpoint == 4.4:
+        assert loop.drift_gate.drift == 0
+    else:
+        assert loop.drift_gate.drift < 0
+
+
+def test_the_log_says_whether_the_device_reacts(tmp_path):
+    """The reacts column is 1 in a slot whose curve moves, and 0 in one whose curve is flat."""
+    schedule = ReactionSchedule.from_schedule(served_schedule(with_rules=True))
+    log = tmp_path / "log.csv"
+    with log.open("w", newline="") as file:
+        example.walk(schedule, every(900, 0, 1800, 0.0), example.Knobs(), file)
+    assert [row["reacts"] for row in read_log(log)] == ["1", "0"]
+
+
 def test_the_window_smooths_a_one_sample_spike_away(tmp_path):
     """A 4 kW spike for one second pushes the setpoint past the band unsmoothed; a long window spreads it thin enough to absorb."""
     schedule = ReactionSchedule.from_schedule(served_schedule(with_rules=True))
