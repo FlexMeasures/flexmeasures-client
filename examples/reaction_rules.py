@@ -847,7 +847,7 @@ def print_slots(schedule: ReactionSchedule, result: Walk) -> None:
     for index, (slot_start, p, rule) in enumerate(schedule):
         assert rule is not None
         band = ", ".join(f"[{low:g}, {high:g}]" for low, high in rule.band)
-        # A server from before the curve (FlexMeasures v1.2.0rc3 and earlier) serves none.
+        # A server from before the curve (FlexMeasures v1.2.0rc3 and earlier) serves none; v1.2.0rc4 and later serve one.
         curve = (
             ""
             if rule.curve is None

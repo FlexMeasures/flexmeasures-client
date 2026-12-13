@@ -284,6 +284,7 @@ and it never runs through a hole between the device's operation modes.
 ``react`` (0 or 1) and ``band`` (the power ranges the curve reaches) are derived from the curve, for clients from before it.
 The client follows the curve where it is served, and takes the band from what the curve reaches.
 
+FlexMeasures serves the curve from v1.2.0rc4 on (`FlexMeasures#2965 <https://github.com/FlexMeasures/flexmeasures/pull/2965>`_).
 FlexMeasures v1.2.0rc1 to v1.2.0rc3 serve no curve, only ``reference``, ``react`` and ``band``;
 the client then evaluates ``clip(p - react * deviation, band)``, as these servers mean, so the same controller works against both.
 A schedule served without rules has no ``reaction`` key and reads exactly as before.
@@ -292,7 +293,10 @@ When ``get_schedule`` converts the unit itself (for servers older than v0.32.0),
 Where a device belongs to a group of devices with its own capacities (a feeder, a hybrid inverter), its rule lists them under ``groups``:
 each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow)
 and its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited).
-:func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do,
+A group whose limit is breach-priced also has a ``curve``, as ``[deviation, group deviation]`` pairs: how far the group's flow pays to deviate from its reference per deviation of the uncontrolled power,
+so the group may go past its range where breaching its limit pays, but never past its hard capacity (`FlexMeasures#2986 <https://github.com/FlexMeasures/flexmeasures/pull/2986>`_).
+:func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do;
+for a group with a curve, that range is widened as far as the curve goes at the deviation (:meth:`flexmeasures_client.reaction.GroupLimit.room`),
 and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
 The curve and the groups are experimental on the server: their design may still change.
 

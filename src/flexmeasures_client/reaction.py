@@ -3,6 +3,8 @@
 FlexMeasures can serve, next to a schedule's ``values``, a ``reaction`` array with one rule per slot:
 a ``reference`` (the uncontrolled power the plan is balanced against) and a ``curve``, the device's setpoint per deviation from the reference,
 as ``[deviation, setpoint]`` pairs, all in the schedule's unit (see FlexMeasures/flexmeasures#2894 and FlexMeasures/flexmeasures-client#297).
+FlexMeasures serves the curve from v1.2.0rc4 on (FlexMeasures/flexmeasures#2965),
+with a curve per group of devices whose limit is breach-priced (FlexMeasures/flexmeasures#2986, see :class:`GroupLimit`).
 A home controller evaluates the curve locally at meter speed: ``setpoint = curve(residual)`` (see :func:`curve_at`).
 The curve is linear between two points and flat beyond its ends; a repeated deviation is a jump between two operation modes.
 Next to the curve, servers serve a ``react`` share in [0, 1] and a ``band`` (a list of ranges), derived from it, for clients from before it.
@@ -14,7 +16,7 @@ for such a rule without a curve, the controller evaluates
 
 where ``p`` is the slot's schedule value, ``residual`` is the deviation handed to this device,
 and ``(low, high)`` a ``headroom`` (the deviations the device lets pass, below and above), so ``excess`` is the part of the residual outside the headroom.
-No release served a headroom; it is read where a development server serves one.
+No release served a headroom, which the curve replaced (FlexMeasures/flexmeasures#2965); it is read where a development server serves one.
 The deviation is what the uncontrolled part of the meter shows against the reference, ``(meter − Σ device power) − reference``,
 the deviation from the balance point the plan rests on,
 with ``Σ device power`` summed over the devices that got reaction rules (that set ``react``), and over no others:
