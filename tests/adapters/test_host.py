@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Limit
+from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Hold, Limit
 
 T0 = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
 EV = DeviceInfo(
@@ -453,6 +453,31 @@ async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     # Recording happens per slot in the background, so taking the sample does not wait for FlexMeasures.
     await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
     assert host.last_measurements["ev-1"] == (T0 + timedelta(seconds=5), "4 kW")
+
+
+def test_a_reported_hold_is_kept_logged_once_and_cleared(client, caplog):
+    host = AdapterHost(client)  # type: ignore[arg-type]
+    hold = Hold("600 W", "1.5 kW", T0 + timedelta(minutes=5), "minimum on time")
+    with caplog.at_level("INFO"):
+        host.report_hold("pump-1", hold)
+        host.report_hold("pump-1", hold)
+    assert host.holds == {"pump-1": hold}
+    assert sum("holds itself" in r.message for r in caplog.records) == 1
+    with caplog.at_level("INFO"):
+        host.report_hold("pump-1", None)
+        host.report_hold("pump-1", None)
+    assert host.holds == {}
+    assert sum("no longer holds itself" in r.message for r in caplog.records) == 1
+    with pytest.raises(TypeError):
+        host.report_hold("pump-1", ("600 W", "1.5 kW"))  # type: ignore[arg-type]
+
+
+def test_a_hold_runs_from_lower_to_upper_until_an_aware_time():
+    with pytest.raises(ValueError):
+        Hold("1.5 kW", "600 W", T0)
+    with pytest.raises(ValueError):
+        Hold("0 W", "600 W", T0.replace(tzinfo=None))
+    assert Hold("600 W", "1.5 kW", T0).bounds("kW") == (0.6, 1.5)
 
 
 @pytest.mark.asyncio

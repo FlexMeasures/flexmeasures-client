@@ -24,6 +24,7 @@ __all__ = [
     "Control",
     "DeviceHandle",
     "DeviceInfo",
+    "Hold",
     "Limit",
     "LimitReason",
     "CONTROLS",
@@ -197,6 +198,40 @@ class Limit:
             and self.end == other.end
             and self.reason == other.reason
             and self.bounds("W") == other.bounds("W")
+        )
+
+
+@dataclass(frozen=True)
+class Hold:
+    """What a device reports when it keeps itself within a power range, against what the host asks, until a time: such as a pool pump whose minimum on time keeps it running.
+
+    The control loop counts a held device at what it runs within its hold, and lets the other devices cover the difference with what it asked (see :meth:`AdapterHost.report_hold`).
+
+    :param lower:  The lowest power the device may run at while held, such as ``"600 W"``.
+    :param upper:  The highest power the device may run at while held, such as ``"1.5 kW"``.
+    :param until:  When the hold ends (such as when the timer keeping it finishes), timezone-aware.
+    :param reason: Why the device is held, for logs, such as ``"minimum on time"``.
+    """
+
+    lower: Quantity
+    upper: Quantity
+    until: datetime
+    reason: str = ""
+
+    def __post_init__(self):
+        _require_aware(self.until, "Hold.until")
+        lower = to_unit(self.lower, "W", "Hold.lower")
+        upper = to_unit(self.upper, "W", "Hold.upper")
+        if lower > upper:
+            raise ValueError(
+                f"Hold.lower should not exceed Hold.upper, but got {self.lower!r} and {self.upper!r}."
+            )
+
+    def bounds(self, unit: str) -> tuple[float, float]:
+        """Return the hold as a ``(lower, upper)`` pair of numbers in ``unit``."""
+        return (
+            to_unit(self.lower, unit, "Hold.lower"),
+            to_unit(self.upper, unit, "Hold.upper"),
         )
 
 
