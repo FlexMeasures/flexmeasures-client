@@ -126,7 +126,7 @@ class GroupLimit:
         """The range the group's flow may deviate within at a deviation of the uncontrolled power: its range, widened as far as its curve goes."""
         low, high = self.low, self.high
         if self.curve and deviation is not None:
-            move = curve_at(self.curve, deviation)
+            move = curve_at(self.curve, deviation, plan=0.0)
             high = max(high, move)
             low = min(low, move)
         return low, high
@@ -640,18 +640,25 @@ def react(
         return p
     if current is None:
         current = _range_containing(rule.band, p)
-    return clip_to_band(curve_at(rule.curve, residual), rule.band, current, towards=p)
+    return clip_to_band(
+        curve_at(rule.curve, residual, plan=p), rule.band, current, towards=p
+    )
 
 
-def curve_at(curve: Sequence[tuple[float, float]], residual: float) -> float:
+def curve_at(
+    curve: Sequence[tuple[float, float]], residual: float, plan: float | None = None
+) -> float:
     """Return the setpoint a curve gives for a residual: a pure function of the residual.
 
     Linear between two points, flat beyond the first and last; a repeated deviation is a jump, and right at it the setpoint on the side of zero deviation applies.
+    A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan, as FlexMeasures evaluates it.
+    Without a plan, it is the first of the jump's points.
     Mode hysteresis is not the curve's: the device's :class:`ModePolicy` owns it (its dwell and timing limits).
     Curves of any number of points are evaluated alike, so a server may serve richer curves later.
 
     :param curve:    The curve, as ``(deviation, setpoint)`` points with ascending deviations.
     :param residual: The deviation handed to the device, after the devices before it in the chain (see :func:`residuals`).
+    :param plan:     The device's schedule value, in the curve's unit; needed only for a jump at exactly zero deviation.
     :returns:        The setpoint.
     """
     if residual < curve[0][0]:
@@ -660,6 +667,9 @@ def curve_at(curve: Sequence[tuple[float, float]], residual: float) -> float:
         return curve[-1][1]
     at = [i for i, (d, _) in enumerate(curve) if d == residual]
     if at:
+        if residual == 0 and plan is not None:
+            # A jump at exactly zero deviation: the point nearest the plan, whichever of the jump's points comes first.
+            return min((curve[i][1] for i in at), key=lambda s: abs(s - plan))
         # Right at a jump, the setpoint on the side of zero deviation applies: the device moves only once it must.
         return curve[at[-1]][1] if residual < 0 else curve[at[0]][1]
     for (d0, s0), (d1, s1) in zip(curve, curve[1:]):
@@ -688,9 +698,10 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
 
     Pure and stateless.
     This is what is left past the band, to feed to the :class:`ExitGate`:
-    the part of the residual beyond the curve's ends, plus how far the setpoint falls short of the curve's value,
+    the part of the residual beyond the curve's end on its side of zero deviation (beyond zero, where the curve lies on the other side of it), plus how far the setpoint falls short of the curve's value,
     as when the mode policy holds the device in its mode, or the device cannot do what the curve asks right now.
     Within the curve's ends, and with the setpoint at the curve's value, nothing is left over, also on a flat stretch that lets a residual pass.
+    A device that does not react absorbs nothing, so it leaves the whole residual over, wherever the single point of its flat curve lies.
     Only what is left in the residual's direction counts, so the result is 0 or has the residual's sign:
     a device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
     leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away.
@@ -702,9 +713,13 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
     :returns:        What the device left, in the rule's unit.
     """
-    first, last = rule.curve[0][0], rule.curve[-1][0]
-    asked = curve_at(rule.curve, residual) if rule.reacts else p
-    left = (residual - min(max(residual, first), last)) + (setpoint - asked)
+    if rule.reacts:
+        low, high = min(rule.curve[0][0], 0.0), max(rule.curve[-1][0], 0.0)
+        asked = curve_at(rule.curve, residual, plan=p)
+    else:
+        low = high = 0.0
+        asked = p
+    left = (residual - min(max(residual, low), high)) + (setpoint - asked)
     if residual > 0:
         return max(left, 0.0)
     if residual < 0:

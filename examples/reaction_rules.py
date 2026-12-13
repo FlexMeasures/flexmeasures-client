@@ -727,7 +727,7 @@ class Loop:
             self.policy.start_slot(p, rule.band)
             self._slot_index = index
         deviation = self.smoother.update(when, raw)
-        raw_setpoint = curve_at(rule.curve, deviation) if rule.reacts else p
+        raw_setpoint = curve_at(rule.curve, deviation, plan=p) if rule.reacts else p
         setpoint = self.policy.observe(when, raw_setpoint) if rule.reacts else p
         if (
             rule.reacts

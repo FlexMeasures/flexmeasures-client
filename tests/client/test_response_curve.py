@@ -75,7 +75,8 @@ def test_with_a_curve_only_what_lies_beyond_its_ends_is_left_over():
     """The band exit: a deviation beyond the curve's first or last point; anything within it the curve answered, including a flat stretch it lets pass."""
     rule = _rule()
     assert unabsorbed(rule, 0.0, -2.6, 1.4) == 0
-    assert unabsorbed(rule, 0.0, 3.0, 0.0) == pytest.approx(3.0 - -2.5)
+    # The curve ends below zero, so an import is left over from zero: the idle charger was asked for nothing between its last point and zero.
+    assert unabsorbed(rule, 0.0, 3.0, 0.0) == pytest.approx(3.0)
     assert unabsorbed(rule, 0.0, -14.5, 11) == pytest.approx(-1.0)
 
 
@@ -390,3 +391,42 @@ def test_what_the_setpoint_falls_short_of_the_curve_is_left_over_in_the_residual
     assert unabsorbed(rule, p=2.0, residual=-3.0, setpoint=6.0) == 0.0
     # Beyond the curve's ends, and held short of its value too.
     assert unabsorbed(rule, p=2.0, residual=-7.0, setpoint=6.4) == pytest.approx(-2.6)
+
+
+def test_at_a_jump_at_exactly_zero_deviation_the_device_keeps_its_plan_in_either_sign_convention():
+    """A jump at zero deviation has no side of zero, so the setpoint nearest the plan applies, as FlexMeasures evaluates it, whichever of the jump's points comes first."""
+    # A charger planned in its first mode, with the jump between idle and that mode at zero deviation.
+    consumption_positive = ReactionRule(
+        reference=0.0, curve=[(-3.0, 7.4), (0.0, 1.4), (0.0, 0.0), (5.0, 0.0)]
+    )
+    # The same curve served production-positive: both axes negated and the points reversed, so the jump's points come in the other order.
+    production_positive = ReactionRule(
+        reference=0.0, curve=[(-5.0, -0.0), (0.0, -0.0), (0.0, -1.4), (3.0, -7.4)]
+    )
+    assert react(consumption_positive, 1.4, 0.0) == pytest.approx(1.4)
+    assert react(production_positive, -1.4, 0.0) == pytest.approx(-1.4)
+    # Planned idle, it stays idle.
+    assert react(consumption_positive, 0.0, 0.0, current=(0.0, 0.0)) == 0.0
+    assert react(production_positive, 0.0, 0.0, current=(0.0, 0.0)) == 0.0
+    # Off zero, the side of zero deviation still decides.
+    assert react(production_positive, -1.4, 0.01) == pytest.approx(
+        -1.4 - 6.0 * 0.01 / 3.0
+    )
+    assert react(production_positive, -1.4, -0.01) == 0.0
+
+
+def test_a_curve_on_one_side_of_zero_leaves_over_only_what_lies_beyond_zero_on_the_other_side():
+    """Where both ends of the curve lie on one side of zero deviation, a deviation to the other side is left over from zero, not from the far end."""
+    # Lets imports pass up to 5.5 kW, then absorbs them; cannot take up a production surprise.
+    rule = ReactionRule(reference=0.0, curve=[(5.5, 0.0), (10.5, -5.0)])
+    assert unabsorbed(rule, 0.0, -0.25, 0.0) == pytest.approx(-0.25)
+    assert unabsorbed(rule, 0.0, 0.25, 0.0) == 0.0
+    assert unabsorbed(rule, 0.0, 12.0, -5.0) == pytest.approx(1.5)
+
+
+def test_a_device_that_does_not_react_leaves_over_the_whole_residual_wherever_its_single_point_lies():
+    """FlexMeasures serves a flat curve as a single point, at a deviation of its own choosing; a device that does not react absorbs nothing, in either direction."""
+    for deviation in (0.0, 1014.8, -1014.8):
+        rule = ReactionRule(reference=0.0, curve=[(deviation, 7.4)])
+        assert unabsorbed(rule, 7.4, -0.03, 7.4) == pytest.approx(-0.03)
+        assert unabsorbed(rule, 7.4, 0.03, 7.4) == pytest.approx(0.03)

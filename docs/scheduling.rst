@@ -294,7 +294,7 @@ and at the connection import is positive and export is negative.
 Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
 the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation.
 ``curve`` is the device's setpoint per deviation from that reference, as ``[deviation, setpoint]`` pairs with ascending deviations:
-linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies).
+linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies; at a jump at exactly zero deviation, the device keeps its plan).
 The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross a price kink or a site capacity,
 and it never runs through a hole between the device's operation modes.
 The power ranges the curve reaches, one per operation mode, are the device's band (``ReactionRule.band``), which the client takes from the curve,
@@ -471,7 +471,7 @@ The server draws each device's curve for its place in the chain, so the next dev
 and its curve starts to move where the first device's curve stops.
 So together the chain absorbs what would cross a kink or a site capacity, as far as their curves reach.
 What the last device leaves, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
-a deviation beyond the curve's ends, and how far the setpoint fell short of the curve's value, as when the mode policy holds the device in its mode; a flat stretch the curve lets pass is no band exit.
+a deviation beyond the curve's end on its side of zero (counted from zero where the curve lies on the other side; all of it for a device that does not react), and how far the setpoint fell short of the curve's value, as when the mode policy holds the device in its mode; a flat stretch the curve lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
