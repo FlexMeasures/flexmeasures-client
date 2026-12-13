@@ -465,7 +465,7 @@ The server draws each device's curve for its place in the chain, so the next dev
 and its curve starts to move where the first device's curve stops.
 So together the chain absorbs what would cross a kink or a site capacity, as far as their curves reach.
 What the last device leaves, :func:`flexmeasures_client.reaction.unabsorbed`, is what goes to the exit gate [#live]_:
-only a deviation beyond the curve's ends, so a flat stretch the curve lets pass is no band exit.
+a deviation beyond the curve's ends, and how far the setpoint fell short of the curve's value, as when the mode policy holds the device in its mode; a flat stretch the curve lets pass is no band exit.
 ``examples/reaction_rules.py`` triggers a schedule with these fields and walks the day sample by sample through the local loop,
 with the real pieces: the deviation at the meter goes through the smoother, the rule gives the setpoint, what the device could not absorb is the residual,
 and the exit gate says when a retrigger is due, which the probe only marks (after ``--turnaround`` seconds the gate is told the plan arrived and the same rules continue).
@@ -711,8 +711,8 @@ account an appropriate plan.
 
 .. [#live] A band says what a device may do over the slot, as its flex-model allows; it cannot say what the device can do right now.
    A car whose onboard charger takes at most 3.7 kW, on a 7.4 kW charger, is one example; a full car, or a battery at its lowest state of charge, are others.
-   So clip the setpoint to what the device can do now, command that, and add what it falls short of the curve's value to what ``unabsorbed`` returns,
-   so that what the device cannot take reaches the exit gate (``unabsorbed`` itself sees only a deviation beyond the curve's ends):
+   So clip the setpoint to what the device can do now, command that, and pass it to ``unabsorbed``,
+   so that what the device cannot take reaches the exit gate:
 
    .. code-block:: python
 
@@ -723,7 +723,7 @@ account an appropriate plan.
        asked = rule.react_to(p=2.0, residual=-3.0)  # 3 kW of extra sun: 5.0
        unabsorbed(rule, p=2.0, residual=-3.0, setpoint=asked)  # 0.0: the gate is told the car took it all
        setpoint = min(asked, 3.7)  # the car takes no more than 3.7 kW
-       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint) + (setpoint - asked)  # -1.3: 1.3 kW of export the plan did not foresee
+       unabsorbed(rule, p=2.0, residual=-3.0, setpoint=setpoint)  # -1.3: 1.3 kW of export the plan did not foresee
 
    The deviation subtracts the charger's measured power, so it stays at -3 kW for as long as the extra sun lasts;
    without the clip, the gate would never fire, and the site would export 1.3 kW more than planned until something else asked for a new plan.

@@ -687,12 +687,13 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     """Return what the device was asked to absorb and did not.
 
     Pure and stateless.
-    This is what is left past the band, to feed to the :class:`ExitGate`.
-    It is the part of the residual beyond the curve's ends: within them, the curve answered, including on a flat stretch that lets a residual pass.
-    So the result is 0 or has the residual's sign, and ``p`` and ``setpoint`` do not enter.
-    A device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
-    leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away,
-    and whether to switch modes for it is up to the controller's mode policy (see :class:`ModePolicy`).
+    This is what is left past the band, to feed to the :class:`ExitGate`:
+    the part of the residual beyond the curve's ends, plus how far the setpoint falls short of the curve's value,
+    as when the mode policy holds the device in its mode, or the device cannot do what the curve asks right now.
+    Within the curve's ends, and with the setpoint at the curve's value, nothing is left over, also on a flat stretch that lets a residual pass.
+    Only what is left in the residual's direction counts, so the result is 0 or has the residual's sign:
+    a device that moves further than asked, such as an idle charger asked for 0.5 kW that starts at its 1.4 kW minimum,
+    leaves nothing over: its overshoot is the price of its operation modes, which a new plan cannot take away.
     The next device in the chain is still given the whole residual minus what this device moved (see :func:`residuals`).
 
     :param rule:     The slot's reaction rule.
@@ -701,9 +702,14 @@ def unabsorbed(rule: ReactionRule, p: float, residual: float, setpoint: float) -
     :param setpoint: The setpoint the device was commanded, in the rule's unit.
     :returns:        What the device left, in the rule's unit.
     """
-    # The device was asked for what the curve gives; what lies beyond the curve's ends is left over: the band exit.
     first, last = rule.curve[0][0], rule.curve[-1][0]
-    return residual - min(max(residual, first), last)
+    asked = curve_at(rule.curve, residual) if rule.reacts else p
+    left = (residual - min(max(residual, first), last)) + (setpoint - asked)
+    if residual > 0:
+        return max(left, 0.0)
+    if residual < 0:
+        return min(left, 0.0)
+    return 0.0
 
 
 def residuals(

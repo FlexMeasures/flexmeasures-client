@@ -738,9 +738,7 @@ class Loop:
             result.problems.append(
                 f"slot {index}: setpoint {setpoint} is outside the band"
             )
-        residual = _left_over(
-            unabsorbed(rule, p, deviation, setpoint), deviation, raw_setpoint, setpoint
-        )
+        residual = unabsorbed(rule, p, deviation, setpoint)
         outside = abs(residual) > knobs.tolerance
         current = self._current
         if outside:
@@ -816,20 +814,6 @@ class Loop:
         """Return what the walk found so far."""
         self.result.mode_switches = self.policy.switches
         return self.result
-
-
-def _left_over(beyond: float, deviation: float, asked: float, setpoint: float) -> float:
-    """Return what the device left of the deviation: what lies beyond the curve's ends, plus what the mode policy held back of the curve's value.
-
-    :func:`unabsorbed` sees only the first, so the loop adds the second, counted only in the deviation's direction:
-    a device that moves further than the curve asked, into a mode, leaves nothing over.
-    """
-    left = beyond + (setpoint - asked)
-    if deviation > 0:
-        return max(left, 0.0)
-    if deviation < 0:
-        return min(left, 0.0)
-    return 0.0
 
 
 def _kw(value: float) -> str:

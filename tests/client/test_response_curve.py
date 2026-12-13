@@ -378,3 +378,15 @@ def test_a_rule_made_from_a_curve_takes_its_band_and_whether_it_reacts_from_the_
 def test_a_rule_refuses_a_curve_without_points_or_with_descending_deviations(curve):
     with pytest.raises(InvalidReactionError, match="ReactionRule.curve"):
         ReactionRule(reference=0.0, curve=curve)
+
+
+def test_what_the_setpoint_falls_short_of_the_curve_is_left_over_in_the_residuals_direction():
+    """A setpoint held short of the curve's value (by the mode policy, or what the device can do now) leaves the difference for the exit gate, and an overshoot leaves nothing."""
+    rule = ReactionRule(reference=0.0, curve=[(-5.4, 7.4), (0.6, 1.4), (0.6, 0.0)])
+    # 3 kW of extra sun asks 5 kW; a car that takes 3.7 kW leaves 1.3 kW of export.
+    assert unabsorbed(rule, p=2.0, residual=-3.0, setpoint=3.7) == pytest.approx(-1.3)
+    assert unabsorbed(rule, p=2.0, residual=-3.0, setpoint=5.0) == pytest.approx(0.0)
+    # Moving further than asked, in the residual's direction, leaves nothing over.
+    assert unabsorbed(rule, p=2.0, residual=-3.0, setpoint=6.0) == 0.0
+    # Beyond the curve's ends, and held short of its value too.
+    assert unabsorbed(rule, p=2.0, residual=-7.0, setpoint=6.4) == pytest.approx(-2.6)
