@@ -69,6 +69,14 @@ dev = [
 docs = [
     "sphinx>=3.2.1",
 ]
+examples = [
+    # The examples draw with matplotlib from Python 3.11 on: Pillow, which it needs, is patched for GHSA-332p-7hrc-92wf only
+    # from 13.0.0, which needs Python 3.11, so the lock holds no vulnerable Pillow. Their tests skip the drawing without it.
+    "matplotlib>=3.8; python_full_version >= '3.11'",
+]
+
+[tool.uv]
+constraint-dependencies = ["pillow>=13.0.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/flexmeasures_client"]
