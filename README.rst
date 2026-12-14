@@ -318,6 +318,10 @@ missing credentials. A process without an interactive terminal must provide
 credentials or a valid refresh token. Older servers continue to use password
 login. If the user has reached the server's limit of refresh-token families,
 the client logs a warning and logs in without a refresh token.
+That fallback needs credentials at hand: it reuses a supplied password, or
+prompts for one when the process has a terminal, and without either that login
+fails, so a process that holds only a refresh token cannot fall back this way
+and should store its token.
 
 To reuse a token across runs, an application can use `keyring
 <https://keyring.readthedocs.io/en/latest/>`_ and a configured system keyring.
