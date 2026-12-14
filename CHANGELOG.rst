@@ -11,10 +11,10 @@ Changes to the S2 integration are listed in the `S2 CEM changelog <https://githu
 which each release that changed it links to.
 Add your entry under **Unreleased** when you open a pull request.
 
-v0.11.0 | Unreleased
+v0.11.0 | 2026-12-14
 ====================
 
-`All changes since v0.10.0 <https://github.com/FlexMeasures/flexmeasures-client/compare/v0.10.0...main>`__.
+`All changes since v0.10.0 <https://github.com/FlexMeasures/flexmeasures-client/compare/v0.10.0...v0.11.0>`__.
 
 Added
 -----
@@ -39,6 +39,7 @@ Fixed
 
 * ``create_storage_flex_context`` sends prices as ``consumption-price`` and ``production-price``, instead of the deprecated ``consumption-price-sensor`` and ``production-price-sensor`` fields. With those, FlexMeasures kept SoC minima as hard constraints, so a schedule failed as infeasible whenever they could not be met; and every schedule failed when the asset's own flex-context set ``consumption-price`` or ``production-price``. The new fields need FlexMeasures v0.23.0 or up [`#298 <https://github.com/FlexMeasures/flexmeasures-client/pull/298>`__]
 * ``ensure_minimum_server_version`` compares release generations, as ``server_version_at_least`` does, so a release candidate such as ``1.2.0rc1`` or a development build meets a minimum of ``1.2.0`` instead of being refused as too old [`#299 <https://github.com/FlexMeasures/flexmeasures-client/pull/299>`__]
+* Upgrade dependencies for security [`#301 <https://github.com/FlexMeasures/flexmeasures-client/pull/301>`__]
 
 v0.10.0 | 2026-11-23
 ====================
