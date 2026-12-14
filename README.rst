@@ -359,6 +359,8 @@ and the new token remains on ``client.refresh_token`` for recovery: the client
 goes on using it. If it raises on ``None``, the client logs an error and goes on
 to log in. Select a secure keyring backend appropriate to your environment.
 
+A stored refresh token is as good as the password for that account: whoever can read the keyring entry can use the account, so it belongs in the system keyring, not in a file or a shared script.
+
 Set ``use_refresh_tokens=False`` when constructing the client to disable refresh
 tokens and use password authentication. The client itself keeps credentials in
 memory and does not write them to disk. Protect refresh tokens, use TLS, and do
