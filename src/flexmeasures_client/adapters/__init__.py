@@ -26,6 +26,7 @@ from flexmeasures_client.adapters.discovery import (
     available,
     load,
 )
+from flexmeasures_client.adapters.forecasting import DeviceForecastPolicy
 from flexmeasures_client.adapters.host import (
     ADAPTER_ATTRIBUTE,
     DEFAULT_ASSET_TYPES,
@@ -41,6 +42,7 @@ __all__ = [
     "AdapterNotFoundError",
     "Control",
     "CONTROLS",
+    "DeviceForecastPolicy",
     "DeviceHandle",
     "DeviceInfo",
     "Hold",

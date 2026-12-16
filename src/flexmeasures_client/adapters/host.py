@@ -7,6 +7,7 @@ Each device gets its own asset, found again by the adapter's name and the device
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from logging import Logger, getLogger
@@ -113,6 +114,7 @@ class AdapterHost:
     :param site_production_capacity_sensor_id: The sensor holding the site's grid limit on production (feed-in) in the flex-context (its ``site-production-capacity``), if any.
     :param site_power_capacity_sensor_id: The sensor holding the site's symmetric grid limit in the flex-context (its ``site-power-capacity``), if any.
     :param site_limit_horizon:      How long a grid limit set without an end lasts on that sensor.
+    :param measurement_history:     How long each device's measurements are kept in memory (see :meth:`measurements`), for the forecasts the control loop makes of devices it does not schedule.
     :param now:                     The clock, for belief times; UTC wall time by default.
     :param logger:                  Where to log to.
     """
@@ -133,6 +135,7 @@ class AdapterHost:
         site_production_capacity_sensor_id: int | None = None,
         site_power_capacity_sensor_id: int | None = None,
         site_limit_horizon: timedelta = timedelta(days=7),
+        measurement_history: timedelta = timedelta(hours=1),
         now: Callable[[], datetime] | None = None,
         logger: Logger | None = None,
     ):
@@ -157,6 +160,7 @@ class AdapterHost:
         self.site_production_capacity_sensor_id = site_production_capacity_sensor_id
         self.site_power_capacity_sensor_id = site_power_capacity_sensor_id
         self.site_limit_horizon = site_limit_horizon
+        self.measurement_history = measurement_history
         self._now = now or (lambda: datetime.now(timezone.utc))
         self.logger = logger or _LOGGER
         self._adapter: Adapter | None = None
@@ -166,6 +170,12 @@ class AdapterHost:
         self.last_meter: tuple[datetime, Quantity] | None = None
         #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
+        #: Per device key, its measurements over the last ``measurement_history``, as ``(when, watts)``, in the order they arrived (see :meth:`measurements`).
+        self._history: dict[str, deque[tuple[datetime, float]]] = {}
+        #: Per device key, until when the latest forecast the device sent of its own reaches (see :meth:`post_forecast`).
+        self.own_forecast_until: dict[str, datetime] = {}
+        #: The resolution of each forecast sensor, as found on registering, to resample forecasts to (see :meth:`forecast_resolution`).
+        self._forecast_resolutions: dict[int, timedelta] = {}
         #: The holds devices report, per device key: the power range a device keeps itself in against what it is asked, until a time (see :meth:`report_hold`).
         self.holds: dict[str, Hold] = {}
         #: The latest grid limit set, as ``(power, start, end)``, in any direction.
@@ -294,6 +304,8 @@ class AdapterHost:
         self._require_device(key)
         del self._devices[key]
         self.holds.pop(key, None)
+        self._history.pop(key, None)
+        self.own_forecast_until.pop(key, None)
 
     def _wanted_attributes(self, adapter_name: str, info: DeviceInfo) -> dict:
         return {
@@ -428,6 +440,11 @@ class AdapterHost:
                 by_name[role] = sensor["id"]
                 known_resolutions[sensor["id"]] = _iso_duration(resolutions[role])
             sensors[role] = by_name[role]
+        forecast = sensors["power forecast"]
+        if known_resolutions.get(forecast) is not None:
+            self._forecast_resolutions[forecast] = pd.Timedelta(
+                known_resolutions[forecast]
+            ).to_pytimedelta()
         measured = sensors["measured power"]
         if known_resolutions.get(measured) is not None:
             self._recorder.know_resolution(
@@ -454,9 +471,39 @@ class AdapterHost:
         previous = self.last_measurements.get(key)
         if previous is None or previous[0] <= when:
             self.last_measurements[key] = (when, power)
+        history = self._history.setdefault(key, deque())
+        history.append((when, watts))
+        latest = max(when, previous[0]) if previous is not None else when
+        while history and latest - history[0][0] > self.measurement_history:
+            history.popleft()
         await self._recorder.add(
             handle.sensors["measured power"], when, watts, now=self._now()
         )
+
+    def measurements(
+        self, key: str, since: datetime | None = None, unit: str | None = None
+    ) -> list[tuple[datetime, float]]:
+        """Return a device's measurements kept in memory (the last ``measurement_history``), as ``(when, power)``, from ``since`` on, in ``unit`` (the sensor unit by default).
+
+        They are what reached :meth:`post_measurement`, whether or not FlexMeasures recorded them; none are kept across a restart.
+
+        :raises KeyError: When no device by that key is registered.
+        """
+        self._require_device(key)
+        factor = to_unit("1 W", unit or self.sensor_unit, "unit")
+        return [
+            (when, watts * factor)
+            for when, watts in self._history.get(key, ())
+            if since is None or when >= since
+        ]
+
+    def forecast_resolution(self, key: str) -> timedelta:
+        """The resolution of a device's ``power forecast`` sensor, which its forecasts are resampled to: as found on registering, else the host's resolution.
+
+        :raises KeyError: When no device by that key is registered.
+        """
+        sensor = self._require_device(key).sensors["power forecast"]
+        return self._forecast_resolutions.get(sensor, self.resolution)
 
     def report_hold(self, key: str, hold: Hold | None) -> None:
         """Take what a device reports of keeping itself within a power range against what it is asked, until a time, or that it no longer does (None).
@@ -493,6 +540,7 @@ class AdapterHost:
         values: Sequence[Quantity],
         *,
         prior: datetime | None = None,
+        own: bool = True,
     ) -> int:
         """Record a device's own forecast of its power, believed at ``prior``, or now when not given.
 
@@ -501,8 +549,10 @@ class AdapterHost:
         A forecast within the same second as the device's previous one is believed a second after it, as FlexMeasures keeps belief times to the second.
 
         The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
-        It is resampled to the host's resolution, as the duration-weighted mean over each slot it covers completely;
+        It is resampled to the resolution of the device's forecast sensor (see :meth:`forecast_resolution`), as the duration-weighted mean over each slot it covers completely;
         slots it covers only partly are left out.
+        The end of a device's own forecast is kept in :attr:`own_forecast_until`, so that the control loop leaves the device with it (see :class:`~flexmeasures_client.adapters.forecasting.DeviceForecastPolicy`);
+        pass ``own=False`` for a forecast the CEM made for the device instead.
 
         :returns:           The number of slots recorded.
         :raises KeyError:   When no device by that key is registered.
@@ -530,7 +580,7 @@ class AdapterHost:
             edge = edge + duration
         if not segments:
             return 0
-        resolution = pd.Timedelta(self.resolution)
+        resolution = pd.Timedelta(self.forecast_resolution(key))
         first = pd.Timestamp(start).ceil(resolution)
         end = segments[-1][1]
         slot_values = []
@@ -573,6 +623,10 @@ class AdapterHost:
                 prior=believed,
             )
             self._forecast_priors[sensor] = believed
+        if own:
+            self.own_forecast_until[key] = (
+                first + resolution * len(slot_values)
+            ).to_pydatetime()
         return len(slot_values)
 
     async def observe_meter(self, when: datetime, power: Quantity) -> None:
