@@ -96,8 +96,8 @@ def test_the_guide_tells_the_cost_the_bars_show():
     assert float(above_plan.group(1)) == pytest.approx(
         numbers["cost_reaction"] - numbers["cost_planned"]
     )
-    # "A few cents" is only said of the saldering day, the bar that is that close.
-    assert "within a few cents of what it cost under saldering" in sentence
+    # "A few cents" is only said of the day under net metering, the bar that is that close.
+    assert "within a few cents of what it cost under net metering" in sentence
     assert abs(numbers["cost_reaction"] - numbers["cost_saldering_plain"]) < 0.1
 
 

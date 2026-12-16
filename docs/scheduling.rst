@@ -215,40 +215,21 @@ conversion server-side.  For older servers, the client converts between
 ``NotImplementedError``.
 
 
-Reacting to surprises with reaction rules
------------------------------------------
+Reaction rules: handling surprises between schedules
+----------------------------------------------------
 
-A schedule is optimal given a forecast of everything else behind the meter, and that forecast is wrong within minutes:
-a cloud passes, a kettle boils, a car leaves early.
-A new schedule takes tens of seconds and counts against the server's trigger limit, so a controller cannot ask for one at every surprise.
-Yet a surprise left alone costs money once exported energy earns less than imported energy costs (in the Netherlands from 2027, when net metering ends),
-and it can push a site or a group of devices over a capacity the plan kept to.
-Reaction rules let a controller react to such surprises locally, at meter speed, between two schedules.
+With reaction rules, a device can follow a surprise at the connection within seconds, such as a passing cloud or a kettle,
+without waiting for a new schedule, as far as that pays and the plan allows.
+FlexMeasures (v1.2.0 or later) serves them, per device and slot, as a reference and a response curve: the device's setpoint for each deviation from what the plan assumed.
+What the server serves, why, and how a controller applies the curves of several devices and groups,
+is explained in `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
+This section shows how to use them from this client, with :mod:`flexmeasures_client.reaction`.
 
-Whether reacting pays, and how far a device may go, depends on what only the scheduler knows:
-the prices and where they kink, the site's capacities and the price of breaching them, the plans of the other devices,
-and the room each device keeps for its own targets, such as a car's charge by its departure.
-So FlexMeasures serves, with every schedule, a rule per slot and device: the device's setpoint for each deviation from what the plan assumed.
-The controller evaluates the rule itself, with no new scheduling request,
-and asks for a new schedule only when the rules no longer cover what happens (see the gates below).
-
-Reaction rules are opt-in, per device, and need FlexMeasures v1.2.0 or later.
-They are experimental, on the server and in this client: their format and :mod:`flexmeasures_client.reaction` may still change in a minor release, without a deprecation period.
+Reaction rules are experimental, on the server and in this client: their format and :mod:`flexmeasures_client.reaction` may still change in a minor release, without a deprecation period.
 A schedule requested without them is served, and read by the client, exactly as before.
-
-Reaction rules carry the economic intent of the plan; they are not a protection function.
-They rest on forecasts, on a schedule that may be out of date, on the devices that opted in and their curves,
-and on the controller's own measurements, timing and communication.
-Keeping a connection, fuse or other physical limit within its rating remains the job of the installation's own protection,
-which should work independently of FlexMeasures and of these rules.
-A local load balancer, such as a charger's dynamic load balancing, holds a limit of its own by curtailing loads,
-usually set with a margin below the physical rating or at a contracted capacity: in effect a soft limit, enforced locally.
-Keep it in place; where its limit is also a site capacity in the flex-context, the plan avoids it, and the rules and the load balancer lean against the same limit.
-What the load balancer curtails shows to the rules as a deviation from the plan (or from the forecast, for a load FlexMeasures does not schedule),
-which lowers what the reacting devices are asked to absorb; so whichever of the two reacts first takes the rise.
-A site capacity in the flex-context is a limit the plan respects and the rules lean against, not one FlexMeasures physically enforces.
-The helpers in :mod:`flexmeasures_client.reaction` are provided as they are, without warranty (see the license);
-a controller that uses them keeps the installation's own protection and load balancing in place.
+They carry the economic intent of the plan and are not a protection function (see the FlexMeasures documentation):
+the helpers in :mod:`flexmeasures_client.reaction` are provided as they are, without warranty (see the license),
+and a controller that uses them keeps the installation's own protection and load balancing in place.
 
 Opt in with ``react: true`` on the flex-model of each device that is to react:
 
@@ -293,12 +274,8 @@ The client asks for FlexMeasures' default, consumption positive, so below consum
 and at the connection import is positive and export is negative.
 :func:`~flexmeasures_client.reaction.parse_reaction` reads the rules as consumption positive only: a schedule that states another ``sign-convention`` is refused with an ``InvalidReactionError`` rather than misread.
 
-Per slot, ``reference`` is the uncontrolled power the plan is balanced against: usually what the plan assumed for everything behind the meter that is not a device with ``react``:
-the forecast of the uncontrolled load and generation, plus the plans of the flexible devices without ``react``, so that deviating from such a plan counts as a deviation.
-``curve`` is the device's setpoint per deviation from that reference, as ``[deviation, setpoint]`` pairs with ascending deviations:
+Per slot, ``reference`` is the uncontrolled power the plan is balanced against, and ``curve`` the device's setpoint per deviation from it, as ``[deviation, setpoint]`` pairs with ascending deviations:
 linear between two points, flat beyond the first and last, and a repeated deviation is a jump between two operation modes (right at it, the side of zero deviation applies; at a jump at exactly zero deviation, the device keeps its plan).
-The server draws it so that the device moves only where moving pays, such as where the connection would otherwise cross a price kink or a site capacity,
-and it never runs through a hole between the device's operation modes.
 The power ranges the curve reaches, one per operation mode, are the device's band (``ReactionRule.band``), which the client takes from the curve,
 as it does whether the device reacts at all (``ReactionRule.reacts``), which a flat curve does not.
 A rule is made from a reference and a curve, as in ``ReactionRule(reference=..., curve=...)``, with the device's ``groups`` where it has any.
@@ -439,7 +416,7 @@ A bare number is refused, since its unit would only be implied.
 Several reacting devices
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The devices with reaction rules form the chain, in the order in which the flex-model lists them.
+The devices with reaction rules form the chain, in the order in which the flex-model lists them (see `applying the curves in series <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html#applying-the-curves-in-series>`_ in the FlexMeasures documentation).
 They react in series: instead of the whole deviation at the meter, each device is given a residual,
 which is that deviation, plus how far the devices outside the chain deviate from their plans,
 plus how far the devices before it in the chain deviate from theirs.
@@ -501,27 +478,21 @@ a refetch that fails or comes back without rules leaves the current schedule in 
 Groups of devices
 ~~~~~~~~~~~~~~~~~
 
-Some devices share a capacity of their own, below the site's:
-a battery and solar panels behind one hybrid inverter, or chargers on one feeder or sub-panel.
-FlexMeasures plans each such group within its capacity, but devices reacting to the same surprise could together push the group past it,
-even when the site as a whole has room.
-So a device's rule also says which groups it belongs to, and how far each group's flow may deviate from its plan,
-and the controller keeps every group within that while it moves its devices along their curves.
-
-The rule lists them under ``groups``:
-each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow)
-and its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited).
-A group whose limit is breach-priced also has a ``curve``, as ``[deviation, group deviation]`` pairs: how far the group's flow pays to deviate from its reference per deviation of the uncontrolled power,
-so the group may go past its range where breaching its limit pays, but never past its hard capacity.
+Some devices share a capacity of their own, below the site's, such as a battery and solar panels behind one hybrid inverter.
+A device's rule then also says which groups it belongs to, and how far each group's flow may deviate from its plan,
+and the controller keeps every group within that while it moves its devices along their curves (see `groups of devices <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html#groups-of-devices>`_ in the FlexMeasures documentation).
+The client reads them from the rule's ``groups``, as :class:`flexmeasures_client.reaction.GroupLimit`:
+each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow),
+its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited) and, for a group whose limit is breach-priced, its ``curve``.
 :func:`flexmeasures_client.reaction.group_bounds` gives the setpoints that keep each of the device's groups within its range, given what the other members do;
 for a group with a curve, that range is widened as far as the curve goes at the deviation (:meth:`flexmeasures_client.reaction.GroupLimit.room`),
 and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
 The groups are experimental on the server: their design may still change.
 
-A day after saldering
-~~~~~~~~~~~~~~~~~~~~~
+A day after net metering ends
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Until the end of 2026, Dutch households net exported energy against imported energy (*saldering*),
+Until the end of 2026, Dutch households net exported energy against imported energy (net metering),
 so a kilowatt-hour is worth the same whichever way it crosses the meter and a schedule that is a little off costs nothing.
 From 2027 an exported kilowatt-hour earns the feed-in price, far below the import price and negative in some hours.
 A schedule is then only as good as the forecast it was built on, and a household's forecast is wrong within minutes.
@@ -533,36 +504,37 @@ The rules are evaluated with ``flexmeasures_client.reaction.react``.
 It needs matplotlib for the pictures (``uv sync --group examples``); the numbers print without it.
 
 .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-day.png
-    :alt: Three panels over one day: the house against its forecast, the net power at the connection with a plain schedule and with reaction rules, and the charger's plan and setpoint.
+    :alt: Four rows over one day: the house against its forecast, the net power at the connection with a plain schedule and with reaction rules, the charger's plan and setpoint, and the charger's curve at three moments.
     :width: 100%
 
 Following the plan blindly, the charger keeps charging at the planned rate through the cloud, so the house imports,
 and keeps the planned rate through the sunny spell, so the surplus is exported at a negative price;
 in the evening it discharges as planned while the oven pushes the house into the peak price.
 With reaction rules the charger charges less during the cloud, more during the sunny spell and discharges harder during the oven,
-within its band, and the connection stays where the plan put it.
+along its curve, and the connection stays where the plan put it.
+The bottom row shows the curve served for each of these three moments, and where the charger is on it.
 
 .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-cost.png
-    :alt: Four bars with the cost of the same day: under saldering, the plan as expected, a plain schedule after saldering, and reaction rules after saldering.
+    :alt: Four bars with the cost of the same day: under net metering, the plan as expected, a plain schedule after net metering, and reaction rules after net metering.
     :width: 100%
 
-The plain schedule costs about a euro more on this day than the planner expected; reaction rules save 0.87 EUR of that and bring the day back to within a few cents of what it cost under saldering,
+The plain schedule costs about a euro more on this day than the planner expected; reaction rules save 0.87 EUR of that and bring the day back to within a few cents of what it cost under net metering,
 though still 0.40 EUR above what the planner expected.
 
-A band exit, second by second
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Past the curve's end, second by second
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A rule can only absorb as far as its curve reaches. When more is left over for long enough, the controller asks for a new plan,
 and ``examples/reaction_rules_retrigger.py`` shows how, at the meter's sampling rate.
 The car must keep energy for the morning, so it can discharge only 1.5 kW more than planned.
-First the kettle adds 3 kW for two minutes: the rule pins the charger to its band edge at once and 1.5 kW are left over,
+First the kettle adds 3 kW for two minutes: the rule takes the charger to the end of its curve at once and 1.5 kW are left over,
 but two minutes of that is 50 Wh, a few cents, and not worth a scheduling run, so nothing fires.
 Then the oven adds 4.5 kW and stays: 3 kW are left over, and after the gate's dwell and 100 Wh past the band one retrigger fires with fresh meter data.
 Nothing else fires while the request is in flight, even when the oven's element cycles off for a moment,
-and the new plan arrives half a minute later with a wider band and a plan that closes the residual.
+and the new plan arrives half a minute later with a curve that reaches further and a plan that closes the residual.
 
 .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-retrigger.png
-    :alt: Four panels over seven minutes: the surprise with a kettle and an oven, the charger pinned to its band edge until a new plan widens the band, the residual, and the energy past the band with the threshold at which the retrigger fires.
+    :alt: Five panels: over seven minutes, the surprise with a kettle and an oven, the charger held at the end of its curve until a new plan comes with a curve that reaches further, the residual, and the energy past the curve's end with the threshold at which the retrigger fires; and the installed and the new curve.
     :width: 100%
 
 The gate is :class:`flexmeasures_client.reaction.ExitGate`, a stateful piece next to the pure functions:

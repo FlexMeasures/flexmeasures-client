@@ -305,21 +305,90 @@ def _shade_negative_price(ax, hour: list[float]) -> None:
         )
 
 
+# The moments whose curve the fourth row draws: the cloud, the sunny spell and the oven.
+CURVE_MOMENTS = (10.75, 13.5, 18.25)
+_CURVE_LABELS = (
+    ("A", "the cloud", (2.0, 2.4), "left"),
+    ("B", "the sunny spell", (2.5, 1.6), "left"),
+    ("C", "the oven", (-2.0, -2.2), "right"),
+)
+
+
+def plot_curve_at(
+    ax,
+    day: Day,
+    hour: float,
+    title: str,
+    offset: tuple[float, float],
+    ha: str,
+    ylabel: bool,
+) -> None:
+    """Draw the curve served for the slot at ``hour``: the setpoint per deviation, the plan at zero deviation, and the deviation the charger met."""
+    slot = int(round(hour / SLOT_HOURS))
+    rule = day.rules[slot]
+    deviation = day.actual[slot] - day.forecast[slot]
+    setpoint = day.reaction_charger[slot]
+    ax.set_facecolor(SURFACE)
+    ax.set_title(title, loc="left", fontsize=10, color="#0b0b0b", pad=6)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#d6d6d2")
+    ax.tick_params(colors=NEUTRAL, labelsize=8)
+    lo, hi = -9.0, 9.0
+    for low, high in (BAND[0], BAND[2]):
+        ax.axhspan(low, high, color=BAND_FILL, alpha=0.10, lw=0, zorder=0)
+    ax.axhline(0, color="#d6d6d2", linewidth=1, zorder=0)
+    ax.axvline(0, color="#d6d6d2", linewidth=1, zorder=0)
+    # The curve as served: linear between its points, flat beyond its ends, a repeated deviation a jump.
+    xs = [lo] + [d for d, _ in rule.curve] + [hi]
+    ys = [rule.curve[0][1]] + [s for _, s in rule.curve] + [rule.curve[-1][1]]
+    ax.plot(xs, ys, color=REACTION, linewidth=1.8, label="curve")
+    p = day.plan[slot]
+    ax.scatter([0], [p], s=28, color=NEUTRAL, zorder=3, label="plan p")
+    ax.scatter(
+        [deviation],
+        [setpoint],
+        s=34,
+        facecolor=SURFACE,
+        edgecolor=REACTION,
+        linewidth=1.6,
+        zorder=4,
+        label="setpoint",
+    )
+    ax.annotate(
+        f"{deviation:+.1f} kW: {setpoint:.1f} kW",
+        xy=(deviation, setpoint),
+        xytext=(deviation + offset[0], setpoint + offset[1]),
+        ha=ha,
+        fontsize=8,
+        color="#0b0b0b",
+        arrowprops={"arrowstyle": "-", "color": NEUTRAL, "lw": 0.8},
+    )
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(-CAPACITY_KW - 0.6, CAPACITY_KW + 0.6)
+    ax.set_xlabel("deviation, kW, import positive", color=NEUTRAL, fontsize=8.5)
+    if ylabel:
+        ax.set_ylabel("setpoint, kW, charging positive", color=NEUTRAL, fontsize=8.5)
+
+
 def plot_day(day: Day, path: Path) -> None:
-    """Three panels: the house against its forecast, the connection, and the charger."""
+    """Four rows: the house against its forecast, the connection, the charger, and the charger's curve at three moments."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, (ax_house, ax_meter, ax_charger) = plt.subplots(
-        3,
-        1,
-        figsize=(11, 9.5),
-        sharex=True,
-        facecolor=SURFACE,
-        gridspec_kw={"hspace": 0.5},
+    fig = plt.figure(figsize=(11, 12.8), facecolor=SURFACE)
+    grid = fig.add_gridspec(
+        4, 3, hspace=0.62, wspace=0.28, height_ratios=[1, 1, 1, 1.05]
     )
+    ax_house = fig.add_subplot(grid[0, :])
+    ax_meter = fig.add_subplot(grid[1, :], sharex=ax_house)
+    ax_charger = fig.add_subplot(grid[2, :], sharex=ax_house)
+    curve_axes = [fig.add_subplot(grid[3, column]) for column in range(3)]
+    for ax in (ax_house, ax_meter):
+        ax.tick_params(labelbottom=False)
 
     # Panel 1: the uncontrolled part of the house, forecast against actual.
     _style(
@@ -414,7 +483,7 @@ def plot_day(day: Day, path: Path) -> None:
     ax_charger.text(
         0.15,
         CAPACITY_KW - 0.3,
-        "band: the charger's own limits",
+        "the charger's operation modes",
         color="#8a5d00",
         fontsize=8.5,
         va="top",
@@ -448,17 +517,41 @@ def plot_day(day: Day, path: Path) -> None:
     ax_charger.text(
         0.15,
         -CAPACITY_KW - 0.45,
-        "react = 1 in these slots",
+        "the curve moves in these slots",
         color=REACTION,
         fontsize=8.5,
         va="bottom",
     )
-    ax_charger.set_ylim(-CAPACITY_KW - 1.2, CAPACITY_KW + 0.4)
-    ax_charger.legend(loc="upper right", frameon=False, fontsize=9)
+    ax_charger.set_ylim(-CAPACITY_KW - 1.2, CAPACITY_KW + 1.4)
+    ax_charger.legend(
+        loc="lower right", bbox_to_anchor=(1.0, 1.04), ncol=2, frameon=False, fontsize=9
+    )
     ax_charger.set_xlabel("time of day", color=NEUTRAL, fontsize=9)
+    for hour, (label, _, _, _) in zip(CURVE_MOMENTS, _CURVE_LABELS):
+        ax_charger.axvline(
+            hour, color=NEUTRAL, linewidth=0.8, linestyle=(0, (2, 2)), zorder=1
+        )
+        ax_charger.text(
+            hour,
+            CAPACITY_KW + 0.3,
+            label,
+            color=NEUTRAL,
+            fontsize=8,
+            ha="center",
+            va="bottom",
+        )
+
+    # Row 4: the curve served for the slot of each moment, and where the charger is on it.
+    for column, (ax, hour, (label, title, offset, ha)) in enumerate(
+        zip(curve_axes, CURVE_MOMENTS, _CURVE_LABELS)
+    ):
+        plot_curve_at(
+            ax, day, hour, f"{label}: {title}", offset, ha, ylabel=column == 0
+        )
+    curve_axes[0].legend(loc="lower left", frameon=False, fontsize=8)
 
     fig.suptitle(
-        "One day after saldering: a plain schedule follows its plan, reaction rules follow the house",
+        "One day after net metering ends: a plain schedule follows its plan, reaction rules follow the house",
         x=0.02,
         ha="left",
         fontsize=13,
@@ -476,10 +569,10 @@ def plot_cost(numbers: dict[str, float], path: Path) -> None:
     import matplotlib.pyplot as plt
 
     labels = [
-        "Under saldering, plain schedule",
-        "After saldering, the plan as expected",
-        "After saldering, plain schedule",
-        "After saldering, reaction rules",
+        "Under net metering, plain schedule",
+        "After net metering, the plan as expected",
+        "After net metering, plain schedule",
+        "After net metering, reaction rules",
     ]
     values = [
         numbers["cost_saldering_plain"],

@@ -251,8 +251,9 @@ Alternatively, use a single-device flex-model (no list) and move the device's po
         },
     )
 
-A FlexMeasures server that computes reaction rules serves them with the schedule, as a ``reaction`` array with one rule per slot.
-``flexmeasures_client.reaction`` parses the rules and evaluates them with a pure ``react`` function, see `the scheduling guide <https://flexmeasures-client.readthedocs.io/en/latest/scheduling.html>`_ and `this example script <examples/reaction_rules.py>`_.
+A FlexMeasures server (v1.2.0 or later) serves reaction rules with the schedule of each device that opts in with ``react``, as a ``reaction`` array with one rule per slot:
+a reference and a response curve, see `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
+``flexmeasures_client.reaction`` parses the rules and evaluates them with a pure ``react`` function, see `the scheduling guide <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/scheduling.rst>`_ and `this example script <examples/reaction_rules.py>`_.
 
 The trigger and get schedule function can also be separated to trigger the schedule first and later retrieve the schedule using the ``schedule_uuid``.
 
