@@ -20,6 +20,7 @@ from flexmeasures_client.adapters.base import (
     Adapter,
     DeviceHandle,
     DeviceInfo,
+    Hold,
     Limit,
     SafeLimit,
     SiteLimitDirection,
@@ -165,6 +166,8 @@ class AdapterHost:
         self.last_meter: tuple[datetime, Quantity] | None = None
         #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
+        #: The holds devices report, per device key: the power range a device keeps itself in against what it is asked, until a time (see :meth:`report_hold`).
+        self.holds: dict[str, Hold] = {}
         #: The latest grid limit set, as ``(power, start, end)``, in any direction.
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
         #: The latest grid limit set per direction, as ``(power, start, end)``; the limit in force at a moment is the control loop's
@@ -290,6 +293,7 @@ class AdapterHost:
         """
         self._require_device(key)
         del self._devices[key]
+        self.holds.pop(key, None)
 
     def _wanted_attributes(self, adapter_name: str, info: DeviceInfo) -> dict:
         return {
@@ -453,6 +457,29 @@ class AdapterHost:
         await self._recorder.add(
             handle.sensors["measured power"], when, watts, now=self._now()
         )
+
+    def report_hold(self, key: str, hold: Hold | None) -> None:
+        """Take what a device reports of keeping itself within a power range against what it is asked, until a time, or that it no longer does (None).
+
+        It is kept in :attr:`holds`, for the control loop, which counts the device at what it runs within its hold while the hold lasts.
+        Each start and end of a hold is logged once.
+        """
+        if hold is not None and not isinstance(hold, Hold):
+            raise TypeError(f"Expected a Hold or None, but got {hold!r}.")
+        previous = self.holds.get(key)
+        if hold is None:
+            if previous is not None:
+                del self.holds[key]
+                self.logger.info(
+                    f"Device {key!r} no longer holds itself at {previous.lower} to {previous.upper}."
+                )
+            return
+        self.holds[key] = hold
+        if previous is None or previous.bounds("W") != hold.bounds("W"):
+            self.logger.info(
+                f"Device {key!r} holds itself at {hold.lower} to {hold.upper} until {hold.until.isoformat()}"
+                + (f": {hold.reason}." if hold.reason else ".")
+            )
 
     async def settle_recordings(self) -> None:
         """Wait for the measured power being recorded in the background, including retries, to reach FlexMeasures or be given up on."""
@@ -626,6 +653,34 @@ class AdapterHost:
         finally:
             for listener in list(self._site_limit_listeners):
                 await listener(power, start, end, direction)
+
+    async def set_connection_capacity(
+        self, site_asset_id: int, power: Quantity
+    ) -> None:
+        """Record a lasting, physical change of the site's connection, such as the grid operator upsizing it, as the new ``site-power-capacity`` in the site's stored flex-context.
+
+        Only that field changes (read, then written back), so FlexMeasures records the change in the site's audit log and later schedules plan with it.
+        A dynamic limit from the grid operator, also a temporary one on both sides, is a consumption or production limit instead (see :meth:`set_site_limit`).
+        The control loop hears of the change at once, as of any grid limit.
+
+        :raises ValueError: For a negative power, or where the site's power capacity comes from a sensor, which is then where a change belongs.
+        """
+        if to_unit(power, self.sensor_unit, "power") < 0:
+            raise ValueError(
+                f"A connection capacity is a positive power, but got {power!r}."
+            )
+        site = await self.client.get_asset(site_asset_id, parse_json_fields=True)
+        context = dict(site.get("flex_context") or {})
+        current = context.get("site-power-capacity")
+        if isinstance(current, dict) and "sensor" in current:
+            raise ValueError(
+                f"The site's power capacity comes from sensor {current['sensor']}; record a change of the connection on that sensor instead."
+            )
+        context["site-power-capacity"] = str(power)
+        await self.client.update_asset(
+            site_asset_id, updates={"flex_context": context}, parse_json_fields=True
+        )
+        await self.set_site_limit(power, self._now(), direction="both")
 
     async def record_site_limit(self) -> bool:
         """Post the grid limits set to their flex-context sensors, in the order they were set, unless recorded already; returns whether any was posted now.

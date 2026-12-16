@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Limit
+from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Hold, Limit
 
 T0 = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
 EV = DeviceInfo(
@@ -67,6 +67,10 @@ class StubClient:
         )
         self.assets[asset["id"]] = asset
         return asset
+
+    async def get_asset(self, asset_id, parse_json_fields=None):
+        self.calls.append("get_asset")
+        return dict(self.assets[asset_id])
 
     async def update_asset(self, asset_id, updates, parse_json_fields=None):
         self.calls.append("update_asset")
@@ -420,6 +424,50 @@ async def test_a_curtailment_window_does_not_lose_the_standing_limit_on_its_sens
     assert all(later > earlier for earlier, later in zip(priors, priors[1:]))
 
 
+@pytest.mark.asyncio
+async def test_a_physical_change_of_the_connection_updates_the_stored_flex_context_and_applies_at_once():
+    """A lasting change of the connection itself (the grid operator upsizing it, say) becomes the new ``site-power-capacity`` in the site's stored flex-context,
+    leaving its other fields as they were, so that FlexMeasures records the change in the site's audit log and later schedules plan with it;
+    the control loop hears of it at once, as of any grid limit.
+    """
+    client = StubClient()
+    client.assets[4] = {
+        "id": 4,
+        "flex_context": {
+            "site-power-capacity": "17 kW",
+            "site-consumption-capacity": {"sensor": 9},
+        },
+    }
+    host = AdapterHost(client, now=lambda: T0)  # type: ignore[arg-type]
+    heard = []
+
+    async def on_limit(power, start, end, direction):
+        heard.append((power, direction))
+
+    host.on_site_limit(on_limit)
+    await host.set_connection_capacity(4, "25 kW")
+    assert client.assets[4]["flex_context"] == {
+        "site-power-capacity": "25 kW",
+        "site-consumption-capacity": {"sensor": 9},
+    }
+    assert heard == [("25 kW", "both")]
+    assert host.site_limits["both"][0] == "25 kW"
+
+
+@pytest.mark.asyncio
+async def test_a_connection_capacity_held_on_a_sensor_is_not_overwritten():
+    """Where the site's power capacity comes from a sensor, that sensor is where a change belongs, so the flex-context is left alone."""
+    client = StubClient()
+    client.assets[4] = {
+        "id": 4,
+        "flex_context": {"site-power-capacity": {"sensor": 11}},
+    }
+    host = AdapterHost(client, now=lambda: T0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="sensor 11"):
+        await host.set_connection_capacity(4, "25 kW")
+    assert client.assets[4]["flex_context"] == {"site-power-capacity": {"sensor": 11}}
+
+
 class RejectingClient(StubClient):
     """A client whose server refuses posts of a given duration, as FlexMeasures refuses a value whose duration does not fit the sensor's resolution."""
 
@@ -484,6 +532,31 @@ async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     # Recording happens per slot in the background, so taking the sample does not wait for FlexMeasures.
     await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
     assert host.last_measurements["ev-1"] == (T0 + timedelta(seconds=5), "4 kW")
+
+
+def test_a_reported_hold_is_kept_logged_once_and_cleared(client, caplog):
+    host = AdapterHost(client)  # type: ignore[arg-type]
+    hold = Hold("600 W", "1.5 kW", T0 + timedelta(minutes=5), "minimum on time")
+    with caplog.at_level("INFO"):
+        host.report_hold("pump-1", hold)
+        host.report_hold("pump-1", hold)
+    assert host.holds == {"pump-1": hold}
+    assert sum("holds itself" in r.message for r in caplog.records) == 1
+    with caplog.at_level("INFO"):
+        host.report_hold("pump-1", None)
+        host.report_hold("pump-1", None)
+    assert host.holds == {}
+    assert sum("no longer holds itself" in r.message for r in caplog.records) == 1
+    with pytest.raises(TypeError):
+        host.report_hold("pump-1", ("600 W", "1.5 kW"))  # type: ignore[arg-type]
+
+
+def test_a_hold_runs_from_lower_to_upper_until_an_aware_time():
+    with pytest.raises(ValueError):
+        Hold("1.5 kW", "600 W", T0)
+    with pytest.raises(ValueError):
+        Hold("0 W", "600 W", T0.replace(tzinfo=None))
+    assert Hold("600 W", "1.5 kW", T0).bounds("kW") == (0.6, 1.5)
 
 
 @pytest.mark.asyncio
