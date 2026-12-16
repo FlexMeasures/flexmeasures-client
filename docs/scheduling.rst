@@ -222,7 +222,7 @@ With reaction rules, a device can follow a surprise at the connection within sec
 without waiting for a new schedule, as far as that pays and the plan allows.
 FlexMeasures (v1.2.0 or later) serves them, per device and slot, as a reference and a response curve: the device's setpoint for each deviation from what the plan assumed.
 What the server serves, why, and how a controller applies the curves of several devices and groups,
-is explained in `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
+is explained in `reaction rules <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
 This section shows how to use them from this client, with :mod:`flexmeasures_client.reaction`.
 
 Reaction rules are experimental, on the server and in this client: their format and :mod:`flexmeasures_client.reaction` may still change in a minor release, without a deprecation period.
