@@ -37,7 +37,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/FlexMeasures/flexmeasures-client"
-Documentation = "https://flexmeasures-client.readthedocs.io/"
+Documentation = "https://github.com/FlexMeasures/flexmeasures-client/tree/main/docs"
 "Source code" = "https://github.com/FlexMeasures/flexmeasures-client"
 
 [project.optional-dependencies]
