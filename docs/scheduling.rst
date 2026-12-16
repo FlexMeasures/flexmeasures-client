@@ -222,7 +222,7 @@ A schedule can come with reflexes: reaction rules, which let a device respond wi
 as far as responding pays and the plan allows, without waiting for a new schedule.
 FlexMeasures (v1.2.0 or later) serves them, per device and slot, as a reference and a response curve: the device's setpoint for each deviation from what the plan assumed.
 What the server serves, why, and how a controller applies the curves of several devices and groups,
-is explained in `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/features/reacting.html>`_ in the FlexMeasures documentation.
+is explained in `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
 This section shows how to use them from this client, with :mod:`flexmeasures_client.reaction`.
 
 Reaction rules are experimental, on the server and in this client: their format and :mod:`flexmeasures_client.reaction` may still change in a minor release, without a deprecation period.
@@ -416,7 +416,7 @@ A bare number is refused, since its unit would only be implied.
 Several reacting devices
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The devices with reaction rules form the chain, in the order in which the flex-model lists them (see `applying the curves in series <https://flexmeasures.readthedocs.io/en/latest/features/reacting.html#applying-the-curves-in-series>`_ in the FlexMeasures documentation).
+The devices with reaction rules form the chain, in the order in which the flex-model lists them (see `applying the curves in series <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html#applying-the-curves-in-series>`_ in the FlexMeasures documentation).
 They react in series: instead of the whole deviation at the meter, each device is given a residual,
 which is that deviation, plus how far the devices outside the chain deviate from their plans,
 plus how far the devices before it in the chain deviate from theirs.
@@ -480,7 +480,7 @@ Groups of devices
 
 Some devices share a capacity of their own, below the site's, such as a battery and solar panels behind one hybrid inverter.
 A device's rule then also says which groups it belongs to, and how far each group's flow may deviate from its plan,
-and the controller keeps every group within that while it moves its devices along their curves (see `groups of devices <https://flexmeasures.readthedocs.io/en/latest/features/reacting.html#groups-of-devices>`_ in the FlexMeasures documentation).
+and the controller keeps every group within that while it moves its devices along their curves (see `groups of devices <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html#groups-of-devices>`_ in the FlexMeasures documentation).
 The client reads them from the rule's ``groups``, as :class:`flexmeasures_client.reaction.GroupLimit`:
 each with its ``group`` (as referenced in the flex-model), its ``members`` (sensor references), its ``reference`` (the group's planned flow),
 its ``range`` (how far that flow may deviate from it, a ``null`` side being unlimited) and, for a group whose limit is breach-priced, its ``curve``.
