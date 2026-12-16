@@ -682,6 +682,21 @@ class AdapterHost:
         )
         await self.set_site_limit(power, self._now(), direction="both")
 
+    async def _limit_resolution(self, sensor_id: int) -> timedelta:
+        """The resolution of a grid limit's sensor, fetched once (zero for an instantaneous sensor, or one that states none)."""
+        cache = self.__dict__.setdefault("_limit_resolutions", {})
+        if sensor_id not in cache:
+            sensor = await self.client.get_sensor(sensor_id, parse_json_fields=True)
+            resolution = (
+                sensor.get("event_resolution") if isinstance(sensor, dict) else None
+            )
+            cache[sensor_id] = (
+                pd.Timedelta(resolution).to_pytimedelta()
+                if resolution
+                else timedelta(0)
+            )
+        return cache[sensor_id]
+
     async def record_site_limit(self) -> bool:
         """Post the grid limits set to their flex-context sensors, in the order they were set, unless recorded already; returns whether any was posted now.
 
@@ -704,11 +719,19 @@ class AdapterHost:
             last = self._limit_priors.get(sensor_id)
             if last is not None and prior < last + timedelta(seconds=1):
                 prior = last + timedelta(seconds=1)
+            # A sensor of slots (15-minute values, say) holds a limit over every slot it touches, from its start rounded down to its end rounded up:
+            # a plan per slot cannot keep to part of one, and one value from a moment within a slot would be stored for that slot only.
+            # Locally the limit still applies from its own start to its own end.
+            step = await self._limit_resolution(sensor_id)
+            posted_start, posted_end = start, end
+            if step > timedelta(0):
+                posted_start = pd.Timestamp(start).floor(step).to_pydatetime()
+                posted_end = pd.Timestamp(end).ceil(step).to_pydatetime()
             try:
                 await self.client.post_sensor_data(
                     sensor_id,
-                    start=start,
-                    duration=end - start,
+                    start=posted_start,
+                    duration=posted_end - posted_start,
                     values=[to_unit(power, self.sensor_unit, "power")],
                     unit=self.sensor_unit,
                     prior=prior,

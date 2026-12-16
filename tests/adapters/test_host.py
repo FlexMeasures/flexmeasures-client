@@ -468,6 +468,24 @@ async def test_a_connection_capacity_held_on_a_sensor_is_not_overwritten():
     assert client.assets[4]["flex_context"] == {"site-power-capacity": {"sensor": 11}}
 
 
+@pytest.mark.asyncio
+async def test_a_grid_limit_is_recorded_over_every_slot_of_its_sensor_it_touches():
+    """A limit from 12:22:52 to 12:37:52 on a sensor of 15-minute values is recorded from 12:15 to 12:45, the two quarter-hours it touches,
+    rather than as one value from 12:22:52, which FlexMeasures would store as the quarter-hour 12:15–12:30 only, so that the plan would ignore it after 12:30.
+    Locally it still applies from 12:22:52 to 12:37:52.
+    """
+    client = StubClient()
+    client.sensors[43] = {"id": 43, "event_resolution": "PT15M"}
+    start = datetime(2026, 12, 16, 12, 22, 52, tzinfo=timezone.utc)
+    end = start + timedelta(minutes=15)
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: start)  # type: ignore[arg-type]
+    await host.set_site_limit("3 kW", start, end)
+    (post,) = client.posts
+    assert post["start"] == datetime(2026, 12, 16, 12, 15, tzinfo=timezone.utc)
+    assert post["duration"] == timedelta(minutes=30)
+    assert host.site_limits["consumption"] == ("3 kW", start, end)
+
+
 class RejectingClient(StubClient):
     """A client whose server refuses posts of a given duration, as FlexMeasures refuses a value whose duration does not fit the sensor's resolution."""
 
