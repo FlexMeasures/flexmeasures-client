@@ -20,7 +20,6 @@ from flexmeasures_client.adapters.base import (
     Adapter,
     DeviceHandle,
     DeviceInfo,
-    Hold,
     Limit,
     SafeLimit,
     SiteLimitDirection,
@@ -166,8 +165,6 @@ class AdapterHost:
         self.last_meter: tuple[datetime, Quantity] | None = None
         #: The latest measured power per device key, as ``(when, power)``, kept even when posting it to FlexMeasures fails.
         self.last_measurements: dict[str, tuple[datetime, Quantity]] = {}
-        #: The holds devices report, per device key: the power range a device keeps itself in against what it is asked, until a time (see :meth:`report_hold`).
-        self.holds: dict[str, Hold] = {}
         #: The latest grid limit set, as ``(power, start, end)``, in any direction.
         self.site_limit: tuple[Quantity, datetime, datetime] | None = None
         #: The latest grid limit set per direction, as ``(power, start, end)``; the limit in force at a moment is the control loop's
@@ -293,7 +290,6 @@ class AdapterHost:
         """
         self._require_device(key)
         del self._devices[key]
-        self.holds.pop(key, None)
 
     def _wanted_attributes(self, adapter_name: str, info: DeviceInfo) -> dict:
         return {
@@ -457,29 +453,6 @@ class AdapterHost:
         await self._recorder.add(
             handle.sensors["measured power"], when, watts, now=self._now()
         )
-
-    def report_hold(self, key: str, hold: Hold | None) -> None:
-        """Take what a device reports of keeping itself within a power range against what it is asked, until a time, or that it no longer does (None).
-
-        It is kept in :attr:`holds`, for the control loop, which counts the device at what it runs within its hold while the hold lasts.
-        Each start and end of a hold is logged once.
-        """
-        if hold is not None and not isinstance(hold, Hold):
-            raise TypeError(f"Expected a Hold or None, but got {hold!r}.")
-        previous = self.holds.get(key)
-        if hold is None:
-            if previous is not None:
-                del self.holds[key]
-                self.logger.info(
-                    f"Device {key!r} no longer holds itself at {previous.lower} to {previous.upper}."
-                )
-            return
-        self.holds[key] = hold
-        if previous is None or previous.bounds("W") != hold.bounds("W"):
-            self.logger.info(
-                f"Device {key!r} holds itself at {hold.lower} to {hold.upper} until {hold.until.isoformat()}"
-                + (f": {hold.reason}." if hold.reason else ".")
-            )
 
     async def settle_recordings(self) -> None:
         """Wait for the measured power being recorded in the background, including retries, to reach FlexMeasures or be given up on."""
@@ -676,14 +649,24 @@ class AdapterHost:
             last = self._limit_priors.get(sensor_id)
             if last is not None and prior < last + timedelta(seconds=1):
                 prior = last + timedelta(seconds=1)
-            await self.client.post_sensor_data(
-                sensor_id,
-                start=start,
-                duration=end - start,
-                values=[to_unit(power, self.sensor_unit, "power")],
-                unit=self.sensor_unit,
-                prior=prior,
-            )
+            try:
+                await self.client.post_sensor_data(
+                    sensor_id,
+                    start=start,
+                    duration=end - start,
+                    values=[to_unit(power, self.sensor_unit, "power")],
+                    unit=self.sensor_unit,
+                    prior=prior,
+                )
+            except ValueError as exc:
+                # FlexMeasures refused it (such as a duration that does not fit the sensor's resolution): posting it again would be refused again,
+                # and it would block the limits after it, and every scheduling request, which records the limits first.
+                # It still applies locally, as the site's limit; only the schedule does not know it.
+                self.logger.warning(
+                    f"FlexMeasures refused the grid limit on {direction} of {power} from {start} to {end}, so schedules do not take it into account: {exc}"
+                )
+                self._unrecorded_limits.pop(0)
+                continue
             self._limit_priors[sensor_id] = prior
             self._unrecorded_limits.pop(0)
             posted = True

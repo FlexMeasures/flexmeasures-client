@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Hold, Limit
+from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Limit
 
 T0 = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
 EV = DeviceInfo(
@@ -420,6 +420,37 @@ async def test_a_curtailment_window_does_not_lose_the_standing_limit_on_its_sens
     assert all(later > earlier for earlier, later in zip(priors, priors[1:]))
 
 
+class RejectingClient(StubClient):
+    """A client whose server refuses posts of a given duration, as FlexMeasures refuses a value whose duration does not fit the sensor's resolution."""
+
+    def __init__(self, refused: timedelta):
+        super().__init__()
+        self.refused = refused
+
+    async def post_sensor_data(self, sensor_id, **kwargs):
+        if kwargs.get("duration") == self.refused:
+            raise ValueError(
+                "Request failed with status code 422: incompatible resolution"
+            )
+        return await super().post_sensor_data(sensor_id, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_grid_limit_the_server_refuses_does_not_block_the_limits_after_it():
+    """A limit FlexMeasures refuses (a 10-minute curtailment on a 15-minute sensor, say) is dropped with a warning rather than retried,
+    so the limits set after it still reach their sensor, and a scheduling request, which records the limits first, does not fail on it ever after.
+    The limit still applies locally: the host keeps it as the site's limit.
+    """
+    client = RejectingClient(refused=timedelta(minutes=10))
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    await host.set_site_limit("7 kW", T0, T0 + timedelta(minutes=10))
+    assert host.site_limits["consumption"] == ("7 kW", T0, T0 + timedelta(minutes=10))
+    assert not host.site_limit_unrecorded
+    await host.set_site_limit("12 kW", T0 + timedelta(minutes=10))
+    assert [post["values"] for post in client.posts] == [[12.0]]
+    assert not await host.record_site_limit()
+
+
 class SlowClient(StubClient):
     """A client whose posts take a moment, as over a network, so that two recordings can overlap."""
 
@@ -453,31 +484,6 @@ async def test_the_last_measurement_is_kept_even_when_posting_it_fails(client):
     # Recording happens per slot in the background, so taking the sample does not wait for FlexMeasures.
     await host.post_measurement("ev-1", T0 + timedelta(seconds=5), "4 kW")
     assert host.last_measurements["ev-1"] == (T0 + timedelta(seconds=5), "4 kW")
-
-
-def test_a_reported_hold_is_kept_logged_once_and_cleared(client, caplog):
-    host = AdapterHost(client)  # type: ignore[arg-type]
-    hold = Hold("600 W", "1.5 kW", T0 + timedelta(minutes=5), "minimum on time")
-    with caplog.at_level("INFO"):
-        host.report_hold("pump-1", hold)
-        host.report_hold("pump-1", hold)
-    assert host.holds == {"pump-1": hold}
-    assert sum("holds itself" in r.message for r in caplog.records) == 1
-    with caplog.at_level("INFO"):
-        host.report_hold("pump-1", None)
-        host.report_hold("pump-1", None)
-    assert host.holds == {}
-    assert sum("no longer holds itself" in r.message for r in caplog.records) == 1
-    with pytest.raises(TypeError):
-        host.report_hold("pump-1", ("600 W", "1.5 kW"))  # type: ignore[arg-type]
-
-
-def test_a_hold_runs_from_lower_to_upper_until_an_aware_time():
-    with pytest.raises(ValueError):
-        Hold("1.5 kW", "600 W", T0)
-    with pytest.raises(ValueError):
-        Hold("0 W", "600 W", T0.replace(tzinfo=None))
-    assert Hold("600 W", "1.5 kW", T0).bounds("kW") == (0.6, 1.5)
 
 
 @pytest.mark.asyncio
