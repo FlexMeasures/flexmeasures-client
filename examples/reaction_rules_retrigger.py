@@ -1,20 +1,19 @@
-"""A band exit, second by second: the rule acts, the gate waits, one retrigger fires.
+"""Past the curve's end, second by second: the rule acts, the gate waits, one retrigger fires.
 
-The companion of ``reaction_rules_saldering.py`` at the other timescale: seven minutes at the meter's
-sampling rate, around two surprises. A car that must keep energy for the morning has a narrow discharge
-band. First the kettle adds 3 kW for two minutes: the charger discharges to its band edge, 1.5 kW are
-left over, and that is too little energy to be worth a new plan, so nothing fires. Then the oven adds
-4.5 kW and stays: 3 kW are left over, the exit gate's dwell and energy thresholds are both met, and one
-retrigger fires:
+The companion of ``reaction_rules_saldering.py`` at the other timescale: seven minutes at the meter's sampling rate, around two surprises.
+A car that must keep energy for the morning gets a curve that discharges only 1.5 kW more than planned.
+First the kettle adds 3 kW for two minutes: the charger discharges to the curve's end, 1.5 kW are left over,
+and that is too little energy to be worth a new plan, so nothing fires.
+Then the oven adds 4.5 kW and stays: 3 kW are left over, the exit gate's dwell and energy thresholds are both met,
+and one retrigger fires:
 
 - the rule acts first, on every meter sample, and keeps acting while the gate waits;
-- the gate (``flexmeasures_client.reaction.ExitGate``) needs the residual outside the band for at
-  least the dwell, the charger's settle time plus one sample, and a minimum energy past the band,
-  so a kettle passes and an oven does not;
+- the gate (``flexmeasures_client.reaction.ExitGate``) needs the residual past the curve's end for at least the dwell,
+  the charger's settle time plus one sample, and a minimum energy past it, so a kettle passes and an oven does not;
 - then one retrigger fires, with fresh meter data posted, and nothing else fires while the request
   is in flight, even when the surprise wobbles because the oven's element cycles;
 - the new plan and its rules arrive half a minute later and replace the installed ones;
-  the band moves with the plan and the residual closes.
+  the new curve reaches further and the residual closes.
 
 The setpoints come from the real client code (``flexmeasures_client.reaction.react``) and the gate is
 the real one; the surprises, the plan, the settle time and the planner's turnaround are scripted.
@@ -229,21 +228,62 @@ def _segments(seconds: list[int], values: list[float]) -> list[tuple[int, int, f
     return runs
 
 
+def plot_curves(ax) -> None:
+    """The installed curve and the new plan's, both against the extra import the installed plan did not foresee."""
+    ax.set_facecolor(SURFACE)
+    ax.set_title(
+        "The two curves: the installed one stops at 1.5 kW of extra import, the new one covers the oven",
+        loc="left",
+        fontsize=11,
+        color="#0b0b0b",
+        pad=8,
+    )
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#d6d6d2")
+    ax.tick_params(colors=NEUTRAL, labelsize=8.5)
+    ax.axhline(0, color="#d6d6d2", linewidth=1, zorder=0)
+    lo, hi = -1.0, 8.0
+    # The new curve is served against the new reference, which already counts the oven, so shift it onto the old axis.
+    shift = NEW_RULE.reference - OLD_RULE.reference
+    for rule, offset, style, label in (
+        (OLD_RULE, 0.0, "-", "installed curve"),
+        (NEW_RULE, shift, (0, (5, 2)), "new plan's curve"),
+    ):
+        xs = [lo] + [d + offset for d, _ in rule.curve] + [hi]
+        ys = [rule.curve[0][1]] + [v for _, v in rule.curve] + [rule.curve[-1][1]]
+        ax.plot(xs, ys, color=REACTION, linewidth=1.8, linestyle=style, label=label)
+    for extra, text in ((KETTLE_KW, "the kettle"), (OVEN_KW, "the oven")):
+        ax.axvline(extra, color=NEUTRAL, linewidth=0.8, linestyle=(0, (2, 2)), zorder=1)
+        ax.text(extra + 0.08, 1.0, text, color=NEUTRAL, fontsize=8.5, va="bottom")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(-7.6, 1.8)
+    ax.set_xlabel(
+        "extra import beyond the installed plan's forecast, kW",
+        color=NEUTRAL,
+        fontsize=9,
+    )
+    ax.set_ylabel("setpoint, kW, charging positive", color=NEUTRAL, fontsize=9)
+    ax.legend(loc="lower left", frameon=False, fontsize=9)
+
+
 def plot(trace: Trace, path: Path) -> None:
-    """Four panels: the surprise, the charger against its band, the residual, and the energy gate."""
+    """Five panels: the surprise, the charger against its curve's reach, the residual, the energy gate, and the two curves."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, (ax_house, ax_charger, ax_residual, ax_gate) = plt.subplots(
-        4,
-        1,
-        figsize=(11, 11.5),
-        sharex=True,
-        facecolor=SURFACE,
-        gridspec_kw={"hspace": 0.55, "height_ratios": [1, 1.3, 1.1, 1]},
-    )
+    fig = plt.figure(figsize=(11, 14.8), facecolor=SURFACE)
+    grid = fig.add_gridspec(5, 1, hspace=0.62, height_ratios=[1, 1.3, 1.1, 1, 1.25])
+    ax_house = fig.add_subplot(grid[0])
+    ax_charger = fig.add_subplot(grid[1], sharex=ax_house)
+    ax_residual = fig.add_subplot(grid[2], sharex=ax_house)
+    ax_gate = fig.add_subplot(grid[3], sharex=ax_house)
+    ax_curves = fig.add_subplot(grid[4])
+    for ax in (ax_house, ax_charger, ax_residual):
+        ax.tick_params(labelbottom=False)
     retrigger_at, new_plan_at = trace.retrigger_at, trace.new_plan_at
     kettle_exit = trace.exits_at[0] if trace.exits_at else None
     oven_exit = trace.exits_at[1] if len(trace.exits_at) > 1 else None
@@ -282,7 +322,7 @@ def plot(trace: Trace, path: Path) -> None:
     # Panel 2: the charger against its band.
     _style(
         ax_charger,
-        "The charger: the rule acts at once, the band stops it, the new plan widens the band",
+        "The charger: the rule acts at once, the curve's end stops it, the new plan's curve reaches further",
         "kW, charging positive",
     )
     for start, end, low in _segments(trace.second, trace.band_low):
@@ -323,18 +363,19 @@ def plot(trace: Trace, path: Path) -> None:
     ax_charger.text(
         KETTLE_AT_S + 40,
         OLD_RULE.band[0][0] - 0.3,
-        "discharge band of the installed plan:\nthe car keeps energy for the morning",
+        "how far the installed curve reaches:\nthe car keeps energy for the morning",
         color="#8a5d00",
         fontsize=8.5,
         va="top",
     )
     if new_plan_at is not None:
         ax_charger.text(
-            new_plan_at + 5,
+            new_plan_at - 5,
             NEW_RULE.band[0][0] + 0.25,
-            "new plan, wider band",
+            "new plan: its curve reaches further",
             color="#8a5d00",
             fontsize=8.5,
+            ha="right",
             va="bottom",
         )
     ax_charger.set_ylim(-7.6, 1.2)
@@ -397,7 +438,7 @@ def plot(trace: Trace, path: Path) -> None:
     # Panel 4: the energy gate.
     _style(
         ax_gate,
-        "The exit gate: energy past the band since the exit, and when it is worth a new plan",
+        "The exit gate: energy past the curve's end since the exit, and when it is worth a new plan",
         "Wh",
     )
     ax_gate.axhline(
@@ -406,7 +447,7 @@ def plot(trace: Trace, path: Path) -> None:
     ax_gate.text(
         4,
         MIN_ENERGY_KWH * 1000 + 4,
-        f"threshold: {MIN_ENERGY_KWH * 1000:.0f} Wh past the band",
+        f"threshold: {MIN_ENERGY_KWH * 1000:.0f} Wh past the curve's end",
         color=RESIDUAL,
         fontsize=8.5,
         va="bottom",
@@ -419,7 +460,7 @@ def plot(trace: Trace, path: Path) -> None:
         ax_gate.text(
             kettle_exit + 4,
             62,
-            "the kettle: 50 Wh, then back\ninside the band: the count resets",
+            "the kettle: 50 Wh,\nthen the count resets",
             color=NEUTRAL,
             fontsize=8.5,
             va="bottom",
@@ -452,8 +493,10 @@ def plot(trace: Trace, path: Path) -> None:
         for second in (kettle_exit, oven_exit, retrigger_at, new_plan_at):
             _event_line(ax, second, NEUTRAL)
 
+    plot_curves(ax_curves)
+
     fig.suptitle(
-        "A band exit, second by second: the rule acts, the gate lets the kettle pass, the oven fires one retrigger",
+        "Past the curve's end, second by second: the gate lets the kettle pass, the oven fires one retrigger",
         x=0.02,
         ha="left",
         fontsize=13,
