@@ -215,11 +215,11 @@ conversion server-side.  For older servers, the client converts between
 ``NotImplementedError``.
 
 
-Reacting to surprises with reaction rules
------------------------------------------
+Reaction rules: handling surprises between schedules
+----------------------------------------------------
 
-A schedule can come with reflexes: reaction rules, which let a device respond within seconds to a surprise at the connection, such as a passing cloud or a kettle,
-as far as responding pays and the plan allows, without waiting for a new schedule.
+With reaction rules, a device can follow a surprise at the connection within seconds, such as a passing cloud or a kettle,
+without waiting for a new schedule, as far as that pays and the plan allows.
 FlexMeasures (v1.2.0 or later) serves them, per device and slot, as a reference and a response curve: the device's setpoint for each deviation from what the plan assumed.
 What the server serves, why, and how a controller applies the curves of several devices and groups,
 is explained in `reacting to deviations <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
