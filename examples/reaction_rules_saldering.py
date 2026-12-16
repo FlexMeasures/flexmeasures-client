@@ -551,7 +551,7 @@ def plot_day(day: Day, path: Path) -> None:
     curve_axes[0].legend(loc="lower left", frameon=False, fontsize=8)
 
     fig.suptitle(
-        "One day after saldering: a plain schedule follows its plan, reaction rules follow the house",
+        "One day after net metering ends: a plain schedule follows its plan, reaction rules follow the house",
         x=0.02,
         ha="left",
         fontsize=13,
@@ -569,10 +569,10 @@ def plot_cost(numbers: dict[str, float], path: Path) -> None:
     import matplotlib.pyplot as plt
 
     labels = [
-        "Under saldering, plain schedule",
-        "After saldering, the plan as expected",
-        "After saldering, plain schedule",
-        "After saldering, reaction rules",
+        "Under net metering, plain schedule",
+        "After net metering, the plan as expected",
+        "After net metering, plain schedule",
+        "After net metering, reaction rules",
     ]
     values = [
         numbers["cost_saldering_plain"],

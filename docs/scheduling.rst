@@ -489,10 +489,10 @@ for a group with a curve, that range is widened as far as the curve goes at the 
 and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
 The groups are experimental on the server: their design may still change.
 
-A day after saldering
-~~~~~~~~~~~~~~~~~~~~~
+A day after net metering ends
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Until the end of 2026, Dutch households net exported energy against imported energy (*saldering*),
+Until the end of 2026, Dutch households net exported energy against imported energy (net metering),
 so a kilowatt-hour is worth the same whichever way it crosses the meter and a schedule that is a little off costs nothing.
 From 2027 an exported kilowatt-hour earns the feed-in price, far below the import price and negative in some hours.
 A schedule is then only as good as the forecast it was built on, and a household's forecast is wrong within minutes.
@@ -515,10 +515,10 @@ along its curve, and the connection stays where the plan put it.
 The bottom row shows the curve served for each of these three moments, and where the charger is on it.
 
 .. image:: https://raw.githubusercontent.com/FlexMeasures/screenshots/main/flexmeasures-client/reaction-rules-cost.png
-    :alt: Four bars with the cost of the same day: under saldering, the plan as expected, a plain schedule after saldering, and reaction rules after saldering.
+    :alt: Four bars with the cost of the same day: under net metering, the plan as expected, a plain schedule after net metering, and reaction rules after net metering.
     :width: 100%
 
-The plain schedule costs about a euro more on this day than the planner expected; reaction rules save 0.87 EUR of that and bring the day back to within a few cents of what it cost under saldering,
+The plain schedule costs about a euro more on this day than the planner expected; reaction rules save 0.87 EUR of that and bring the day back to within a few cents of what it cost under net metering,
 though still 0.40 EUR above what the planner expected.
 
 Past the curve's end, second by second
