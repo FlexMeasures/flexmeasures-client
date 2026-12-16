@@ -64,7 +64,7 @@ Initialization and authentication
 ==================================
 
 To get started with the FlexMeasures Client, first an account needs to be registered with a FlexMeasures instance.
-To create a local instance of FlexMeasures, follow the `FlexMeasures documentation <https://flexmeasures.readthedocs.io/en/latest/index.html>`_.
+To create a local instance of FlexMeasures, follow the `FlexMeasures documentation <https://flexmeasures.readthedocs.io/latest/index.html>`_.
 Registering to a hosted FlexMeasures instance instead can be done through `Seita BV <https://seita.nl/>`_.
 
 For an interactive session, create a client without credentials. On the first
@@ -252,7 +252,7 @@ Alternatively, use a single-device flex-model (no list) and move the device's po
     )
 
 A FlexMeasures server (v1.2.0 or later) serves reaction rules with the schedule of each device that opts in with ``react``, as a ``reaction`` array with one rule per slot:
-a reference and a response curve, see `reaction rules <https://flexmeasures.readthedocs.io/en/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
+a reference and a response curve, see `reaction rules <https://flexmeasures.readthedocs.io/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
 ``flexmeasures_client.reaction`` parses the rules and evaluates them with a pure ``react`` function, see `the scheduling guide <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/scheduling.rst>`_ and `this example script <examples/reaction_rules.py>`_.
 
 The trigger and get schedule function can also be separated to trigger the schedule first and later retrieve the schedule using the ``schedule_uuid``.
