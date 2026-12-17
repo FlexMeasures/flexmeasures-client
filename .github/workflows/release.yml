@@ -67,14 +67,59 @@ jobs:
           name: release-dists
           path: dist/
 
+  qa:
+    # FlexMeasures' QA (release) workflow, with this commit as the client: the data-ingestion tutorial and the HEMS walkthrough against FlexMeasures' main.
+    # Its result shows on this run's page before pypi-publish asks for approval; it does not block the release by itself.
+    uses: FlexMeasures/flexmeasures/.github/workflows/docker-qa.yml@main
+    with:
+      flexmeasures-client-ref: ${{ github.sha }}
+    permissions:
+      contents: read
+
+  release-checklist:
+    # Runs before pypi-publish asks for approval, so that the run page shows the QA result and a reminder while the maintainer decides.
+    # GitHub's approval dialogue itself shows no custom text, but the annotations and summary of this job are on the page that opens it.
+    runs-on: ubuntu-latest
+    needs: qa
+    if: ${{ !cancelled() }}
+    permissions: {}
+    steps:
+      - name: Remind what to check before approving
+        env:
+          TAG: ${{ github.ref_name }}
+          QA_RESULT: ${{ needs.qa.result }}
+        run: |
+          if [[ "$QA_RESULT" == success ]]; then
+            qa="FlexMeasures' QA (release) passed with $TAG (the qa job of this run)."
+            echo "::notice title=QA (release) passed with $TAG::$qa"
+          else
+            qa="FlexMeasures' QA (release) ended in $QA_RESULT with $TAG (the qa job of this run): look into it before approving."
+            echo "::error title=QA (release) $QA_RESULT with $TAG::$qa"
+          fi
+
+          reminder="Approving publishes $TAG to PyPI, which cannot be undone: PyPI never accepts a version number again. Before approving, check the QA result, that CHANGELOG.rst dates $TAG and has a new Unreleased section, and that the milestone is complete."
+          echo "::notice title=Before approving the PyPI release of $TAG::$reminder"
+          {
+            echo "## Before approving the PyPI release of $TAG"
+            echo
+            echo "- $qa"
+            echo "- \`CHANGELOG.rst\` (and \`CHANGELOG-S2.rst\`, if the S2 integration changed) dates $TAG, and has a new, empty **Unreleased** section."
+            echo "- The milestone is complete."
+            echo
+            echo "Approving publishes $TAG to PyPI, which cannot be undone: PyPI never accepts a version number again."
+            echo "See the Releases section of CONTRIBUTING.rst."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   pypi-publish:
     runs-on: ubuntu-latest
-    needs: release-build
+    needs: [release-build, release-checklist]
+    # Spelled out, as the default would skip this job whenever QA failed, which the release checklist reports instead.
+    if: ${{ !cancelled() && needs.release-build.result == 'success' && needs.release-checklist.result == 'success' }}
     permissions:
       # IMPORTANT: this permission is mandatory for trusted publishing
       id-token: write
 
-    # Dedicated environments with protections for publishing are strongly recommended.
+    # The pypi environment requires a maintainer's approval, which GitHub asks for when this job is reached.
     # For more information, see: https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment#deployment-protection-rules
     environment:
       name: pypi
@@ -95,6 +140,8 @@ jobs:
   github-release:
     runs-on: ubuntu-latest
     needs: pypi-publish
+    # Spelled out, as the default would skip this job whenever QA, an earlier job, failed.
+    if: ${{ !cancelled() && needs.pypi-publish.result == 'success' }}
     # The workflow's own token suffices, so there is no personal access token to expire:
     # it reads the released PRs for the notes and creates the GitHub release.
     # A release created with this token does not trigger other workflows, and none listen for one.
