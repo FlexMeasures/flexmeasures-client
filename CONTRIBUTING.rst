@@ -291,10 +291,13 @@ Releases are handled automatically by the CI pipeline (``release.yml``). To publ
 
 Or make a new release in the GitHub UI.
 
-The CI will then automatically:
+The CI will then:
 
 - Build the distribution with ``uv build``
-- Publish it to PyPI_ using trusted publishing (no API token required)
+- Run FlexMeasures' ``QA (release)`` workflow with the tagged commit as the client: the data-ingestion tutorial and the HEMS walkthrough, against FlexMeasures' ``main``
+- Show the QA result and a checklist at the top of the run page, and ask a maintainer to approve the ``pypi`` environment;
+  a failed QA does not block the release by itself, so look into it before approving
+- After approval, publish it to PyPI_ using trusted publishing (no API token required)
 - Create a GitHub release with auto-generated release notes
 
 

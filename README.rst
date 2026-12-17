@@ -444,7 +444,8 @@ New releases on PyPI are made by adding a tag and pushing it:
     git tag -s -a vX.Y.Z -m "Short summary"
     git push --tags
 
-(of course you need the permissions to do so)
+(of course you need the permissions to do so).
+A maintainer then approves the release to PyPI, after FlexMeasures' QA has run with it; see the Releases section of ``CONTRIBUTING.rst``.
 
 See releases in GitHub Actions at https://github.com/FlexMeasures/flexmeasures-client/deployments/release
 
