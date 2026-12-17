@@ -5,13 +5,16 @@ import sys
 
 from const import COMMUNITY_NAME, host, ssl
 from utils.asset_utils import delete_hems_assets
-from utils.auth_utils import configure_refresh_token_storage
+from utils.auth_utils import (
+    configure_refresh_token_storage,
+    credentials_from_environment,
+)
 
 from flexmeasures_client import FlexMeasuresClient
 
 
 async def main() -> None:
-    client = FlexMeasuresClient(host=host, ssl=ssl)
+    client = FlexMeasuresClient(host=host, ssl=ssl, **credentials_from_environment())
     try:
         await configure_refresh_token_storage(client)
         account = await client.get_account()

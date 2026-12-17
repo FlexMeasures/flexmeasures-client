@@ -147,6 +147,18 @@ The script prompts for the account-admin user's email and password when it
 first authenticates. The password is not echoed or stored in ``const.py``.
 Run it in an interactive terminal; the cleanup script prompts in the same way.
 
+To run the scripts without a terminal, such as in a CI workflow, set both
+``FLEXMEASURES_HEMS_EMAIL`` and ``FLEXMEASURES_HEMS_PASSWORD`` in their
+environment. The scripts then log in with these, without prompting:
+
+.. code-block:: bash
+
+    FLEXMEASURES_HEMS_EMAIL=admin@example.com FLEXMEASURES_HEMS_PASSWORD=... \
+        uv run --no-sync --project ../.. python HEMS_setup.py
+
+Keep the password out of shell history and files you commit; a CI workflow
+can take it from a secret.
+
 To save a refresh token in your system keyring and avoid entering the password
 on subsequent runs, install the optional `keyring package
 <https://keyring.readthedocs.io/en/latest/>`_ or run the script with it:
