@@ -22,7 +22,10 @@ from forecasting import generate_forecasts
 from reporters import create_reports
 from scheduling import just_continue, run_scheduling_simulation
 from utils.asset_utils import delete_hems_assets, upload_data_for_first_two_weeks
-from utils.auth_utils import configure_refresh_token_storage
+from utils.auth_utils import (
+    configure_refresh_token_storage,
+    credentials_from_environment,
+)
 from utils.workflow_utils import (
     DATA_UPLOAD_PHASE,
     FORECASTING_PHASE,
@@ -354,6 +357,7 @@ async def main(
         request_retry_timeout=HEMS_REQUEST_RETRY_TIMEOUT_SECONDS,
         rate_limit_notifier=print_rate_limit_notice,
         job_status_notifier=print_job_status_notice,
+        **credentials_from_environment(),
     )
 
     try:

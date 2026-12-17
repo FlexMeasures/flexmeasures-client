@@ -9,7 +9,10 @@ from aioresponses import aioresponses
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "examples" / "HEMS"))
 
-from utils.auth_utils import configure_refresh_token_storage  # noqa: E402
+from utils.auth_utils import (  # noqa: E402
+    configure_refresh_token_storage,
+    credentials_from_environment,
+)
 
 from flexmeasures_client import FlexMeasuresClient  # noqa: E402
 from flexmeasures_client.exceptions import RefreshTokenCallbackError  # noqa: E402
@@ -234,3 +237,37 @@ async def test_rejected_saved_token_is_removed_from_the_keyring(monkeypatch):
         assert (service, "user@example.com") not in store
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_environment_credentials_log_in_without_a_terminal(monkeypatch):
+    """A CI workflow has no terminal and no keyring, so it passes both credentials in the environment."""
+    monkeypatch.setenv("FLEXMEASURES_HEMS_EMAIL", "admin@example.com")
+    monkeypatch.setenv("FLEXMEASURES_HEMS_PASSWORD", "admin-password")
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    client = FlexMeasuresClient(**credentials_from_environment())
+    try:
+        await configure_refresh_token_storage(client)
+        with aioresponses() as mock:
+            mock.post(
+                "http://localhost:5000/api/requestAuthToken",
+                payload={"auth_token": "access1"},
+            )
+            assert await client.get_access_token() == "access1"
+            [login] = mock.requests[
+                ("POST", client.build_url("requestAuthToken", path="/api/"))
+            ]
+        assert login.kwargs["json"]["email"] == "admin@example.com"
+        assert login.kwargs["json"]["password"] == "admin-password"
+    finally:
+        await client.close()
+
+
+def test_empty_environment_credentials_count_as_not_set(monkeypatch):
+    monkeypatch.setenv("FLEXMEASURES_HEMS_EMAIL", "admin@example.com")
+    monkeypatch.setenv("FLEXMEASURES_HEMS_PASSWORD", "")
+    assert credentials_from_environment() == {"email": "admin@example.com"}
+    monkeypatch.delenv("FLEXMEASURES_HEMS_EMAIL")
+    monkeypatch.delenv("FLEXMEASURES_HEMS_PASSWORD")
+    assert credentials_from_environment() == {}
