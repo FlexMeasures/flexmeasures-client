@@ -11,6 +11,14 @@ Changes to the S2 integration are listed in the `S2 CEM changelog <https://githu
 which each release that changed it links to.
 Add your entry under **Unreleased** when you open a pull request.
 
+Unreleased
+==========
+
+Added
+-----
+
+* The HEMS tutorial's scripts also read the password from ``FLEXMEASURES_HEMS_PASSWORD``, next to the email from ``FLEXMEASURES_HEMS_EMAIL``, so that they can log in without a terminal, such as in a CI workflow [`#307 <https://github.com/FlexMeasures/flexmeasures-client/pull/307>`__]
+
 v0.11.0 | 2026-12-14
 ====================
 
