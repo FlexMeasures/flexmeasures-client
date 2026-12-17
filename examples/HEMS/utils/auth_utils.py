@@ -1,4 +1,4 @@
-"""Optional system-keyring storage for the HEMS refresh token."""
+"""Credentials from the environment, and optional system-keyring storage for the HEMS refresh token."""
 
 import os
 import re
@@ -7,6 +7,20 @@ import sys
 from flexmeasures_client import FlexMeasuresClient
 from flexmeasures_client.exceptions import EmailValidationError
 from flexmeasures_client.utils import prompt_for_input
+
+
+def credentials_from_environment() -> dict[str, str]:
+    """Read the email and password from ``FLEXMEASURES_HEMS_EMAIL`` and ``FLEXMEASURES_HEMS_PASSWORD``, where set.
+
+    Pass the result to ``FlexMeasuresClient`` as keyword arguments.
+    With both set, the scripts log in without a terminal, such as in a CI workflow;
+    an empty variable counts as not set, so the client still asks for that credential.
+    """
+    credentials = {
+        "email": os.environ.get("FLEXMEASURES_HEMS_EMAIL"),
+        "password": os.environ.get("FLEXMEASURES_HEMS_PASSWORD"),
+    }
+    return {key: value for key, value in credentials.items() if value}
 
 
 async def configure_refresh_token_storage(client: FlexMeasuresClient) -> None:
