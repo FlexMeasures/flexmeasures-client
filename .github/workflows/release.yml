@@ -12,6 +12,8 @@ permissions:
 jobs:
   release-build:
     runs-on: ubuntu-latest
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +62,17 @@ jobs:
         run: uv build
         env:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ github.ref_name }}
+
+      - name: Record the checksums of the distributions
+        id: checksums
+        # Other jobs of this run, such as qa, which runs code from outside this repository, can overwrite its artifacts.
+        # pypi-publish checks the files it downloads against these checksums, which are passed as a job output, not as an artifact.
+        run: |
+          {
+            echo "checksums<<EOF"
+            (cd dist && sha256sum -- *)
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload distributions
         uses: actions/upload-artifact@v4
@@ -131,6 +144,21 @@ jobs:
         with:
           name: release-dists
           path: dist/
+
+      - name: Check that the distributions are the ones release-build built
+        env:
+          CHECKSUMS: ${{ needs.release-build.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          cd dist
+          # Every file listed must match, and no other file may be present.
+          sha256sum --check --strict <<<"$CHECKSUMS"
+          expected=$(awk '{print $2}' <<<"$CHECKSUMS" | sort)
+          present=$(find . -type f -printf '%P\n' | sort)
+          if [[ "$present" != "$expected" ]]; then
+            echo "::error title=Unexpected distributions::dist/ holds other files than release-build built. Expected: $expected. Present: $present."
+            exit 1
+          fi
 
       - name: Publish release distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
