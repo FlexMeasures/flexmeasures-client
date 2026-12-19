@@ -28,6 +28,7 @@ from flexmeasures_client.adapters.base import (
     _require_aware,
     check_safe_limit,
 )
+from flexmeasures_client.exceptions import ContentTypeError
 from flexmeasures_client.measurements import MeasurementRecorder
 from flexmeasures_client.units import POWER_UNITS, Quantity, as_quantity, to_unit
 
@@ -135,6 +136,7 @@ class AdapterHost:
     :param site_power_capacity_sensor_id: The sensor holding the site's symmetric grid limit in the flex-context (its ``site-power-capacity``), if any.
     :param site_limit_horizon:      How long a grid limit set without an end lasts on that sensor.
     :param measurement_history:     How long each device's measurements are kept in memory (see :meth:`measurements`), for the forecasts the control loop makes of devices it does not schedule.
+    :param forecast_min_interval:   The least time between two forecasts posted to one device's forecast sensor; a forecast sent sooner waits, and is replaced by a later one (see :meth:`post_forecast`).
     :param now:                     The clock, for belief times; UTC wall time by default.
     :param logger:                  Where to log to.
     """
@@ -156,6 +158,7 @@ class AdapterHost:
         site_power_capacity_sensor_id: int | None = None,
         site_limit_horizon: timedelta = timedelta(days=7),
         measurement_history: timedelta = timedelta(hours=1),
+        forecast_min_interval: timedelta = timedelta(seconds=1),
         now: Callable[[], datetime] | None = None,
         logger: Logger | None = None,
     ):
@@ -165,6 +168,10 @@ class AdapterHost:
             )
         if resolution <= timedelta(0):
             raise ValueError(f"resolution should be positive, but got {resolution}.")
+        if forecast_min_interval < timedelta(0):
+            raise ValueError(
+                f"forecast_min_interval should not be negative, but got {forecast_min_interval}."
+            )
         self.client = client
         self.parent_asset_id = parent_asset_id
         self.account_id = account_id
@@ -181,6 +188,7 @@ class AdapterHost:
         self.site_power_capacity_sensor_id = site_power_capacity_sensor_id
         self.site_limit_horizon = site_limit_horizon
         self.measurement_history = measurement_history
+        self.forecast_min_interval = forecast_min_interval
         self._now = now or (lambda: datetime.now(timezone.utc))
         self.logger = logger or _LOGGER
         self._adapter: Adapter | None = None
@@ -218,8 +226,16 @@ class AdapterHost:
         #: Per forecast sensor, the belief time of the latest forecast posted to it, and a lock that keeps its posts in order (see :meth:`post_forecast`).
         self._forecast_priors: dict[int, datetime] = {}
         self._forecast_locks: dict[int, asyncio.Lock] = {}
-        #: The forecast sensors whose belief times ran more than a minute ahead of the clock, warned about once.
+        #: The forecast sensors with a forecast believed ahead of the clock, warned about once.
         self._forecasts_ahead: set[int] = set()
+        #: Per forecast sensor, when (on the event loop's clock) a forecast was last posted to it, to keep ``forecast_min_interval`` between posts.
+        self._forecast_posted_at: dict[int, float] = {}
+        #: Per forecast sensor, the latest forecast waiting for ``forecast_min_interval`` to pass, as ``(key, start, resolution, values)``,
+        #: and the task that posts it then.
+        self._held_forecasts: dict[
+            int, tuple[str, datetime, timedelta, list[float]]
+        ] = {}
+        self._forecast_tasks: dict[int, asyncio.Task] = {}
         #: Records measured power in the background, per slot rather than per sample (see :meth:`post_measurement`).
         self._recorder = MeasurementRecorder(
             _CurrentClient(self),  # type: ignore[arg-type]
@@ -262,13 +278,16 @@ class AdapterHost:
             raise
 
     async def stop(self) -> None:
-        """Stop the running adapter, and forget its devices (their assets stay in FlexMeasures)."""
+        """Stop the running adapter, post the forecasts still waiting for their interval to pass, and forget its devices (their assets stay in FlexMeasures)."""
         adapter, self._adapter = self._adapter, None
         try:
             if adapter is not None:
                 await adapter.stop()
         finally:
-            self._devices.clear()
+            try:
+                await self._settle_forecasts()
+            finally:
+                self._devices.clear()
 
     def _require_adapter(self) -> Adapter:
         if self._adapter is None:
@@ -551,8 +570,15 @@ class AdapterHost:
             )
 
     async def settle_recordings(self) -> None:
-        """Wait for the measured power being recorded in the background, including retries, to reach FlexMeasures or be given up on."""
+        """Wait for the measured power being recorded in the background, including retries, and the forecasts waiting for their interval to pass, to reach FlexMeasures or be given up on."""
         await self._recorder.settle()
+        await self._settle_forecasts()
+
+    async def _settle_forecasts(self) -> None:
+        while self._forecast_tasks:
+            await asyncio.gather(
+                *list(self._forecast_tasks.values()), return_exceptions=True
+            )
 
     async def post_forecast(
         self,
@@ -568,8 +594,13 @@ class AdapterHost:
 
         Pass the belief time of a scheduling request about to be triggered as ``prior``, so that its schedule sees this forecast:
         believed later than the request, it would not count.
-        A forecast within the same second as the device's previous one is believed a second after it, as FlexMeasures keeps belief times to the second.
-        So a device that forecasts more than once a second has its forecasts believed ever further ahead of the clock, where schedules no longer see them.
+
+        At most one forecast per device is posted per ``forecast_min_interval`` (a second by default).
+        A forecast sent sooner after the previous post is held, replacing one held already, and posted once the interval is over, believed then (not at ``prior``);
+        so a device that forecasts many times a second has only its latest forecast posted, once a second, and never believed ahead of the clock.
+        FlexMeasures keeps belief times to the second, so a forecast believed within the same second as the previous one (only with a ``prior``, or a shorter interval)
+        is believed a second after it instead, with a warning if that is ahead of the clock, where schedules do not see it yet.
+        :meth:`settle_recordings` waits for the forecasts held, and :meth:`stop` posts them.
 
         The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
         It is resampled to the resolution of the device's forecast sensor (see :meth:`forecast_resolution`), as the duration-weighted mean over each slot it covers completely;
@@ -577,7 +608,7 @@ class AdapterHost:
         The end of a device's own forecast is kept in :attr:`own_forecast_until`, so that the control loop leaves the device with it (see :class:`~flexmeasures_client.adapters.forecasting.DeviceForecastPolicy`);
         pass ``own=False`` for a forecast the CEM made for the device instead.
 
-        :returns:           The number of slots recorded.
+        :returns:           The number of slots recorded, or to be recorded once the interval is over.
         :raises KeyError:   When no device by that key is registered.
         :raises ValueError: When durations and values differ in number, or a duration is not positive.
         """
@@ -628,38 +659,98 @@ class AdapterHost:
             )
             return 0
         sensor = handle.sensors["power forecast"]
-        believed = self._now() if prior is None else prior
-        # FlexMeasures keeps belief times to the second, so a second forecast for the same slots within one second would replace the first, which it refuses;
-        # it is believed a second after the previous one instead, so that it is the newer belief, as it is. The posts to one sensor go out in order.
+        forecast = (
+            key,
+            first.to_pydatetime(),
+            resolution.to_pytimedelta(),
+            slot_values,
+        )
+        # Decided under the sensor's lock, so that two forecasts sent at once are not both posted at once, and the posts to one sensor go out in order.
         async with self._forecast_locks.setdefault(sensor, asyncio.Lock()):
-            previous = self._forecast_priors.get(sensor)
-            if previous is not None and believed.replace(
-                microsecond=0
-            ) <= previous.replace(microsecond=0):
-                believed = previous.replace(microsecond=0) + timedelta(seconds=1)
-                if (
-                    believed - self._now() > timedelta(minutes=1)
-                    and sensor not in self._forecasts_ahead
-                ):
-                    self._forecasts_ahead.add(sensor)
-                    self.logger.warning(
-                        f"Device {key!r} forecasts more than once a second, so its forecasts are believed ever further ahead of the clock "
-                        f"(now {believed - self._now()}), where schedules do not see them yet."
+            if sensor in self._forecast_tasks or self._forecast_wait(sensor) > 0:
+                self._held_forecasts[sensor] = forecast
+                if sensor not in self._forecast_tasks:
+                    self._forecast_tasks[sensor] = asyncio.create_task(
+                        self._post_held_forecast(sensor)
                     )
-            await self.client.post_sensor_data(
-                sensor,
-                start=first.to_pydatetime(),
-                duration=resolution.to_pytimedelta() * len(slot_values),
-                values=slot_values,
-                unit=self.sensor_unit,
-                prior=believed,
-            )
-            self._forecast_priors[sensor] = believed
+            else:
+                await self._send_forecast(sensor, *forecast, prior=prior)
         if own:
             self.own_forecast_until[key] = (
                 first + resolution * len(slot_values)
             ).to_pydatetime()
         return len(slot_values)
+
+    def _forecast_wait(self, sensor: int) -> float:
+        """Seconds left until a forecast may be posted to this sensor, ``forecast_min_interval`` after the previous one."""
+        posted_at = self._forecast_posted_at.get(sensor)
+        if posted_at is None:
+            return 0.0
+        return max(
+            0.0,
+            posted_at
+            + self.forecast_min_interval.total_seconds()
+            - asyncio.get_running_loop().time(),
+        )
+
+    async def _post_held_forecast(self, sensor: int) -> None:
+        """Post the latest forecast held for this sensor, believed now, once ``forecast_min_interval`` has passed since the previous post."""
+        lock = self._forecast_locks[sensor]
+        try:
+            while True:
+                await asyncio.sleep(self._forecast_wait(sensor))
+                async with lock:
+                    if self._forecast_wait(sensor) > 0:
+                        continue
+                    forecast = self._held_forecasts.pop(sensor)
+                    # Done before the post, under the lock, so that a forecast sent while it is under way is held for a new task, not left behind.
+                    del self._forecast_tasks[sensor]
+                    try:
+                        await self._send_forecast(sensor, *forecast, prior=None)
+                    except (ConnectionError, ValueError, ContentTypeError) as exc:
+                        self.logger.warning(
+                            f"Could not post the latest forecast of device {forecast[0]!r}: {exc}"
+                        )
+                    return
+        finally:
+            # Cancelled, or failed otherwise: let a later forecast start a task of its own.
+            if self._forecast_tasks.get(sensor) is asyncio.current_task():
+                del self._forecast_tasks[sensor]
+
+    async def _send_forecast(
+        self,
+        sensor: int,
+        key: str,
+        start: datetime,
+        resolution: timedelta,
+        values: list[float],
+        *,
+        prior: datetime | None,
+    ) -> None:
+        """Post a forecast now, believed at ``prior``, or now when not given; call under the sensor's lock."""
+        now = self._now()
+        believed = now if prior is None else prior
+        # FlexMeasures keeps belief times to the second, so a second forecast for the same slots within one second would replace the first, which it refuses.
+        previous = self._forecast_priors.get(sensor)
+        if previous is not None and believed.replace(microsecond=0) <= previous.replace(
+            microsecond=0
+        ):
+            believed = previous.replace(microsecond=0) + timedelta(seconds=1)
+        if believed > now and sensor not in self._forecasts_ahead:
+            self._forecasts_ahead.add(sensor)
+            self.logger.warning(
+                f"A forecast of device {key!r} is believed ahead of the clock (by {believed - now}), where schedules do not see it yet."
+            )
+        self._forecast_posted_at[sensor] = asyncio.get_running_loop().time()
+        await self.client.post_sensor_data(
+            sensor,
+            start=start,
+            duration=resolution * len(values),
+            values=values,
+            unit=self.sensor_unit,
+            prior=believed,
+        )
+        self._forecast_priors[sensor] = believed
 
     async def observe_meter(self, when: datetime, power: Quantity) -> None:
         """Take a sample of the site meter, which drives the control loop.

@@ -677,20 +677,88 @@ async def test_start_and_stop(host):
     assert host.adapter is None
 
 
+def _running_clock():
+    """A clock that starts at T0 and runs with the event loop's."""
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    return lambda: T0 + timedelta(seconds=loop.time() - began)
+
+
 @pytest.mark.asyncio
-async def test_a_second_forecast_within_the_same_second_is_believed_a_second_later(
-    client, host
+async def test_a_second_forecast_within_the_interval_is_posted_once_it_is_over_believed_then(
+    client,
 ):
     """FlexMeasures keeps belief times to the second, so two forecasts for the same slots within one second would have the second replace the first, which it refuses.
 
-    Such as a car that leaves and another that arrives right after: the later forecast is believed a second after the earlier one, so it is the newer belief.
+    Such as a car that leaves and another that arrives right after: the later forecast is posted a second after the earlier one, believed then, so it is the newer belief.
+    It used to be posted at once, believed a second ahead of the clock.
     """
+    now = _running_clock()
+    host = AdapterHost(client, now=now)  # type: ignore[arg-type]
     await host.start(RecordingAdapter())
     await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["0 kW"])
     await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["11 kW"])
+    assert len(client.posts) == 1
+    await host.settle_recordings()
     first, second = client.posts
-    assert first["prior"] == T0
-    assert second["prior"] == T0 + timedelta(seconds=1)
+    assert first["prior"] - T0 < timedelta(seconds=0.5)
+    assert timedelta(seconds=1) <= second["prior"] - first["prior"]
+    assert second["prior"] <= now()
+    assert second["values"] == [11.0]
+
+
+@pytest.mark.asyncio
+async def test_forecasts_in_quick_succession_are_coalesced_to_the_latest_at_most_once_per_interval(
+    client, caplog
+):
+    """A device forecasting every 0.05 s had each forecast posted, believed a second after the previous one, ever further ahead of the clock."""
+    now = _running_clock()
+    host = AdapterHost(client, now=now)  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    for i in range(30):
+        await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], [f"{i} kW"])
+        await asyncio.sleep(0.05)
+    await host.settle_recordings()
+    priors = [post["prior"] for post in client.posts]
+    # Over 1.5 s: one at once, one a second later, and the latest once the next second is over.
+    assert len(priors) == 3
+    assert all(
+        later - earlier >= timedelta(seconds=1)
+        for earlier, later in zip(priors, priors[1:])
+    )
+    assert all(prior <= now() for prior in priors)
+    assert client.posts[-1]["values"] == [29.0]
+    assert "ahead of the clock" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_forecast_believed_ahead_of_the_clock_is_warned_about_once(
+    client, caplog
+):
+    """Without an interval, each forecast within the second of the previous one is believed a second later, ahead of the clock, where schedules do not see it."""
+    host = AdapterHost(client, now=lambda: T0, forecast_min_interval=timedelta(0))  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    for i in range(3):
+        await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], [f"{i} kW"])
+    assert [post["prior"] for post in client.posts] == [
+        T0 + timedelta(seconds=s) for s in range(3)
+    ]
+    assert caplog.text.count("ahead of the clock") == 1
+
+
+def test_a_negative_forecast_interval_is_refused(client):
+    with pytest.raises(ValueError, match="forecast_min_interval"):
+        AdapterHost(client, forecast_min_interval=timedelta(seconds=-1))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_host_posts_the_forecast_it_holds(client):
+    host = AdapterHost(client, now=_running_clock(), forecast_min_interval=timedelta(seconds=0.2))  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["2 kW"])
+    await host.stop()
+    assert [post["values"] for post in client.posts] == [[1.0], [2.0]]
 
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
@@ -720,9 +788,11 @@ async def test_a_grid_limit_set_in_the_repeated_hour_of_a_dst_change_is_recorded
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fold", [0, 1])
 async def test_a_forecast_starting_in_the_repeated_hour_of_a_dst_change_starts_at_the_next_slot(
-    client, host, fold
+    client, fold
 ):
     """On the wall clock, 02:50 in the first pass ceiled to 03:00, an hour later than the next quarter-hour (02:00 in the second pass), and 02:10 raised."""
+    # Without an interval between forecasts, so that each is posted at once.
+    host = AdapterHost(client, now=lambda: T0, forecast_min_interval=timedelta(0))  # type: ignore[arg-type]
     await host.start(RecordingAdapter())
     for minute in (10, 50):
         start = datetime(2026, 10, 25, 2, minute, fold=fold, tzinfo=AMSTERDAM)
@@ -730,19 +800,6 @@ async def test_a_forecast_starting_in_the_repeated_hour_of_a_dst_change_starts_a
         post = client.posts[-1]
         assert post["start"] - start.astimezone(timezone.utc) < timedelta(minutes=15)
         assert post["duration"] == timedelta(minutes=45)
-
-
-@pytest.mark.asyncio
-async def test_a_device_forecasting_more_than_once_a_second_is_warned_about_once(
-    client, caplog
-):
-    """Each forecast within the second of the previous one is believed a second later, so these run ahead of the clock, where schedules do not see them."""
-    host = AdapterHost(client, now=lambda: T0)  # type: ignore[arg-type]
-    await host.start(RecordingAdapter())
-    for _ in range(80):
-        await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
-    assert client.posts[-1]["prior"] == T0 + timedelta(seconds=79)
-    assert caplog.text.count("forecasts more than once a second") == 1
 
 
 LORD_HOWE = ZoneInfo("Australia/Lord_Howe")
@@ -808,7 +865,12 @@ async def test_a_grid_limit_that_cannot_be_aligned_is_dropped_with_a_warning_rat
 
 @pytest.mark.asyncio
 async def test_forecasts_around_a_half_hour_dst_change_start_at_the_next_slot(client):
-    host = AdapterHost(client, resolution=timedelta(hours=1), now=lambda: T0)  # type: ignore[arg-type]
+    host = AdapterHost(
+        client,  # type: ignore[arg-type]
+        resolution=timedelta(hours=1),
+        now=lambda: T0,
+        forecast_min_interval=timedelta(0),
+    )
     await host.start(RecordingAdapter())
     for start in AROUND_LORD_HOWE_DST_CHANGES:
         await host.post_forecast("ev-1", start, [timedelta(hours=3)], ["1 kW"])

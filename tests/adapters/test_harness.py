@@ -42,6 +42,8 @@ async def test_posts_reach_the_fake_server(fm_fake, fm_host):
     await fm_host.post_measurement("ev-1", T0, "3.7 kW")
     await fm_host.settle_recordings()
     await fm_host.post_forecast("ev-1", T0, [timedelta(minutes=30)], ["2 kW"])
+    # Within a second of the dummy's own forecast, it is held until that second is over.
+    await fm_host.settle_recordings()
     sensors = fm_fake.sensors_of(fm_host.devices["ev-1"].asset_id)
     # The dummy adapter reports once when it starts, at the wall clock's time.
     (measured,) = [

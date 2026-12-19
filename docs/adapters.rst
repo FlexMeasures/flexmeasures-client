@@ -47,7 +47,8 @@ While it runs, the adapter reports through the host:
 
 - ``host.post_measurement(key, when, "3.7 kW")``: a device's measured power, passed at once to the host's listeners, such as a control loop,
   and recorded on FlexMeasures in the background as the mean over each slot of the host's resolution, once the slot is over;
-- ``host.post_forecast(key, start, durations, values)``: a device's own forecast, resampled to the resolution of its ``power forecast`` sensor;
+- ``host.post_forecast(key, start, durations, values)``: a device's own forecast, resampled to the resolution of its ``power forecast`` sensor,
+  and posted at most once per ``forecast_min_interval`` (a second by default): a forecast sent sooner waits, and only the latest one waiting is posted;
 - ``host.observe_meter(when, "5.2 kW")``: a sample of the site meter, passed to the listeners too, and recorded as measured power is;
 - ``host.set_site_limit("6 kW", start, end)``: a change of the site's grid limit, on consumption by default,
   or on feed-in with ``direction="production"``, or on both alike with ``direction="both"``.
