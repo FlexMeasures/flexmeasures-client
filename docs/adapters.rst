@@ -121,5 +121,3 @@ It is loaded automatically once the client is installed, and a test uses its fix
 Where plugins are not loaded automatically, add ``pytest_plugins = ["flexmeasures_client.testing.plugin"]`` to a ``conftest.py``.
 
 ``flexmeasures_client.testing.DummyAdapter`` is a complete, if trivial, adapter that passes the conformance tests.
-
-
