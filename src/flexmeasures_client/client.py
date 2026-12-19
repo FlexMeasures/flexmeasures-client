@@ -28,6 +28,7 @@ from flexmeasures_client.constants import (
     CONTENT_TYPE_HEADERS,
 )
 from flexmeasures_client.exceptions import (
+    ConcurrentUpdateError,
     ContentTypeError,
     EmailValidationError,
     EmptyPasswordError,
@@ -92,6 +93,10 @@ AUTOMATIONS_MIN_SERVER_VERSION = "1.1.0"
 # an older server refuses ``react`` as an unknown field.
 REACTION_MIN_SERVER_VERSION = "1.2.0"
 
+# How often a write to one attribute (namespace) is tried before giving up,
+# when the server keeps answering 412 (Precondition Failed) because another client changed the attributes in between.
+ATTRIBUTE_UPDATE_MAX_ATTEMPTS = 3
+
 
 def _parse_json_field(data: dict, field_name: str) -> None:
     """Parse a JSON string field in-place if it exists and is a string."""
@@ -119,6 +124,26 @@ def _parse_asset_json_fields(asset: dict) -> None:
 def _parse_sensor_json_fields(sensor: dict) -> None:
     """Parse JSON fields in a sensor dictionary in-place."""
     _parse_json_field(sensor, "attributes")
+
+
+def _namespace_values(attributes: dict, namespace: str, owner: str) -> dict:
+    """Return a copy of what the attributes hold under a namespace, or an empty dictionary if nothing."""
+    values = attributes.get(namespace, {})
+    if not isinstance(values, dict):
+        raise ContentTypeError(
+            f"Expected the {namespace!r} attributes of {owner} to be a dict, but got {type(values)}"
+        )
+    return dict(values)
+
+
+def _check_namespace_values(namespace: str, values: dict) -> None:
+    """Refuse an empty namespace, and values that are not a dictionary."""
+    if not isinstance(namespace, str) or not namespace:
+        raise ValueError("An attribute namespace is a non-empty string.")
+    if not isinstance(values, dict):
+        raise ValueError(
+            f"The values of attribute namespace {namespace!r} are a dict, not {type(values)}."
+        )
 
 
 def _monotonic() -> float:
@@ -2027,6 +2052,50 @@ class FlexMeasuresClient:
 
         return updated_asset
 
+    async def get_asset_attribute_namespace(
+        self, asset_id: int, namespace: str
+    ) -> dict:
+        """Read the attributes an asset keeps under one namespace, such as ``s2``.
+
+        A namespace is a key in the asset's attributes,
+        under which one connector or client keeps its own settings as a dictionary.
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes.
+        :returns:         the namespace's dictionary, or an empty dictionary if the asset has none.
+        :raises ContentTypeError: when the namespace holds something other than a dictionary.
+        """
+        attributes, _ = await self._read_attributes("asset", asset_id)
+        return _namespace_values(attributes, namespace, f"asset {asset_id}")
+
+    async def update_asset_attribute_namespace(
+        self,
+        asset_id: int,
+        namespace: str,
+        values: dict,
+        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> dict:
+        """Replace what an asset keeps under one attribute namespace, leaving its other attributes as they are.
+
+        The asset is read again just before writing, so that only this namespace changes.
+        A server that tags the asset with an ``ETag`` is sent it back in an ``If-Match`` header,
+        so that the write is refused with 412 (Precondition Failed) if another client changed the attributes in between;
+        the asset is then read and written again, up to ``max_attempts`` times in all.
+        An older server sends no ``ETag``, and is written to without ``If-Match``,
+        so that a change by another client between the read and the write can still be lost.
+
+        :param asset_id:     ID of the asset.
+        :param namespace:    key in the asset's attributes, such as ``s2``.
+        :param values:       the namespace's new dictionary, which replaces the old one as a whole.
+        :param max_attempts: how often to read and write before giving up.
+        :returns:            the updated asset, with its JSON fields parsed.
+        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        """
+        _check_namespace_values(namespace, values)
+        return await self._write_attribute(
+            "asset", asset_id, namespace, values, max_attempts
+        )
+
     async def delete_asset(self, asset_id: int, confirm_first: bool = True):
         """Deletes an asset and its sensors & data.
 
@@ -2097,6 +2166,129 @@ class FlexMeasuresClient:
             _parse_sensor_json_fields(updated_sensor)
 
         return updated_sensor
+
+    async def get_sensor_attribute_namespace(
+        self, sensor_id: int, namespace: str
+    ) -> dict:
+        """Read the attributes a sensor keeps under one namespace, such as ``s2``.
+
+        See :meth:`get_asset_attribute_namespace`.
+
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes.
+        :returns:         the namespace's dictionary, or an empty dictionary if the sensor has none.
+        :raises ContentTypeError: when the namespace holds something other than a dictionary.
+        """
+        attributes, _ = await self._read_attributes("sensor", sensor_id)
+        return _namespace_values(attributes, namespace, f"sensor {sensor_id}")
+
+    async def update_sensor_attribute_namespace(
+        self,
+        sensor_id: int,
+        namespace: str,
+        values: dict,
+        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> dict:
+        """Replace what a sensor keeps under one attribute namespace, leaving its other attributes as they are.
+
+        The sensor is read again just before writing, with ``If-Match`` where the server sends an ``ETag``,
+        as described for :meth:`update_asset_attribute_namespace`.
+
+        :param sensor_id:    ID of the sensor.
+        :param namespace:    key in the sensor's attributes, such as ``s2``.
+        :param values:       the namespace's new dictionary, which replaces the old one as a whole.
+        :param max_attempts: how often to read and write before giving up.
+        :returns:            the updated sensor, with its JSON fields parsed.
+        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        """
+        _check_namespace_values(namespace, values)
+        return await self._write_attribute(
+            "sensor", sensor_id, namespace, values, max_attempts
+        )
+
+    async def _read_attributes(
+        self, entity: str, entity_id: int
+    ) -> tuple[dict, str | None]:
+        """Read the attributes of an asset or sensor, with the ``ETag`` the server tagged them with, if any.
+
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :returns:         its attributes, and the ``ETag`` (``None`` from a server that sends none).
+        """
+        body, status, headers = await self.request_with_headers(
+            uri=f"{entity}s/{entity_id}", method="GET"
+        )
+        check_for_status(status, 200)
+        if not isinstance(body, dict):
+            raise ContentTypeError(
+                f"Expected a dict for {entity} {entity_id}, but got {type(body)}"
+            )
+        attributes = body.get("attributes") or {}
+        if isinstance(attributes, str):
+            try:
+                attributes = json.loads(attributes)
+            except json.JSONDecodeError as exception:
+                # Writing back without the attributes that could not be read would lose them.
+                raise ContentTypeError(
+                    f"The attributes of {entity} {entity_id} are not valid JSON: {exception}"
+                ) from exception
+        if not isinstance(attributes, dict):
+            raise ContentTypeError(
+                f"Expected the attributes of {entity} {entity_id} to be a dict, but got {type(attributes)}"
+            )
+        return attributes, headers.get("ETag")
+
+    async def _write_attribute(
+        self,
+        entity: str,
+        entity_id: int,
+        key: str,
+        value: Any,
+        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> dict:
+        """Set one key in the attributes of an asset or sensor, re-reading them first and keeping the other keys.
+
+        With an ``ETag`` from the read, the write is conditional (``If-Match``), and retried after a 412.
+
+        :param entity:                 ``asset`` or ``sensor``.
+        :param entity_id:              its ID.
+        :param key:                    the attribute to set.
+        :param value:                  its new value.
+        :param max_attempts:           how often to read and write before giving up.
+        :returns:                      the updated asset or sensor, with its JSON fields parsed.
+        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        """
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        for attempt in range(1, max_attempts + 1):
+            attributes, etag = await self._read_attributes(entity, entity_id)
+            attributes[key] = value
+            body, status, _ = await self.request_with_headers(
+                uri=f"{entity}s/{entity_id}",
+                json_payload={"attributes": json.dumps(attributes)},
+                method="PATCH",
+                extra_headers={"If-Match": etag} if etag is not None else None,
+                pass_through_statuses=frozenset({412}),
+            )
+            if status == 412:
+                self.logger.debug(
+                    f"The attributes of {entity} {entity_id} changed since they were read (attempt {attempt} of {max_attempts}); reading them again."
+                )
+                continue
+            check_for_status(status, 200)
+            if not isinstance(body, dict):
+                raise ContentTypeError(
+                    f"Expected a dict for {entity} {entity_id}, but got {type(body)}"
+                )
+            if entity == "asset":
+                _parse_asset_json_fields(body)
+            else:
+                _parse_sensor_json_fields(body)
+            return body
+        raise ConcurrentUpdateError(
+            f"Could not update the {key!r} attribute of {entity} {entity_id}: "
+            f"its attributes changed between reading and writing in each of {max_attempts} attempts (HTTP 412 Precondition Failed)."
+        )
 
     async def delete_sensor(self, sensor_id: int, confirm_first: bool = True):
         """Deletes a sensor and its data.

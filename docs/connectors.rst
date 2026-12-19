@@ -34,3 +34,33 @@ when the app has an ``app_context``, the daemon runs within it, and its ``instan
             await self.stop_async.wait()
 
     MatterDaemon(app, overrides={"server_url": server_url}).run()
+
+
+Keeping a connector's attributes under a namespace
+--------------------------------------------------
+
+A connector often keeps details about its devices in the attributes of their assets and sensors.
+Keep them under one key of your own, a namespace, such as ``s2`` for the S2 connector,
+so that they do not mix with what other connectors and users keep there.
+A FlexMeasures host can list such namespaces in a server setting.
+
+Asset and sensor PATCH replace the attributes as a whole,
+so a connector that reads the attributes, changes its own part and writes them back can undo a change another client made in between.
+The client's namespace helpers keep that window small, and close it where the server allows:
+
+.. code-block:: python
+
+    details = await client.get_asset_attribute_namespace(asset_id, "s2")  # {} if there are none yet
+    details["resource-id"] = resource_id
+    await client.update_asset_attribute_namespace(asset_id, "s2", details)
+
+``get_sensor_attribute_namespace`` and ``update_sensor_attribute_namespace`` do the same for a sensor.
+
+An update reads the asset or sensor again just before writing, and replaces only its own namespace in the attributes, keeping every other key as just read.
+A server that sends an ``ETag`` with the asset or sensor is sent it back in an ``If-Match`` header,
+so that it refuses the write with 412 (Precondition Failed) if the attributes changed after they were read;
+the update then reads and writes again, up to three times in all (``max_attempts``), and raises a ``flexmeasures_client.exceptions.ConcurrentUpdateError`` after that.
+An older server sends no ``ETag``, and is written to as before, without ``If-Match``.
+
+To send other headers, or to read the response headers of your own requests, use ``client.request(..., extra_headers={...})`` and ``client.request_with_headers(...)``,
+which also returns the response headers.

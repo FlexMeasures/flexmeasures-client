@@ -81,3 +81,15 @@ class RequestOutcomeUnknownError(ConnectionError):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class ConcurrentUpdateError(Exception):
+    """Raised when attributes could not be written because another client kept changing them in between.
+
+    The server answered each attempt with 412 (Precondition Failed),
+    as the attributes changed after they were read.
+    """
+
+    def __init__(self, message):
+        self.message = message
+        super().__init__(self.message)
