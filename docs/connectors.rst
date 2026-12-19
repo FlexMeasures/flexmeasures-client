@@ -56,13 +56,18 @@ The client's namespace helpers keep that window small, and close it where the se
 
 ``get_sensor_attribute_namespace`` and ``update_sensor_attribute_namespace`` do the same for a sensor.
 
-An update reads the asset or sensor again just before writing, and replaces only its own namespace in the attributes, keeping every other key as just read.
-A server that sends an ``ETag`` with the asset or sensor is sent it back in an ``If-Match`` header,
-so that it refuses the write with 412 (Precondition Failed) if the attributes changed after they were read;
-the update then reads and writes again, up to three times in all (``max_attempts``), and raises a ``flexmeasures_client.exceptions.ConcurrentUpdateError`` after that.
-An older server sends no ``ETag``, and is written to as before, without ``If-Match``.
+From FlexMeasures 1.3 on, the helpers read and write the namespace alone, with the ``namespace`` parameter of the asset and sensor endpoints (``?namespace=s2``),
+so the server keeps every other attribute and field as they are.
+An update reads the namespace's ``ETag`` just before writing and sends it back in an ``If-Match`` header,
+so that the server refuses the write with 412 (Precondition Failed) if another client changed the namespace after it was read;
+a change to another namespace does not count.
+The update then reads and writes again, up to three times in all (``max_attempts``), and raises a ``flexmeasures_client.exceptions.ConcurrentUpdateError`` after that.
+It returns the namespace's new dictionary.
+
+An older server gets the whole attributes: the update reads the asset or sensor again just before writing, and replaces only its own namespace in them, keeping every other key as just read.
+Where that server sends an ``ETag``, it is sent back in ``If-Match`` and a 412 is retried in the same way; a server that sends none is written to as before, without ``If-Match``.
 A proxy in front of the server that compresses its responses, such as nginx with gzip, marks the ``ETag`` weak (``W/"..."``);
-as a weak ``ETag`` never matches ``If-Match``, the update sends it back as the strong ``ETag`` the server made.
+the update sends it back as the strong ``ETag`` the server made, which every server matches (from FlexMeasures 1.3 on, the weak form matches too).
 
 To send other headers, or to read the response headers of your own requests, use ``client.request(..., extra_headers={...})`` and ``client.request_with_headers(...)``,
 which also returns the response headers.

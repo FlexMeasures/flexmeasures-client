@@ -15,9 +15,11 @@ ASSET_URL = "http://localhost:5000/api/v3_0/assets/1"
 SENSOR_URL = "http://localhost:5000/api/v3_0/sensors/2"
 
 
-def make_client() -> FlexMeasuresClient:
+def make_client(server_version: str = "1.2.0") -> FlexMeasuresClient:
+    """A client of a server of this version: before 1.3.0, the helpers read and write the whole attributes."""
     client = FlexMeasuresClient(email="test@test.test", password="test")
     client.access_token = "test-token"
+    client.server_version = server_version
     return client
 
 
@@ -93,7 +95,7 @@ async def test_update_replaces_only_own_namespace_and_keeps_others_from_fresh_re
             "custom-scheduler": "x",
             "other-client": {"added": "meanwhile"},
         }
-        assert updated["attributes"] == {"s2": {"new": 1}}
+        assert updated == {"new": 1}
         await client.close()
 
 
@@ -227,4 +229,89 @@ async def test_request_sends_extra_headers_and_request_with_headers_returns_them
         assert first.kwargs["headers"]["X-Test"] == "1"
         assert first.kwargs["headers"]["Authorization"] == "test-token"
         assert "X-Test" not in second.kwargs["headers"]
+        await client.close()
+
+
+# From FlexMeasures 1.3 on, the helpers read and write one namespace with ?namespace=, with an ETag of that namespace alone.
+
+ASSET_S2_URL = f"{ASSET_URL}?namespace=s2"
+SENSOR_S2_URL = f"{SENSOR_URL}?namespace=s2"
+
+
+@pytest.mark.asyncio
+async def test_get_namespace_reads_only_the_namespace():
+    with aioresponses() as m:
+        client = make_client("1.3.0")
+        m.get(ASSET_S2_URL, status=200, payload={"resource-id": "abc"})
+        assert await client.get_asset_attribute_namespace(1, "s2") == {
+            "resource-id": "abc"
+        }
+        assert ("GET", URL(ASSET_URL)) not in m.requests
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_update_namespace_sends_only_the_namespace_with_if_match():
+    with aioresponses() as m:
+        client = make_client("1.3.0")
+        m.get(SENSOR_S2_URL, status=200, payload={"a": 0}, headers={"ETag": '"n1"'})
+        m.patch(SENSOR_S2_URL, status=200, payload={"a": 1}, headers={"ETag": '"n2"'})
+        updated = await client.update_sensor_attribute_namespace(2, "s2", {"a": 1})
+        assert updated == {"a": 1}
+        [call] = patches(m, SENSOR_S2_URL)
+        assert call.kwargs["json"] == {"a": 1}
+        assert call.kwargs["headers"]["If-Match"] == '"n1"'
+        # Nothing but the namespace is read or written: the server keeps the other attributes.
+        assert ("GET", URL(SENSOR_URL)) not in m.requests
+        assert patches(m, SENSOR_URL) == []
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_update_namespace_retries_after_412_with_a_fresh_etag():
+    with aioresponses() as m:
+        client = make_client("1.3.0")
+        m.get(ASSET_S2_URL, status=200, payload={}, headers={"ETag": '"n1"'})
+        m.patch(ASSET_S2_URL, status=412, payload={"message": "Precondition Failed"})
+        m.get(ASSET_S2_URL, status=200, payload={"b": 2}, headers={"ETag": 'W/"n2"'})
+        m.patch(ASSET_S2_URL, status=200, payload={"a": 1})
+        assert await client.update_asset_attribute_namespace(1, "s2", {"a": 1}) == {
+            "a": 1
+        }
+        first, second = patches(m, ASSET_S2_URL)
+        assert first.kwargs["headers"]["If-Match"] == '"n1"'
+        assert second.kwargs["headers"]["If-Match"] == '"n2"'
+        assert second.kwargs["json"] == {"a": 1}
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_update_namespace_gives_up_after_max_attempts():
+    with aioresponses() as m:
+        client = make_client("1.3.0")
+        for version in range(2):
+            m.get(
+                ASSET_S2_URL,
+                status=200,
+                payload={},
+                headers={"ETag": f'"n{version}"'},
+            )
+            m.patch(
+                ASSET_S2_URL, status=412, payload={"message": "Precondition Failed"}
+            )
+        with pytest.raises(ConcurrentUpdateError, match="2 attempts"):
+            await client.update_asset_attribute_namespace(
+                1, "s2", {"a": 1}, max_attempts=2
+            )
+        assert len(patches(m, ASSET_S2_URL)) == 2
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_namespace_not_a_dict_from_a_namespace_read():
+    with aioresponses() as m:
+        client = make_client("1.3.0")
+        m.get(ASSET_S2_URL, status=200, payload="oops")
+        with pytest.raises(ContentTypeError):
+            await client.get_asset_attribute_namespace(1, "s2")
         await client.close()
