@@ -382,3 +382,99 @@ async def test_a_step_the_server_answers_with_a_client_error_is_given_up_on_afte
     assert len(_posts(fm)) == measurements.ATTEMPTS
     assert "Giving up" in caplog.text
     assert recorder._pending[7] == {}
+
+
+def _answered(status: int, headers: dict | None = None) -> ConnectionError:
+    """The ConnectionError the client raises for a 4xx answer, with the answer as its cause."""
+    request = RequestInfo(
+        URL("http://fm/api/v3_0/sensors/7/data"),
+        "POST",
+        CIMultiDictProxy(CIMultiDict()),
+    )
+    error = ConnectionError(
+        f"Error occurred while communicating with the API: {status}"
+    )
+    error.__cause__ = ClientResponseError(
+        request, (), status=status, headers=CIMultiDictProxy(CIMultiDict(headers or {}))
+    )
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 403, 404, 422])
+async def test_a_step_refused_with_a_client_error_is_given_up_on_after_a_few_tries(
+    status, caplog
+):
+    recorder, fm = _recorder()
+    fm.post_sensor_data.side_effect = _answered(status)
+    with patch.object(measurements, "RETRY_AFTER", timedelta(milliseconds=5)):
+        await recorder.add(7, T, 1000, now=T + Q)
+        await asyncio.wait_for(recorder.settle(), timeout=2)
+    assert len(_posts(fm)) == measurements.ATTEMPTS
+    assert "Giving up" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        _answered(401),
+        _answered(429),
+        # A 401 with a message, as FlexMeasures answers an expired token the client could not renew.
+        ValueError("Request failed with status code 401: Unauthorized"),
+    ],
+)
+async def test_a_step_answered_with_an_expired_token_or_a_rate_limit_is_kept_like_one_the_server_could_not_be_reached_for(
+    error, caplog
+):
+    """Counted as refused tries, a 401 or 429 lost a step's measured power after three tries, although FlexMeasures would have taken it a while later."""
+    recorder, fm = _recorder()
+    calls = {"n": 0}
+
+    async def refused_for_a_while(sensor_id, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2 * measurements.ATTEMPTS:
+            raise error
+
+    fm.post_sensor_data.side_effect = refused_for_a_while
+    with patch.object(measurements, "RETRY_AFTER", timedelta(milliseconds=5)):
+        await recorder.add(7, T, 1000, now=T + Q)
+        for i in range(1, 2 * measurements.ATTEMPTS + 1):
+            await recorder.add(
+                7, T + Q + timedelta(seconds=i), 1000, now=T + Q + timedelta(seconds=i)
+            )
+        await asyncio.wait_for(recorder.settle(), timeout=2)
+    assert "Giving up" not in caplog.text
+    assert recorder._pending[7].get(T) is None
+    assert [p["start"] for p in _posts(fm)].count(T) == 2 * measurements.ATTEMPTS + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_after", ["0.2", "HTTP-DATE"], ids=["seconds", "http-date"]
+)
+async def test_a_step_answered_with_a_rate_limit_is_tried_again_after_the_wait_the_server_asks_for(
+    retry_after,
+):
+    recorder, fm = _recorder()
+    if retry_after == "HTTP-DATE":
+        from email.utils import format_datetime
+
+        retry_after = format_datetime(
+            datetime.now(timezone.utc) + timedelta(seconds=1.2), usegmt=True
+        )
+    tries: list[float] = []
+
+    async def rate_limited_once(sensor_id, **kwargs):
+        tries.append(asyncio.get_running_loop().time())
+        if len(tries) == 1:
+            raise _answered(429, {"Retry-After": retry_after})
+
+    fm.post_sensor_data.side_effect = rate_limited_once
+    with patch.object(measurements, "RETRY_AFTER", timedelta(milliseconds=5)):
+        await recorder.add(7, T, 1000, now=T + Q)
+        await asyncio.wait_for(recorder.settle(), timeout=5)
+    assert len(tries) == 2
+    # Not the 5 ms of RETRY_AFTER: the wait asked for (an HTTP date has whole seconds, so at least 0.2 s from now).
+    assert tries[1] - tries[0] >= 0.19
+    assert recorder._pending[7] == {}

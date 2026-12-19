@@ -6,6 +6,7 @@ Each sensor gets one value per step of its resolution.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 from logging import Logger, getLogger
@@ -20,6 +21,7 @@ from flexmeasures_client.exceptions import (
     JobFailedError,
     WrongAPIVersionError,
 )
+from flexmeasures_client.response_handling import parse_retry_after
 
 _LOGGER = getLogger(__name__)
 
@@ -34,7 +36,11 @@ ATTEMPTS = 3
 RETRY_AFTER = timedelta(seconds=30)
 
 #: How long a step is kept while the server cannot be reached at all: that is no refusal of the step, so it is not counted as a try.
+#: A step answered with a 401 (an expired token, which the client renews) or a 429 (a rate limit) is kept the same way.
 KEPT_WHILE_UNREACHABLE = timedelta(hours=24)
+
+#: The answers that refuse the step itself, so that trying it again a few times is all that is worth doing.
+REFUSING_STATUSES = frozenset({400, 403, 404, 422})
 
 #: The exceptions a post can raise when there is no defect in this code.
 POST_FAILURES = (
@@ -64,7 +70,9 @@ class MeasurementRecorder:
     Recording happens in the background, so the resource manager does not wait for FlexMeasures before its measurement is acknowledged.
     Per sensor, only one post runs at a time.
     If a step could not be recorded, it is tried again a while later.
-    After a few failed tries, it is given up on.
+    After a few tries the server refused (a 400, 403, 404 or 422), it is given up on.
+    While the server cannot be reached, or asks to wait (a 401 for an expired token, which the client renews, or a 429 for a rate limit),
+    the step is kept, for up to a day; after a 429, nothing is posted on that sensor until the ``Retry-After`` the server sent is over.
 
     The server creates one recorder and hands it to each CEM.
     So the recorder outlives the reconnections of a resource manager, which a co-simulation makes every round.
@@ -101,6 +109,8 @@ class MeasurementRecorder:
         self._pending: dict[int, dict[datetime, list[float]]] = defaultdict(dict)
         self._attempts: dict[int, dict[datetime, int]] = defaultdict(dict)
         self._retrying: set[int] = set()
+        #: Per sensor, until when (on the event loop's clock) the server asked not to post, with a rate limit (429 with ``Retry-After``).
+        self._held_until: dict[int, float] = {}
         #: The recorded steps per sensor, in recording order, which is roughly chronological.
         self._recorded: dict[int, dict[datetime, None]] = defaultdict(dict)
         self._locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -161,7 +171,10 @@ class MeasurementRecorder:
             over = sorted(
                 step for step in self._pending[sensor_id] if step + resolution <= now
             )
-            failed = False
+            # While the server's rate limit lasts, nothing is posted; the retry posts it afterwards.
+            failed = self._held(sensor_id) > 0 and bool(over)
+            if failed:
+                over = []
             for step in over:
                 samples = self._pending[sensor_id][step]
                 try:
@@ -173,14 +186,25 @@ class MeasurementRecorder:
                         unit=S2_POWER_UNIT,
                         prior=step + resolution,
                     )
-                except ConnectionError as exc:
+                except (ConnectionError, ValueError) as exc:
                     failed = True
-                    if _refused(exc):
-                        # The server answered, refusing the post (such as a 404 for a sensor deleted since): a try like any other refusal.
+                    status = _status(exc)
+                    if status in REFUSING_STATUSES or (
+                        isinstance(exc, ValueError) and status not in (401, 429)
+                    ):
+                        # The server answered, refusing the post (such as a 404 for a sensor deleted since, or a 422 with its message):
+                        # a try like any other refusal.
                         if not self._count_attempt(sensor_id, step, samples, exc):
                             self._done_with(sensor_id, step)
                         continue
-                    # The server cannot be reached: keep the step, and this sensor's later ones, until it can, within a day.
+                    # The server cannot be reached, or asks to wait (an expired token or a rate limit):
+                    # keep the step, and this sensor's later ones, until it can, within a day.
+                    if status == 429:
+                        wait = parse_retry_after(_header(exc, "Retry-After"))
+                        if wait is not None:
+                            self._held_until[sensor_id] = (
+                                asyncio.get_running_loop().time() + wait
+                            )
                     if step + resolution >= now - KEPT_WHILE_UNREACHABLE:
                         if step not in self._attempts[sensor_id]:
                             self._attempts[sensor_id][step] = 0
@@ -240,8 +264,22 @@ class MeasurementRecorder:
         self._attempts[sensor_id].pop(step, None)
         self._recorded[sensor_id][step] = None
 
+    def _held(self, sensor_id: int) -> float:
+        """How many seconds are left of the wait the server asked for with its latest rate limit on this sensor."""
+        until = self._held_until.get(sensor_id)
+        if until is None:
+            return 0.0
+        left = until - asyncio.get_running_loop().time()
+        if left <= 0:
+            del self._held_until[sensor_id]
+            return 0.0
+        return left
+
     async def _retry(self, sensor_id: int, now: datetime) -> None:
-        await asyncio.sleep(RETRY_AFTER.total_seconds())
+        """Try again after the wait the server asked for, if it asked for one, and otherwise after ``RETRY_AFTER``."""
+        await asyncio.sleep(self._held(sensor_id) or RETRY_AFTER.total_seconds())
+        while self._held(sensor_id):
+            await asyncio.sleep(self._held(sensor_id))
         self._retrying.discard(sensor_id)
         await self.record(sensor_id, now)
 
@@ -275,10 +313,28 @@ class MeasurementRecorder:
             del recorded[oldest]
 
 
-def _refused(exc: ConnectionError) -> bool:
-    """Whether a ConnectionError from the client stands for an answer refusing the request (HTTP 4xx), rather than no answer."""
+def _status(exc: Exception) -> int | None:
+    """The HTTP status of the answer a failed post got, or None if it got no answer, as far as the client's error tells.
+
+    The client raises a ConnectionError caused by the ClientResponseError for an answer without a message,
+    and a ValueError naming the status for one with a message.
+    """
     cause = exc.__cause__
-    return isinstance(cause, ClientResponseError) and 400 <= cause.status < 500
+    if isinstance(cause, ClientResponseError):
+        return cause.status
+    if isinstance(exc, ValueError):
+        named = re.match(r"Request failed with status code (\d{3})\b", str(exc))
+        if named:
+            return int(named.group(1))
+    return None
+
+
+def _header(exc: Exception, name: str) -> str | None:
+    """A header of the answer a failed post got, if the client's error carries it."""
+    cause = exc.__cause__
+    if isinstance(cause, ClientResponseError) and cause.headers is not None:
+        return cause.headers.get(name)
+    return None
 
 
 def step_of(moment: datetime, resolution: timedelta) -> datetime:
