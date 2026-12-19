@@ -55,7 +55,7 @@ While it runs, the adapter reports through the host:
 Every power is a string with its unit, such as ``"11 kW"``; a bare number is refused, as its unit would be implied.
 Datetimes are timezone-aware.
 A ``Limit`` asks a device to keep its power within ``[lower, upper]`` from ``start`` until ``end``,
-and says why: ``"plan"``, ``"react"``, ``"grid-limit"``, ``"ramp"`` or ``"failsafe"``.
+and says why: ``"plan"``, ``"react"``, ``"hold"``, ``"group-limit"``, ``"grid-limit"``, ``"ramp"`` or ``"failsafe"``.
 
 Registering a device creates an asset for it, found again by the adapter's name and the device's key,
 with three sensors: ``power`` (where FlexMeasures writes the device's schedule), ``measured power`` and ``power forecast``.
@@ -111,8 +111,8 @@ Subclass ``AdapterConformance`` with a ``make_adapter`` fixture and a way to rea
 
 The conformance tests check that devices are registered with their sensors, and found again after a restart;
 that limits are applied, replaced, and refused for an unknown device; that the failsafe limit is applied;
-that measurements and forecasts reach FlexMeasures; and that a stopped adapter stops reporting.
-Set ``reports_forecasts = False`` on the subclass for devices that make no forecast,
+that measurements reach the host and forecasts reach FlexMeasures; and that a stopped adapter stops measuring and reporting.
+Set ``reports_measurements = False`` or ``reports_forecasts = False`` on the subclass for devices that measure or forecast nothing,
 and override ``provoke_reports`` to make devices report sooner than they would by themselves.
 The tests need ``pytest-asyncio``.
 

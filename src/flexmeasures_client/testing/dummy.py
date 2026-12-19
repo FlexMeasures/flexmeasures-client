@@ -47,7 +47,8 @@ class DummyAdapter:
     A device's demand is the quantity in its ``demand`` attribute, or else its highest capacity.
 
     :param devices:         The devices to announce.
-    :param report_interval: Seconds between reports of each device's power and forecast.
+    :param report_interval: Seconds between reports of each device's power and forecast; at least a second against a real server,
+                            as the host believes a device's forecasts at least a second apart (see :meth:`AdapterHost.post_forecast`).
     :param forecast_length: How far ahead each forecast reaches.
     :param now:             The clock; UTC wall time by default.
     """
@@ -58,7 +59,7 @@ class DummyAdapter:
     def __init__(
         self,
         devices: Sequence[DeviceInfo] = DEFAULT_DEVICES,
-        report_interval: float = 0.05,
+        report_interval: float = 1.0,
         forecast_length: timedelta = timedelta(hours=1),
         now: Callable[[], datetime] | None = None,
     ):

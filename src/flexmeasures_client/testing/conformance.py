@@ -316,9 +316,14 @@ class AdapterConformance:
         # Let a report already under way land.
         await asyncio.sleep(self.quiet_period)
         posts = len(run.fm.posts)
+        # Measured power reaches FlexMeasures only once its slot is over, so whether the adapter still measures shows in the host.
+        measured = dict(run.host.last_measurements)
         await asyncio.sleep(self.quiet_period)
         assert (
             len(run.fm.posts) == posts
         ), "The adapter kept reporting after it was stopped."
+        assert (
+            run.host.last_measurements == measured
+        ), "The adapter kept measuring after it was stopped."
         # Stopping again, as the host does when the run closes, is harmless.
         await _within(run.adapter.stop(), self.start_stop_timeout, "stop again")

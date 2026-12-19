@@ -1,11 +1,17 @@
 """The test harness: the fake server through the real client, the simulated site, and the plugin's fixtures."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from flexmeasures_client.adapters import AdapterHost, DeviceInfo
-from flexmeasures_client.testing import DummyAdapter, FakeFlexMeasures, SimulatedSite
+from flexmeasures_client.testing import (
+    AdapterConformance,
+    DummyAdapter,
+    FakeFlexMeasures,
+    SimulatedSite,
+)
 
 T0 = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
 EV = DeviceInfo(
@@ -174,3 +180,42 @@ async def test_simulated_site_feeds_the_meter(fm_client):
 
 def test_plugin_site_fixture(fm_site):
     assert fm_site.meter(T0) == "0 W"
+
+
+class LeakyAdapter(DummyAdapter):
+    """Stops its reports when stopped, but its measurements run on, as an adapter whose measuring task is not cancelled."""
+
+    async def start(self, host):
+        await super().start(host)
+        self._measuring = asyncio.create_task(self._measure(host))
+
+    async def _measure(self, host):
+        while True:
+            for info in self.devices:
+                await host.post_measurement(
+                    info.key, datetime.now(timezone.utc), "1 kW"
+                )
+            await asyncio.sleep(0.02)
+
+    async def stop(self):
+        await super().stop()
+        # (the measuring task is left running)
+
+    async def close(self):
+        self._measuring.cancel()
+
+
+@pytest.mark.asyncio
+async def test_the_conformance_tests_notice_an_adapter_that_keeps_measuring_after_it_is_stopped():
+    """Measured power reaches FlexMeasures only once its slot is over, so watching the posts alone let such an adapter pass."""
+    from flexmeasures_client.testing.conformance import _Run
+
+    async with FakeFlexMeasures() as fm:
+        adapter = LeakyAdapter(devices=[EV], report_interval=0.02)
+        run = await _Run(fm, adapter, {}, timeout=5).start()
+        try:
+            with pytest.raises(AssertionError, match="kept measuring"):
+                await AdapterConformance().test_stop_ends_reporting(run)
+        finally:
+            await adapter.close()
+            await run.close()

@@ -93,6 +93,22 @@ def _iso_duration(duration: timedelta) -> str:
     return f"PT{seconds}S"
 
 
+def _align(moment: datetime, step: timedelta, how: str) -> pd.Timestamp:
+    """Return a moment floored (``how="floor"``) or ceiled (``how="ceil"``) to a step of the moment's own clock.
+
+    Where the moment's UTC offset is a whole number of steps, as for 15-minute or hourly steps in most timezones,
+    the step boundaries are the same in UTC, so it is aligned in UTC, and returned in UTC:
+    in the repeated hour of an autumn DST change, aligning on the wall clock would raise (the boundary is ambiguous) or skip that hour's first pass,
+    and Python subtracts two datetimes of one timezone on the wall clock.
+    """
+    at = pd.Timestamp(moment)
+    step = pd.Timedelta(step)
+    offset = at.utcoffset()
+    if offset is not None and offset % step == pd.Timedelta(0):
+        return getattr(at.tz_convert("UTC"), how)(step)
+    return getattr(at, how)(step)
+
+
 def _attributes(asset: Mapping) -> dict:
     attributes = asset.get("attributes")
     return dict(attributes) if isinstance(attributes, Mapping) else {}
@@ -198,6 +214,8 @@ class AdapterHost:
         #: Per forecast sensor, the belief time of the latest forecast posted to it, and a lock that keeps its posts in order (see :meth:`post_forecast`).
         self._forecast_priors: dict[int, datetime] = {}
         self._forecast_locks: dict[int, asyncio.Lock] = {}
+        #: The forecast sensors whose belief times ran more than a minute ahead of the clock, warned about once.
+        self._forecasts_ahead: set[int] = set()
         #: Records measured power in the background, per slot rather than per sample (see :meth:`post_measurement`).
         self._recorder = MeasurementRecorder(
             _CurrentClient(self),  # type: ignore[arg-type]
@@ -547,6 +565,7 @@ class AdapterHost:
         Pass the belief time of a scheduling request about to be triggered as ``prior``, so that its schedule sees this forecast:
         believed later than the request, it would not count.
         A forecast within the same second as the device's previous one is believed a second after it, as FlexMeasures keeps belief times to the second.
+        So a device that forecasts more than once a second has its forecasts believed ever further ahead of the clock, where schedules no longer see them.
 
         The forecast is a series of constant powers, ``values[i]`` for ``durations[i]``, back to back from ``start``.
         It is resampled to the resolution of the device's forecast sensor (see :meth:`forecast_resolution`), as the duration-weighted mean over each slot it covers completely;
@@ -581,7 +600,7 @@ class AdapterHost:
         if not segments:
             return 0
         resolution = pd.Timedelta(self.forecast_resolution(key))
-        first = pd.Timestamp(start).ceil(resolution)
+        first = _align(start, resolution, "ceil")
         end = segments[-1][1]
         slot_values = []
         slot = first
@@ -614,6 +633,15 @@ class AdapterHost:
                 microsecond=0
             ) <= previous.replace(microsecond=0):
                 believed = previous.replace(microsecond=0) + timedelta(seconds=1)
+                if (
+                    believed - self._now() > timedelta(minutes=1)
+                    and sensor not in self._forecasts_ahead
+                ):
+                    self._forecasts_ahead.add(sensor)
+                    self.logger.warning(
+                        f"Device {key!r} forecasts more than once a second, so its forecasts are believed ever further ahead of the clock "
+                        f"(now {believed - self._now()}), where schedules do not see them yet."
+                    )
             await self.client.post_sensor_data(
                 sensor,
                 start=first.to_pydatetime(),
@@ -779,8 +807,8 @@ class AdapterHost:
             step = await self._limit_resolution(sensor_id)
             posted_start, posted_end = start, end
             if step > timedelta(0):
-                posted_start = pd.Timestamp(start).floor(step).to_pydatetime()
-                posted_end = pd.Timestamp(end).ceil(step).to_pydatetime()
+                posted_start = _align(start, step, "floor").to_pydatetime()
+                posted_end = _align(end, step, "ceil").to_pydatetime()
             try:
                 await self.client.post_sensor_data(
                     sensor_id,

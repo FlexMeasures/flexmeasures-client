@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from logging import Logger, getLogger
 
 import pandas as pd
+from aiohttp import ClientResponseError
 
 from flexmeasures_client.client import FlexMeasuresClient
 from flexmeasures_client.exceptions import (
@@ -173,8 +174,13 @@ class MeasurementRecorder:
                         prior=step + resolution,
                     )
                 except ConnectionError as exc:
-                    # The server cannot be reached: keep the step, and this sensor's later ones, until it can, within a day.
                     failed = True
+                    if _refused(exc):
+                        # The server answered, refusing the post (such as a 404 for a sensor deleted since): a try like any other refusal.
+                        if not self._count_attempt(sensor_id, step, samples, exc):
+                            self._done_with(sensor_id, step)
+                        continue
+                    # The server cannot be reached: keep the step, and this sensor's later ones, until it can, within a day.
                     if step + resolution >= now - KEPT_WHILE_UNREACHABLE:
                         if step not in self._attempts[sensor_id]:
                             self._attempts[sensor_id][step] = 0
@@ -195,32 +201,44 @@ class MeasurementRecorder:
                     )
                 except POST_FAILURES as exc:
                     failed = True
-                    attempts = self._attempts[sensor_id].get(step, 0) + 1
-                    if attempts < ATTEMPTS:
-                        self._attempts[sensor_id][step] = attempts
-                        self._logger.warning(
-                            "Could not record measured power on sensor %s for %s; trying again later: %s",
-                            sensor_id,
-                            step,
-                            exc,
-                        )
+                    if self._count_attempt(sensor_id, step, samples, exc):
                         continue
-                    self._logger.error(
-                        "Giving up recording %s W of measured power on sensor %s for %s after %s tries: %s",
-                        samples,
-                        sensor_id,
-                        step,
-                        attempts,
-                        exc,
-                    )
-                del self._pending[sensor_id][step]
-                self._attempts[sensor_id].pop(step, None)
-                self._recorded[sensor_id][step] = None
+                self._done_with(sensor_id, step)
             self._forget_before(sensor_id, now - REMEMBERED_FOR)
         # One retry per sensor at a time: while the server cannot be reached, every new measurement fails too, and each would start another.
         if failed and sensor_id not in self._retrying:
             self._retrying.add(sensor_id)
             self._in_background(self._retry(sensor_id, now))
+
+    def _count_attempt(
+        self, sensor_id: int, step: datetime, samples: list[float], exc: Exception
+    ) -> bool:
+        """Count a refused try to record a step; return whether to try again later, or else log that it is given up on."""
+        attempts = self._attempts[sensor_id].get(step, 0) + 1
+        if attempts < ATTEMPTS:
+            self._attempts[sensor_id][step] = attempts
+            self._logger.warning(
+                "Could not record measured power on sensor %s for %s; trying again later: %s",
+                sensor_id,
+                step,
+                exc,
+            )
+            return True
+        self._logger.error(
+            "Giving up recording %s W of measured power on sensor %s for %s after %s tries: %s",
+            samples,
+            sensor_id,
+            step,
+            attempts,
+            exc,
+        )
+        return False
+
+    def _done_with(self, sensor_id: int, step: datetime) -> None:
+        """Forget a pending step, recorded or given up on, and remember it as recorded."""
+        del self._pending[sensor_id][step]
+        self._attempts[sensor_id].pop(step, None)
+        self._recorded[sensor_id][step] = None
 
     async def _retry(self, sensor_id: int, now: datetime) -> None:
         await asyncio.sleep(RETRY_AFTER.total_seconds())
@@ -255,6 +273,12 @@ class MeasurementRecorder:
             if oldest >= cutoff:
                 break
             del recorded[oldest]
+
+
+def _refused(exc: ConnectionError) -> bool:
+    """Whether a ConnectionError from the client stands for an answer refusing the request (HTTP 4xx), rather than no answer."""
+    cause = exc.__cause__
+    return isinstance(cause, ClientResponseError) and 400 <= cause.status < 500
 
 
 def step_of(moment: datetime, resolution: timedelta) -> datetime:

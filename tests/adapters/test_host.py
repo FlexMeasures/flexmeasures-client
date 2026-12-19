@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -690,3 +691,55 @@ async def test_a_second_forecast_within_the_same_second_is_believed_a_second_lat
     first, second = client.posts
     assert first["prior"] == T0
     assert second["prior"] == T0 + timedelta(seconds=1)
+
+
+AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+#: 02:10 in the second pass of the hour repeated when summer time ends in Amsterdam (01:10 UTC).
+IN_THE_REPEATED_HOUR = datetime(2026, 10, 25, 2, 10, fold=1, tzinfo=AMSTERDAM)
+
+
+@pytest.mark.asyncio
+async def test_a_grid_limit_set_in_the_repeated_hour_of_a_dst_change_is_recorded_and_blocks_nothing():
+    """Aligning 02:10 to a 15-minute sensor on the wall clock raised (02:00 is ambiguous), before the post, so the limit stayed first in line:
+    every later limit, and every scheduling request recording the limits first, raised the same error.
+    """
+    client = StubClient()
+    client.sensors[43] = {"id": 43, "event_resolution": "PT15M"}
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: IN_THE_REPEATED_HOUR)  # type: ignore[arg-type]
+    # Python adds to a datetime on its wall clock, which would leave the repeated hour: add in UTC.
+    end = IN_THE_REPEATED_HOUR.astimezone(timezone.utc) + timedelta(minutes=40)
+    await host.set_site_limit("6 kW", IN_THE_REPEATED_HOUR, end)
+    await host.set_site_limit("8 kW", T0, T0 + timedelta(hours=1))
+    first, second = client.posts
+    assert first["start"] == datetime(2026, 10, 25, 1, 0, tzinfo=timezone.utc)
+    assert first["duration"] == timedelta(hours=1)
+    assert second["start"] == T0
+    assert not host.site_limit_unrecorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fold", [0, 1])
+async def test_a_forecast_starting_in_the_repeated_hour_of_a_dst_change_starts_at_the_next_slot(
+    client, host, fold
+):
+    """On the wall clock, 02:50 in the first pass ceiled to 03:00, an hour later than the next quarter-hour (02:00 in the second pass), and 02:10 raised."""
+    await host.start(RecordingAdapter())
+    for minute in (10, 50):
+        start = datetime(2026, 10, 25, 2, minute, fold=fold, tzinfo=AMSTERDAM)
+        await host.post_forecast("ev-1", start, [timedelta(hours=1)], ["1 kW"])
+        post = client.posts[-1]
+        assert post["start"] - start.astimezone(timezone.utc) < timedelta(minutes=15)
+        assert post["duration"] == timedelta(minutes=45)
+
+
+@pytest.mark.asyncio
+async def test_a_device_forecasting_more_than_once_a_second_is_warned_about_once(
+    client, caplog
+):
+    """Each forecast within the second of the previous one is believed a second later, so these run ahead of the clock, where schedules do not see them."""
+    host = AdapterHost(client, now=lambda: T0)  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    for _ in range(80):
+        await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
+    assert client.posts[-1]["prior"] == T0 + timedelta(seconds=79)
+    assert caplog.text.count("forecasts more than once a second") == 1

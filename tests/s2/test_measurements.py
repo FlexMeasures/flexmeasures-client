@@ -8,9 +8,14 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
+# The recorder reads its constants from the module it lives in, so that is the one to patch;
+# it is still importable from flexmeasures_client.s2.measurements, as below.
+from flexmeasures_client import measurements
 from flexmeasures_client.client import FlexMeasuresClient
-from flexmeasures_client.s2 import measurements
 from flexmeasures_client.s2.measurements import MeasurementRecorder, step_of
 
 T = datetime(2022, 3, 1, 12, 0, tzinfo=timezone.utc)
@@ -350,3 +355,30 @@ async def test_a_defect_while_recording_is_logged_rather_than_lost(caplog):
     await recorder.add(7, T, 1000, now=T + Q)
     await recorder.settle()
     assert "Recording measured power failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_step_the_server_answers_with_a_client_error_is_given_up_on_after_a_few_tries(
+    caplog,
+):
+    """The client reports a 404 (such as for a sensor deleted since) as a ConnectionError; it was kept and tried every 30 s for a day."""
+    recorder, fm = _recorder()
+    request = RequestInfo(
+        URL("http://fm/api/v3_0/sensors/7/data"),
+        "POST",
+        CIMultiDictProxy(CIMultiDict()),
+    )
+
+    async def not_found(sensor_id, **kwargs):
+        raise ConnectionError(
+            "Error occurred while communicating with the API: 404"
+        ) from ClientResponseError(request, (), status=404)
+
+    fm.post_sensor_data.side_effect = not_found
+    with patch.object(measurements, "RETRY_AFTER", timedelta(milliseconds=5)):
+        await recorder.add(7, T, 1000, now=T + Q)
+        # Kept for a day, it was still being tried when the test gave up waiting.
+        await asyncio.wait_for(recorder.settle(), timeout=2)
+    assert len(_posts(fm)) == measurements.ATTEMPTS
+    assert "Giving up" in caplog.text
+    assert recorder._pending[7] == {}
