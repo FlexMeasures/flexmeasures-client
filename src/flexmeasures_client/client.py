@@ -10,6 +10,7 @@ import socket
 import sys
 import time
 import warnings
+from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
@@ -387,6 +388,7 @@ class FlexMeasuresClient:
         minimum_server_version_msg: str | None = None,
         pass_through_statuses: frozenset[int] = frozenset(),
         retry_on_timeout: bool = True,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[dict | list, int]:
         """Send a request to FlexMeasures.
 
@@ -412,7 +414,44 @@ class FlexMeasuresClient:
         statuses themselves. Such responses are returned without generic
         polling or error handling,
         except for a 503 with a ``Retry-After`` header, which is retried as above.
+
+        ``extra_headers`` are sent along with the client's own headers, such as an ``If-Match`` header.
+        To read the response headers, too, use :meth:`request_with_headers`.
         """  # noqa: E501
+        body, status, _ = await self.request_with_headers(
+            uri,
+            json_payload=json_payload,
+            method=method,
+            path=path,
+            params=params,
+            include_auth=include_auth,
+            minimum_server_version=minimum_server_version,
+            minimum_server_version_msg=minimum_server_version_msg,
+            pass_through_statuses=pass_through_statuses,
+            retry_on_timeout=retry_on_timeout,
+            extra_headers=extra_headers,
+        )
+        return body, status
+
+    async def request_with_headers(
+        self,
+        uri: str,
+        *,
+        json_payload: dict | None = None,
+        method: str = "POST",
+        path: str = path,
+        params: dict[str, Any] | None = None,
+        include_auth: bool = True,
+        minimum_server_version: str | None = None,
+        minimum_server_version_msg: str | None = None,
+        pass_through_statuses: frozenset[int] = frozenset(),
+        retry_on_timeout: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[dict | list, int, Mapping[str, str]]:
+        """Send a request to FlexMeasures, as :meth:`request` does, and return the response headers, too.
+
+        :returns: the response body, its status and its headers (looked up case-insensitively), such as an ``ETag``.
+        """
         url = self.build_url(uri, path=path)
 
         self.ensure_session()
@@ -437,6 +476,8 @@ class FlexMeasuresClient:
             async with async_timeout.timeout(self.request_retry_timeout):
                 while polling_step < self.max_request_attempts:
                     headers = await self.get_headers(include_auth=include_auth)
+                    if extra_headers:
+                        headers |= extra_headers
                     try:
                         previous_polling_step = polling_step
                         (
@@ -515,7 +556,7 @@ class FlexMeasuresClient:
         # A check used to follow here, but it also refused JSON variants that aiohttp accepts, such as application/problem+json.
         # Its error could not even be printed, so the check was removed.
         # A body that is not JSON under a JSON content type makes json() itself raise a JSONDecodeError.
-        return await response.json(), response.status
+        return await response.json(), response.status, response.headers
 
     async def request_once(
         self,
