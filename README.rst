@@ -10,7 +10,7 @@
 
 .. image:: https://img.shields.io/github/license/FlexMeasures/flexmeasures-client?color=blue
     :alt: License
-    :target: https://github.com/FlexMeasures/flexmeasures-client/blob/main/LICENSE.txt
+    :target: https://github.com/FlexMeasures/flexmeasures-client/blob/main/LICENSE
 .. image:: https://github.com/FlexMeasures/flexmeasures-client/actions/workflows/ci.yml/badge.svg
     :alt: Tests
     :target: https://github.com/FlexMeasures/flexmeasures-client/actions/workflows/ci.yml
@@ -68,9 +68,7 @@ To create a local instance of FlexMeasures, follow the `FlexMeasures documentati
 Registering to a hosted FlexMeasures instance instead can be done through `Seita BV <https://seita.nl/>`_.
 
 For an interactive session, create a client without credentials.
-On the first request that needs authentication, it prompts for an email address and a password (without echoing the password).
-The prompt blocks the event loop while waiting for input,
-so supply credentials or a refresh token in applications that need other async work to continue during authentication:
+On the first request that needs authentication, it prompts for an email address and a password (without echoing the password):
 
 .. code-block:: python
 
@@ -80,6 +78,9 @@ so supply credentials or a refresh token in applications that need other async w
     # Use the client, then close its HTTP session:
     # await client.get_assets()
     # await client.close()
+
+The prompt blocks the event loop while waiting for input,
+so supply credentials or a refresh token (see below) in applications that need other async work to continue during authentication.
 
 You can instead pass ``email`` and ``password`` to the constructor, including
 for unattended programs:
