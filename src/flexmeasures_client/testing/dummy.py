@@ -1,6 +1,7 @@
 """A trivial adapter with simulated devices, as an example of the interface and to test the harness with.
 
-Each device draws its demand, kept within the limit it holds at the moment, and reports that power and a flat forecast of it to the host.
+Each device draws its demand, kept within the limit it holds at the moment, and reports that power to the host,
+with a flat forecast of it whenever it changes, and otherwise once per slot.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, ClassVar
+
+import pandas as pd
 
 from flexmeasures_client.adapters.base import DeviceInfo, Limit, SafeLimit
 from flexmeasures_client.exceptions import ContentTypeError
@@ -47,8 +50,10 @@ class DummyAdapter:
     A device's demand is the quantity in its ``demand`` attribute, or else its highest capacity.
 
     :param devices:         The devices to announce.
-    :param report_interval: Seconds between reports of each device's power and forecast; at least a second against a real server,
-                            as the host believes a device's forecasts at least a second apart (see :meth:`AdapterHost.post_forecast`).
+    :param report_interval: Seconds between measurements of each device's power.
+                            A device's forecast is sent with a measurement only when its power changed (a limit it holds started or ended),
+                            and otherwise once per slot of its forecast sensor's resolution (see :meth:`AdapterHost.forecast_resolution`),
+                            as each forecast posted is a new set of beliefs in FlexMeasures.
     :param forecast_length: How far ahead each forecast reaches.
     :param now:             The clock; UTC wall time by default.
     """
@@ -70,6 +75,8 @@ class DummyAdapter:
         self._held: dict[str, list[Limit]] = {}
         self._host: AdapterHost | None = None
         self._task: asyncio.Task | None = None
+        #: Per device, the power and the slot of the latest forecast sent, so that the next is sent only once either changes.
+        self._last_forecast: dict[str, tuple[Quantity, datetime]] = {}
 
     async def start(self, host: AdapterHost) -> None:
         """Register the devices, and start reporting their power."""
@@ -114,7 +121,7 @@ class DummyAdapter:
         return as_quantity(watts, "W")
 
     async def report(self) -> None:
-        """Report each device's power now, and a flat forecast of it, to the host."""
+        """Report each device's power now to the host, with a flat forecast of it if the power changed or a new slot began since the last forecast."""
         host = self._host
         if host is None:
             return
@@ -122,7 +129,16 @@ class DummyAdapter:
         for info in self.devices:
             power = self.power(info, now)
             await host.post_measurement(info.key, now, power)
-            await host.post_forecast(info.key, now, [self.forecast_length], [power])
+            slot = pd.Timestamp(now).floor(host.forecast_resolution(info.key))
+            if self._last_forecast.get(info.key) == (power, slot):
+                continue
+            # Noted before it is sent, so that a report running alongside does not send it too; forgotten if it fails, so that the next report sends it.
+            self._last_forecast[info.key] = (power, slot)
+            try:
+                await host.post_forecast(info.key, now, [self.forecast_length], [power])
+            except BaseException:
+                self._last_forecast.pop(info.key, None)
+                raise
 
     async def _report_loop(self) -> None:
         while True:
