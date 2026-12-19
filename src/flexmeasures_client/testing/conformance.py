@@ -100,6 +100,8 @@ class AdapterConformance:
     report_timeout: float = 5.0
     #: Seconds to watch for reports after the adapter is stopped.
     quiet_period: float = 0.3
+    #: Seconds to watch the forecasts the adapter's devices send, for how often they are posted and when they are believed.
+    forecast_watch_period: float = 3.0
     #: Seconds the adapter gets to start or stop.
     start_stop_timeout: float = 10.0
     #: The fewest devices the adapter is expected to register.
@@ -308,6 +310,55 @@ class AdapterConformance:
         if not self.reports_forecasts:
             pytest.skip("This adapter's devices report no forecasts.")
         await self._assert_reported(conformance_run, "power forecast")
+
+    @pytest.mark.asyncio
+    async def test_forecasts_are_posted_at_most_once_a_second_and_never_ahead_of_the_clock(
+        self, conformance_run
+    ):
+        """Over a few seconds, each device's forecasts are posted to FlexMeasures at most once a second, and none is believed ahead of the host's clock.
+
+        Each forecast posted is a new set of beliefs in FlexMeasures, and one believed ahead of the clock is not seen by a schedule triggered now.
+        The host keeps to this for any adapter (see :meth:`AdapterHost.post_forecast`), unless it is given a shorter ``forecast_min_interval``.
+        """
+        run = conformance_run
+        if not self.reports_forecasts:
+            pytest.skip("This adapter's devices report no forecasts.")
+        await self.provoke_reports(run.adapter)
+        sensors = {
+            h.sensors["power forecast"]: key for key, h in run.host.devices.items()
+        }
+        loop = asyncio.get_running_loop()
+        watch_until = loop.time() + self.forecast_watch_period
+        ahead: list[tuple[str, datetime, datetime]] = []
+        while loop.time() < watch_until and not ahead:
+            # Checked as the posts come in, as the host's clock catches up with a belief time ahead of it soon enough.
+            now = run.host._now()
+            ahead = [
+                (sensors[post.sensor_id], post.prior, now)
+                for post in run.fm.posts
+                if post.sensor_id in sensors
+                and post.prior is not None
+                and post.prior > now
+            ]
+            await asyncio.sleep(0.05)
+        assert (
+            not ahead
+        ), f"Device {ahead[0][0]!r} had a forecast believed at {ahead[0][1]}, ahead of the host's clock ({ahead[0][2]})."
+        for sensor, key in sensors.items():
+            times = sorted(
+                post.posted_at
+                for post in run.fm.posts_to(sensor)
+                if post.posted_at is not None
+            )
+            # A little leeway, as the time a post takes to reach the server varies.
+            sooner = [
+                later - earlier
+                for earlier, later in zip(times, times[1:])
+                if later - earlier < 0.9
+            ]
+            assert (
+                not sooner
+            ), f"Device {key!r} had {len(sooner) + 1} forecasts posted more than once a second (the closest {min(sooner):.3f} s apart)."
 
     @pytest.mark.asyncio
     async def test_stop_ends_reporting(self, conformance_run):

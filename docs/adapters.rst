@@ -113,7 +113,9 @@ Subclass ``AdapterConformance`` with a ``make_adapter`` fixture and a way to rea
 
 The conformance tests check that devices are registered with their sensors, and found again after a restart;
 that limits are applied, replaced, and refused for an unknown device; that the failsafe limit is applied;
-that measurements reach the host and forecasts reach FlexMeasures; and that a stopped adapter stops measuring and reporting.
+that measurements reach the host and forecasts reach FlexMeasures;
+that, over a few seconds, each device's forecasts are posted at most once a second, and none is believed ahead of the host's clock (``forecast_watch_period`` sets how long it watches);
+and that a stopped adapter stops measuring and reporting.
 Set ``reports_measurements = False`` or ``reports_forecasts = False`` on the subclass for devices that measure or forecast nothing,
 and override ``provoke_reports`` to make devices report sooner than they would by themselves.
 The tests need ``pytest-asyncio``.

@@ -10,6 +10,7 @@ It is not a FlexMeasures server: it checks only what a test of an adapter needs,
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -51,6 +52,7 @@ class SensorPost:
     :param values:    The values posted.
     :param unit:      The unit of the values.
     :param prior:     The belief time posted, if any.
+    :param posted_at: When the fake server got the post, by the event loop's clock (in seconds, as ``loop.time()``).
     """
 
     sensor_id: int
@@ -59,6 +61,7 @@ class SensorPost:
     values: tuple[float, ...]
     unit: str
     prior: datetime | None = None
+    posted_at: float | None = field(default=None, compare=False)
 
     def values_in(self, unit: str) -> list[float]:
         """Return the values converted to another power unit."""
@@ -444,6 +447,7 @@ class FakeFlexMeasures:
                 values=tuple(float(v) for v in values),
                 unit=unit,
                 prior=pd.Timestamp(prior).to_pydatetime() if prior else None,
+                posted_at=asyncio.get_running_loop().time(),
             )
         )
         return web.json_response(

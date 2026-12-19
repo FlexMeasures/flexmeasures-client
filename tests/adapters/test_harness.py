@@ -221,3 +221,68 @@ async def test_the_conformance_tests_notice_an_adapter_that_keeps_measuring_afte
         finally:
             await adapter.close()
             await run.close()
+
+
+class EagerForecaster(DummyAdapter):
+    """Sends each device's forecast every 0.02 s, a little different each time, as the dummy adapter used to."""
+
+    async def start(self, host):
+        await super().start(host)
+        self._forecasting = asyncio.create_task(self._forecast(host))
+
+    async def _forecast(self, host):
+        n = 0
+        while True:
+            n += 1
+            now = datetime.now(timezone.utc)
+            for info in self.devices:
+                await host.post_forecast(
+                    info.key, now, [timedelta(hours=1)], [f"{n} W"]
+                )
+            await asyncio.sleep(0.02)
+
+    async def stop(self):
+        self._forecasting.cancel()
+        await super().stop()
+
+
+@pytest.mark.asyncio
+async def test_the_conformance_tests_notice_forecasts_posted_more_than_once_a_second():
+    """A device forecasting every 0.02 s had every forecast posted, each believed a second after the previous one, ahead of the clock."""
+    from flexmeasures_client.testing.conformance import _Run
+
+    async with FakeFlexMeasures() as fm:
+        adapter = EagerForecaster(devices=[EV], report_interval=3600)
+        # A host that posts every forecast at once, as the host used to.
+        run = await _Run(
+            fm, adapter, {"forecast_min_interval": timedelta(0)}, timeout=5
+        ).start()
+        try:
+            conformance = AdapterConformance()
+            conformance.forecast_watch_period = 1.5
+            with pytest.raises(
+                AssertionError,
+                match="more than once a second|ahead of the host's clock",
+            ):
+                await conformance.test_forecasts_are_posted_at_most_once_a_second_and_never_ahead_of_the_clock(
+                    run
+                )
+        finally:
+            await run.close()
+
+
+@pytest.mark.asyncio
+async def test_a_device_forecasting_eagerly_passes_the_conformance_test_in_a_host_that_coalesces_its_forecasts():
+    from flexmeasures_client.testing.conformance import _Run
+
+    async with FakeFlexMeasures() as fm:
+        adapter = EagerForecaster(devices=[EV], report_interval=3600)
+        run = await _Run(fm, adapter, {}, timeout=5).start()
+        try:
+            conformance = AdapterConformance()
+            conformance.forecast_watch_period = 2.5
+            await conformance.test_forecasts_are_posted_at_most_once_a_second_and_never_ahead_of_the_clock(
+                run
+            )
+        finally:
+            await run.close()
