@@ -10,15 +10,15 @@
 
 .. image:: https://img.shields.io/github/license/FlexMeasures/flexmeasures-client?color=blue
     :alt: License
-    :target: https://github.com/FlexMeasures/flexmeasures-client/blob/main/LICENSE.txt
+    :target: https://github.com/FlexMeasures/flexmeasures-client/blob/main/LICENSE
 .. image:: https://github.com/FlexMeasures/flexmeasures-client/actions/workflows/ci.yml/badge.svg
     :alt: Tests
     :target: https://github.com/FlexMeasures/flexmeasures-client/actions/workflows/ci.yml
 .. image:: https://img.shields.io/pypi/v/flexmeasures-client.svg
     :alt: PyPI Version
     :target: https://pypi.python.org/pypi/flexmeasures-client
-.. image:: https://img.shields.io/badge/python-3.9+-blue.svg
-    :alt: Python 3.9+
+.. image:: https://img.shields.io/badge/python-3.10+-blue.svg
+    :alt: Python 3.10+
     :target: https://www.python.org/downloads/
 .. image:: https://img.shields.io/badge/code%20style-black-000000.svg
     :alt: Code style: black
@@ -67,13 +67,8 @@ To get started with the FlexMeasures Client, first an account needs to be regist
 To create a local instance of FlexMeasures, follow the `FlexMeasures documentation <https://flexmeasures.readthedocs.io/latest/index.html>`_.
 Registering to a hosted FlexMeasures instance instead can be done through `Seita BV <https://seita.nl/>`_.
 
-For an interactive session, create a client without credentials. On the first
-request that needs authentication, it prompts for an email address and a
-password (without echoing the password):
-
-The interactive prompt blocks the event loop while waiting for input. Supply
-credentials or a refresh token in applications that need other async work to
-continue during authentication.
+For an interactive session, create a client without credentials.
+On the first request that needs authentication, it prompts for an email address and a password (without echoing the password):
 
 .. code-block:: python
 
@@ -83,6 +78,9 @@ continue during authentication.
     # Use the client, then close its HTTP session:
     # await client.get_assets()
     # await client.close()
+
+The prompt blocks the event loop while waiting for input,
+so supply credentials or a refresh token (see below) in applications that need other async work to continue during authentication.
 
 You can instead pass ``email`` and ``password`` to the constructor, including
 for unattended programs:
@@ -180,7 +178,7 @@ Here is a small but complete FlexMeasures Client script, which simply updates th
     asyncio.run(main())
 
 
-For a slightly larger self-contained script, see `this script for sending data <examples/send_data_to_asset.py>`_.
+For a slightly larger self-contained script, see `this script for sending data <https://github.com/FlexMeasures/flexmeasures-client/blob/main/examples/send_data_to_asset.py>`_.
 It sets up an asset and sensor (checking if they exist first), and then sends data to it using `post_sensor_data()`.
 
 
@@ -253,7 +251,7 @@ Alternatively, use a single-device flex-model (no list) and move the device's po
 
 A FlexMeasures server (v1.2.0 or later) serves reaction rules with the schedule of each device that opts in with ``react``, as a ``reaction`` array with one rule per slot:
 a reference and a response curve, see `reaction rules <https://flexmeasures.readthedocs.io/latest/concepts/reacting.html>`_ in the FlexMeasures documentation.
-``flexmeasures_client.reaction`` parses the rules and evaluates them with a pure ``react`` function, see `the scheduling guide <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/scheduling.rst>`_ and `this example script <examples/reaction_rules.py>`_.
+``flexmeasures_client.reaction`` parses the rules and evaluates them with a pure ``react`` function, see `the scheduling guide <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/scheduling.rst>`_ and `this example script <https://github.com/FlexMeasures/flexmeasures-client/blob/main/examples/reaction_rules.py>`_.
 
 The trigger and get schedule function can also be separated to trigger the schedule first and later retrieve the schedule using the ``schedule_uuid``.
 
@@ -384,7 +382,7 @@ Moreover, if you need to work on S2 features, you need to install extra dependen
 
 .. note::
 
-   If you prefer shorter commands during interactive development, you can activate the virtual environment (``source .venv/bin/activate``, or ``.venv\\Scripts\\activate`` on Windows) or run commands directly with ``uv run <command>``.
+   If you prefer shorter commands during interactive development, you can activate the virtual environment (``source .venv/bin/activate``, or ``.venv\Scripts\activate`` on Windows) or run commands directly with ``uv run <command>``.
 
 
 
@@ -454,11 +452,11 @@ See releases in GitHub Actions at https://github.com/FlexMeasures/flexmeasures-c
 HEMS tutorial
 ===================
 
-The FlexMeasures Client comes with a tutorial for creating a Home Energy Management System (HEMS) `See the Usage docs <docs/HEMS.rst>`_.
+The FlexMeasures Client comes with a tutorial for creating a Home Energy Management System (HEMS) `See the Usage docs <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/HEMS.rst>`_.
 
 
 ===================
 S2 CEM
 ===================
 
-The FlexMeasures Client can also be run as a local S2 Customer Energy Manager (CEM) using WebSocket communication. `See here for the docs <docs/CEM.rst>`_, which includes a docker-compose stack.
+The FlexMeasures Client can also be run as a local S2 Customer Energy Manager (CEM) using WebSocket communication. `See here for the docs <https://github.com/FlexMeasures/flexmeasures-client/blob/main/docs/CEM.rst>`_, which includes a docker-compose stack.
