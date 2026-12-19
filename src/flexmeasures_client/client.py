@@ -136,6 +136,20 @@ def _namespace_values(attributes: dict, namespace: str, owner: str) -> dict:
     return dict(values)
 
 
+def _if_match(etag: str | None) -> dict[str, str] | None:
+    """Return the ``If-Match`` header that sends an ``ETag`` back, or None without one.
+
+    A proxy that compresses the response, such as nginx with gzip, marks a strong ``ETag`` weak (``W/"..."``),
+    and ``If-Match`` compares strongly, so a weak ``ETag`` sent back would never match, and every write would be refused with 412.
+    FlexMeasures' ``ETag`` stands for the attributes, not for the bytes of the response, so it is sent back as the strong one it was.
+    """
+    if etag is None:
+        return None
+    if etag.startswith("W/"):
+        etag = etag[2:]
+    return {"If-Match": etag}
+
+
 def _check_namespace_values(namespace: str, values: dict) -> None:
     """Refuse an empty namespace, and values that are not a dictionary."""
     if not isinstance(namespace, str) or not namespace:
@@ -2274,7 +2288,7 @@ class FlexMeasuresClient:
                 uri=f"{entity}s/{entity_id}",
                 json_payload={"attributes": json.dumps(attributes)},
                 method="PATCH",
-                extra_headers={"If-Match": etag} if etag is not None else None,
+                extra_headers=_if_match(etag),
                 pass_through_statuses=frozenset({412}),
             )
             if status == 412:

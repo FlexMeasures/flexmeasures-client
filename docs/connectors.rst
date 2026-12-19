@@ -61,6 +61,8 @@ A server that sends an ``ETag`` with the asset or sensor is sent it back in an `
 so that it refuses the write with 412 (Precondition Failed) if the attributes changed after they were read;
 the update then reads and writes again, up to three times in all (``max_attempts``), and raises a ``flexmeasures_client.exceptions.ConcurrentUpdateError`` after that.
 An older server sends no ``ETag``, and is written to as before, without ``If-Match``.
+A proxy in front of the server that compresses its responses, such as nginx with gzip, marks the ``ETag`` weak (``W/"..."``);
+as a weak ``ETag`` never matches ``If-Match``, the update sends it back as the strong ``ETag`` the server made.
 
 To send other headers, or to read the response headers of your own requests, use ``client.request(..., extra_headers={...})`` and ``client.request_with_headers(...)``,
 which also returns the response headers.

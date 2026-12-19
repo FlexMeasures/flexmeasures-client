@@ -169,6 +169,24 @@ async def test_update_gives_up_after_max_attempts():
 
 
 @pytest.mark.asyncio
+async def test_update_sends_a_weak_etag_back_as_a_strong_one():
+    """A proxy that compresses the response (nginx with gzip) marks the ETag weak; If-Match compares strongly, so the weak mark is dropped."""
+    with aioresponses() as m:
+        client = make_client()
+        m.get(
+            ASSET_URL,
+            status=200,
+            payload=entity({"other": 1}),
+            headers={"ETag": 'W/"v1"'},
+        )
+        m.patch(ASSET_URL, status=200, payload=entity({"other": 1, "s2": {"a": 1}}))
+        await client.update_asset_attribute_namespace(1, "s2", {"a": 1})
+        (call,) = patches(m, ASSET_URL)
+        assert call.kwargs["headers"]["If-Match"] == '"v1"'
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_update_refuses_unreadable_attributes():
     """Attributes that are not valid JSON are not overwritten by the namespace alone."""
     with aioresponses() as m:
