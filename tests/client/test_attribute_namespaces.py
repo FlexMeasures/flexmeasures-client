@@ -398,7 +398,50 @@ async def test_modify_gives_up_after_max_tries():
 async def test_namespace_not_a_dict_from_a_namespace_read():
     with aioresponses() as m:
         client = make_client("1.3.0")
-        m.get(ASSET_S2_URL, status=200, payload="oops")
+        m.get(ASSET_S2_URL, status=200, payload="oops", headers={"ETag": '"n1"'})
         with pytest.raises(ContentTypeError):
             await client.get_asset_attribute_namespace(1, "s2")
         await client.close()
+
+
+# A server that reports 1.3 but ignores ?namespace= (one without FlexMeasures #3053) serves the whole asset, without an ETag.
+
+
+def serve_ignoring_namespace(m: aioresponses, attributes: dict) -> None:
+    whole = entity(attributes)
+    m.get(ASSET_S2_URL, status=200, payload=whole, repeat=True)
+    m.get(ASSET_URL, status=200, payload=whole, repeat=True)
+    m.patch(ASSET_URL, status=200, payload=whole, repeat=True)
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_ignores_the_namespace_parameter_is_read_and_written_as_a_whole():
+    client = make_client("1.3.0")
+    with aioresponses() as m:
+        serve_ignoring_namespace(m, {"s2": {"node-id": "n0"}, "other": {"x": 1}})
+        values, etag = await client.get_asset_attribute_namespace(1, "s2")
+        assert (values, etag) == ({"node-id": "n0"}, None)
+        await client.update_asset_attribute_namespace(
+            1, "s2", {**values, "resource-id": "r1"}, etag
+        )
+        assert len(gets(m, ASSET_S2_URL)) == 1
+        assert patches(m, ASSET_S2_URL) == []
+        assert patched_attributes(patches(m, ASSET_URL)[0]) == {
+            "s2": {"node-id": "n0", "resource-id": "r1"},
+            "other": {"x": 1},
+        }
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_an_update_without_a_read_first_checks_that_the_server_takes_the_namespace_parameter():
+    client = make_client("1.3.0")
+    with aioresponses() as m:
+        serve_ignoring_namespace(m, {"s2": {"node-id": "n0"}, "other": {"x": 1}})
+        await client.update_asset_attribute_namespace(1, "s2", {"name": "r1"}, None)
+        assert patches(m, ASSET_S2_URL) == []
+        assert patched_attributes(patches(m, ASSET_URL)[0]) == {
+            "s2": {"name": "r1"},
+            "other": {"x": 1},
+        }
+    await client.close()

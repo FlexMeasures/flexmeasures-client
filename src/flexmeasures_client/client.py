@@ -305,6 +305,9 @@ class FlexMeasuresClient:
     # When the server accepted this client's triggers (schedules and forecasts, which a server counts together),
     # for the budget of refresh_forecasts().
     _trigger_times: list[float] = field(default_factory=list, init=False, repr=False)
+    # Whether the server reads and writes one attribute namespace on its own (``?namespace=``),
+    # as found by the first namespace read; None until then.
+    _namespace_param: bool | None = field(default=None, init=False, repr=False)
 
     def __post_init__(
         self,
@@ -2300,6 +2303,9 @@ class FlexMeasuresClient:
 
         From FlexMeasures 1.3 on, only the namespace is read (``?namespace=``), and the ``ETag`` is of the namespace alone;
         from an older server, the whole asset or sensor is read, and its ``ETag`` (if it sends one) is of the whole.
+        A server that has ``?namespace=`` sends an ``ETag`` with every namespace it serves.
+        One that reports 1.3 or newer but answers without an ``ETag`` has ignored the parameter and served the whole asset or sensor,
+        so this client then reads and writes the whole attributes, as with an older server.
 
         :param entity:    ``asset`` or ``sensor``.
         :param entity_id: its ID.
@@ -2308,23 +2314,28 @@ class FlexMeasuresClient:
         :raises ContentTypeError: when the namespace holds something other than a dictionary.
         """
         owner = f"{entity} {entity_id}"
-        if not await self.server_version_at_least(
+        if self._namespace_param is not False and await self.server_version_at_least(
             ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
         ):
-            attributes, etag = await self._read_attributes(entity, entity_id)
-            return AttributeNamespace(
-                _namespace_values(attributes, namespace, owner), etag
+            body, status, headers = await self.request_with_headers(
+                uri=f"{entity}s/{entity_id}",
+                method="GET",
+                params={"namespace": namespace},
             )
-        body, status, headers = await self.request_with_headers(
-            uri=f"{entity}s/{entity_id}",
-            method="GET",
-            params={"namespace": namespace},
-        )
-        check_for_status(status, 200)
-        return AttributeNamespace(
-            _namespace_values({namespace: body}, namespace, owner),
-            headers.get("ETag"),
-        )
+            check_for_status(status, 200)
+            etag = headers.get("ETag")
+            if etag is not None:
+                self._namespace_param = True
+                return AttributeNamespace(
+                    _namespace_values({namespace: body}, namespace, owner), etag
+                )
+            self._namespace_param = False
+            self.logger.warning(
+                f"The server reports version {self.server_version}, but answered ?namespace={namespace} for {owner} without an ETag, "
+                "so it does not serve attribute namespaces on their own: reading and writing the whole attributes instead."
+            )
+        attributes, etag = await self._read_attributes(entity, entity_id)
+        return AttributeNamespace(_namespace_values(attributes, namespace, owner), etag)
 
     async def _update_namespace(
         self,
@@ -2353,6 +2364,11 @@ class FlexMeasuresClient:
         namespace_endpoint = await self.server_version_at_least(
             ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
         )
+        if namespace_endpoint and self._namespace_param is None and etag is None:
+            # Only a server with ?namespace= sends an ETag (both came with FlexMeasures #3053).
+            # Without one, find out whether the server takes ?namespace=, before sending it the namespace's values as if they were fields.
+            await self._read_namespace(entity, entity_id, namespace)
+        namespace_endpoint = namespace_endpoint and self._namespace_param is not False
         if namespace_endpoint:
             json_payload, params = values, {"namespace": namespace}
         else:

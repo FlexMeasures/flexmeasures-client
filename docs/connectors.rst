@@ -81,6 +81,8 @@ With ``etag=None``, the write is unconditional.
 From FlexMeasures 1.3 on, the helpers read and write the namespace alone, with the ``namespace`` parameter of the asset and sensor endpoints (``?namespace=s2``),
 so the server keeps every other attribute and field as they are,
 and the ``ETag`` is of the namespace alone, so a change to another namespace does not count.
+Such a server sends an ``ETag`` with every namespace it serves; a server that reports 1.3 or newer but answers ``?namespace=`` without one
+has ignored the parameter, and the helpers then read and write the whole attributes, as with an older server.
 
 An older server gets the whole attributes: an update reads the asset or sensor again just before writing, and replaces only its own namespace in them, keeping every other key as just read.
 Such a server sends no ``ETag``, so there the read-modify-write is **not** protected:
