@@ -26,6 +26,7 @@ import logging
 import os
 import random
 import signal
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
@@ -356,9 +357,17 @@ class HealthFile:
             "details": details,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        tmp_path.write_text(json.dumps(payload))
-        os.replace(tmp_path, self.path)
+        # A temporary file of its own for each beat, as two threads of one daemon may beat at once, and each renames its file into place.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w") as tmp_file:
+                tmp_file.write(json.dumps(payload))
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
 
     def remove(self) -> None:
         """Remove the file, which says the daemon stopped on purpose."""

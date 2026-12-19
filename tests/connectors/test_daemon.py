@@ -209,6 +209,28 @@ class AsyncDaemon(ConnectorDaemon):
         await asyncio.wait_for(self.stop_async.wait(), timeout=5)
 
 
+def test_health_file_beats_from_several_threads_at_once(tmp_path):
+    """A daemon may beat from its heartbeat thread while its own loop beats too: no beat may fail on the other's temporary file."""
+    health = HealthFile(tmp_path / "health.json", name="busy")
+    errors = []
+
+    def beat_often():
+        try:
+            for _ in range(300):
+                health.beat()
+        except OSError as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=beat_often) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert HealthFile.read(tmp_path / "health.json")["status"] == "ok"
+    assert [path.name for path in tmp_path.iterdir()] == ["health.json"]
+
+
 @pytest.mark.parametrize("daemon_class", [BlockingDaemon, AsyncDaemon])
 def test_connector_daemon_runs_until_signalled(app, tmp_path, daemon_class):
     """A daemon runs its serve method in the app context, beats its health file, and stops cleanly on SIGTERM."""
