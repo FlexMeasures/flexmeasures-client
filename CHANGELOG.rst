@@ -18,6 +18,7 @@ Added
 -----
 
 * The HEMS tutorial's scripts also read the password from ``FLEXMEASURES_HEMS_PASSWORD``, next to the email from ``FLEXMEASURES_HEMS_EMAIL``, so that they can log in without a terminal, such as in a CI workflow [`#307 <https://github.com/FlexMeasures/flexmeasures-client/pull/307>`__]
+* ``flexmeasures_client.connectors.daemon`` is the shared base for a connector's long-lived daemon, so that a connector box needs this client but no FlexMeasures server: settings from a config mapping with command line precedence, logged with their credentials redacted; a stop event set by SIGTERM; reconnecting with backoff; a health file for a health check; and a ``ConnectorDaemon`` base class which ties these together. It needs nothing beyond the standard library [`#310 <https://github.com/FlexMeasures/flexmeasures-client/pull/310>`__]
 
 v0.11.0 | 2026-12-14
 ====================
