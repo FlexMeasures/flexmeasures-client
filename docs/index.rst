@@ -34,6 +34,7 @@ Contents
    Scheduling <scheduling>
    Reporting <reporting>
    Automations <automations>
+   Adapters <adapters>
    Contributions & Help <contributing>
    License <license>
    Authors <authors>

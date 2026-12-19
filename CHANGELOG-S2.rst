@@ -8,6 +8,16 @@ It ships with the FlexMeasures Client, so its versions are those of the client;
 see the `changelog <https://github.com/FlexMeasures/flexmeasures-client/blob/main/CHANGELOG.rst>`_ for everything else in each release.
 Add your entry under **Unreleased** when you open a pull request that changes the S2 integration.
 
+Unreleased
+==========
+
+Changed
+-------
+
+* ``MeasurementRecorder`` moved to ``flexmeasures_client.measurements``, as the adapters use it too and the S2 extra may not be installed; it is still importable from ``flexmeasures_client.s2.measurements`` [`#311 <https://github.com/FlexMeasures/flexmeasures-client/pull/311>`__]
+* ``MeasurementRecorder`` keeps a step's measured power while FlexMeasures cannot be reached (no answer, or a server error) or asks to wait (a 401 for an expired token, a 429 for a rate limit, whose ``Retry-After`` it waits for), for up to a day, and records it once it can, rather than giving up after three tries; only a step refused with a 400, 403, 404 or 422 is given up on after three tries; it retries one sensor at a time [`#311 <https://github.com/FlexMeasures/flexmeasures-client/pull/311>`__]
+* ``MeasurementRecorder`` can take at most one measurement per step of a given length on an instantaneous sensor (``instantaneous_every``), and can be told a sensor's resolution (``know_resolution``) rather than asking FlexMeasures for it [`#311 <https://github.com/FlexMeasures/flexmeasures-client/pull/311>`__]
+
 v0.10.0 | 2026-11-23
 ====================
 
