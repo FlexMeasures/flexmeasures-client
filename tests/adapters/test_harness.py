@@ -62,7 +62,7 @@ async def test_offline_server_raises_connection_errors(fm_fake, fm_host):
 async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_client):
     asset = fm_fake.add_asset("Battery")
     sensor = fm_fake.add_sensor("power", asset["id"])
-    rules = [{"reference": 0.5, "react": 1.0, "band": [[-5, 5]]}] * 2
+    rules = [{"reference": 0.5, "curve": [[-1.0, 5.0], [1.0, -5.0]]}] * 2
     fm_fake.seed_schedule(
         sensor["id"], T0, timedelta(minutes=15), [1.0, 2.0], reaction=rules
     )
@@ -74,10 +74,10 @@ async def test_seeded_schedule_is_served_with_its_reaction_rules(fm_fake, fm_cli
     )
     schedule = await fm_client.get_schedule(sensor["id"], job, unit="W")
     assert schedule["values"] == [1000.0, 2000.0]
-    # The rules are converted along with the values.
+    # The rules are converted along with the values: the reference and the curve's deviations and setpoints.
     assert (
         schedule["reaction"]
-        == [{"reference": 500.0, "react": 1.0, "band": [[-5000.0, 5000.0]]}] * 2
+        == [{"reference": 500.0, "curve": [[-1000.0, 5000.0], [1000.0, -5000.0]]}] * 2
     )
     assert fm_fake.triggers[0][:2] == ("asset", asset["id"])
 
