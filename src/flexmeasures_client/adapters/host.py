@@ -100,13 +100,17 @@ def _align(moment: datetime, step: timedelta, how: str) -> pd.Timestamp:
     the step boundaries are the same in UTC, so it is aligned in UTC, and returned in UTC:
     in the repeated hour of an autumn DST change, aligning on the wall clock would raise (the boundary is ambiguous) or skip that hour's first pass,
     and Python subtracts two datetimes of one timezone on the wall clock.
+    Otherwise (hourly steps where the offset is +05:30, say, or +10:30 in Lord Howe's standard time), it is aligned on the wall clock.
+    A boundary there that is repeated is taken in the moment's own pass, and one that does not exist (skipped by a DST change) is shifted forward to where the clock resumes.
     """
     at = pd.Timestamp(moment)
     step = pd.Timedelta(step)
     offset = at.utcoffset()
     if offset is not None and offset % step == pd.Timedelta(0):
         return getattr(at.tz_convert("UTC"), how)(step)
-    return getattr(at, how)(step)
+    if at.tzinfo is None:
+        return getattr(at, how)(step)
+    return getattr(at, how)(step, ambiguous=bool(at.dst()), nonexistent="shift_forward")
 
 
 def _attributes(asset: Mapping) -> dict:
@@ -806,20 +810,23 @@ class AdapterHost:
             # Locally the limit still applies from its own start to its own end.
             step = await self._limit_resolution(sensor_id)
             posted_start, posted_end = start, end
-            if step > timedelta(0):
-                posted_start = _align(start, step, "floor").to_pydatetime()
-                posted_end = _align(end, step, "ceil").to_pydatetime()
             try:
+                if step > timedelta(0):
+                    posted_start = _align(start, step, "floor").to_pydatetime()
+                    posted_end = _align(end, step, "ceil").to_pydatetime()
                 await self.client.post_sensor_data(
                     sensor_id,
                     start=posted_start,
-                    duration=posted_end - posted_start,
+                    # In UTC, as Python subtracts two datetimes of one timezone on the wall clock, which is off by the shift across a DST change.
+                    duration=posted_end.astimezone(timezone.utc)
+                    - posted_start.astimezone(timezone.utc),
                     values=[to_unit(power, self.sensor_unit, "power")],
                     unit=self.sensor_unit,
                     prior=prior,
                 )
             except ValueError as exc:
-                # FlexMeasures refused it (such as a duration that does not fit the sensor's resolution): posting it again would be refused again,
+                # FlexMeasures refused it (such as a duration that does not fit the sensor's resolution), or it could not be aligned to the sensor's slots:
+                # posting it again would be refused again,
                 # and it would block the limits after it, and every scheduling request, which records the limits first.
                 # It still applies locally, as the site's limit; only the schedule does not know it.
                 self.logger.warning(

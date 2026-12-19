@@ -743,3 +743,76 @@ async def test_a_device_forecasting_more_than_once_a_second_is_warned_about_once
         await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
     assert client.posts[-1]["prior"] == T0 + timedelta(seconds=79)
     assert caplog.text.count("forecasts more than once a second") == 1
+
+
+LORD_HOWE = ZoneInfo("Australia/Lord_Howe")
+#: Every 5 minutes across Lord Howe's half-hour DST changes of 2026, in local time:
+#: on 5 April 01:30 is repeated (+11:00, then +10:30), and on 4 October the clock jumps from 02:00 to 02:30 (+10:30, then +11:00).
+#: With hourly steps, +10:30 is no whole number of steps, so these are aligned on the wall clock.
+AROUND_LORD_HOWE_DST_CHANGES = [
+    (change + timedelta(minutes=minutes)).astimezone(LORD_HOWE)
+    for change in (
+        datetime(2026, 4, 4, 13, tzinfo=timezone.utc),
+        datetime(2026, 10, 3, 14, tzinfo=timezone.utc),
+    )
+    for minutes in range(0, 180, 5)
+]
+
+
+@pytest.mark.asyncio
+async def test_grid_limits_around_a_half_hour_dst_change_are_recorded_and_block_nothing():
+    """Ceiled to an hourly sensor's slots on the wall clock, a limit ending between 01:00 and 02:00 on 4 October raised (02:00 does not exist there),
+    before the post, so the limit stayed first in line, and so did every limit and scheduling request after it.
+    """
+    client = StubClient()
+    client.sensors[43] = {"id": 43, "event_resolution": "PT1H"}
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    for start in AROUND_LORD_HOWE_DST_CHANGES:
+        # Python adds to a datetime on its wall clock: add in UTC.
+        end = (start.astimezone(timezone.utc) + timedelta(minutes=40)).astimezone(
+            LORD_HOWE
+        )
+        await host.set_site_limit("6 kW", start, end)
+        assert not host.site_limit_unrecorded, start
+        post = client.posts[-1]
+        # Python compares and adds datetimes of one timezone on its wall clock: compare in UTC.
+        posted_start = post["start"].astimezone(timezone.utc)
+        assert posted_start <= start.astimezone(timezone.utc)
+        assert posted_start + post["duration"] >= end.astimezone(timezone.utc)
+    assert await host.record_site_limit() is False
+
+
+@pytest.mark.asyncio
+async def test_a_grid_limit_that_cannot_be_aligned_is_dropped_with_a_warning_rather_than_blocking_the_queue(
+    monkeypatch, caplog
+):
+    from flexmeasures_client.adapters import host as host_module
+
+    client = StubClient()
+    client.sensors[43] = {"id": 43, "event_resolution": "PT1H"}
+    host = AdapterHost(client, site_capacity_sensor_id=43, now=lambda: T0)  # type: ignore[arg-type]
+    align = host_module._align
+
+    def unalignable(moment, step, how):
+        if moment == T0:
+            raise ValueError("cannot align")
+        return align(moment, step, how)
+
+    monkeypatch.setattr(host_module, "_align", unalignable)
+    await host.set_site_limit("6 kW", T0, T0 + timedelta(hours=1))
+    await host.set_site_limit("8 kW", T0 + timedelta(hours=1), T0 + timedelta(hours=2))
+    assert [post["values"] for post in client.posts] == [[8.0]]
+    assert not host.site_limit_unrecorded
+    assert "refused the grid limit" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_forecasts_around_a_half_hour_dst_change_start_at_the_next_slot(client):
+    host = AdapterHost(client, resolution=timedelta(hours=1), now=lambda: T0)  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    for start in AROUND_LORD_HOWE_DST_CHANGES:
+        await host.post_forecast("ev-1", start, [timedelta(hours=3)], ["1 kW"])
+        post = client.posts[-1]
+        ahead = post["start"].astimezone(timezone.utc) - start.astimezone(timezone.utc)
+        # The slot from 01:00 to 03:00 on 4 October lasts an hour and a half, as 02:00 to 02:30 is skipped.
+        assert timedelta(0) <= ahead <= timedelta(minutes=90), start
