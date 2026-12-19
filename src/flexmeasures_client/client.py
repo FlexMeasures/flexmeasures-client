@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
-from typing import Any, Callable, cast
+from typing import Any, Callable, NamedTuple, cast
 
 import async_timeout
 import pandas as pd
@@ -37,6 +37,7 @@ from flexmeasures_client.exceptions import (
     JobTimeoutError,
     RefreshTokenCallbackError,
     RequestOutcomeUnknownError,
+    StaleETagError,
     WrongAPIVersionError,
     WrongHostError,
 )
@@ -100,6 +101,17 @@ ATTRIBUTE_UPDATE_MAX_ATTEMPTS = 3
 # Servers from this version on read and write one attribute namespace with ``?namespace=``,
 # with an ``ETag`` of that namespace alone (FlexMeasures #3053).
 ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION = "1.3.0"
+
+
+class AttributeNamespace(NamedTuple):
+    """What an asset or sensor keeps under one attribute namespace, with the ``ETag`` it was read or written with.
+
+    Pass the ``etag`` to the matching ``update_..._attribute_namespace`` helper along with the changed values,
+    so that the server refuses the write if another client changed the namespace in between.
+    """
+
+    values: dict
+    etag: str | None
 
 
 def _parse_json_field(data: dict, field_name: str) -> None:
@@ -2073,50 +2085,80 @@ class FlexMeasuresClient:
 
     async def get_asset_attribute_namespace(
         self, asset_id: int, namespace: str
-    ) -> dict:
-        """Read the attributes an asset keeps under one namespace, such as ``s2``.
+    ) -> AttributeNamespace:
+        """Read the attributes an asset keeps under one namespace, such as ``s2``, with their ``ETag``.
 
         A namespace is a key in the asset's attributes,
         under which one connector or client keeps its own settings as a dictionary.
+        To change them, pass the changed values and this ``ETag`` to :meth:`update_asset_attribute_namespace`,
+        or let :meth:`modify_asset_attribute_namespace` read, change and write them.
 
         :param asset_id:  ID of the asset.
         :param namespace: key in the asset's attributes.
-        :returns:         the namespace's dictionary, or an empty dictionary if the asset has none.
+        :returns:         the namespace's dictionary (empty if the asset has none),
+                          and its ``ETag`` (``None`` from a server that sends none).
         :raises ContentTypeError: when the namespace holds something other than a dictionary.
         """
-        values, _ = await self._read_namespace("asset", asset_id, namespace)
-        return values
+        return await self._read_namespace("asset", asset_id, namespace)
 
     async def update_asset_attribute_namespace(
         self,
         asset_id: int,
         namespace: str,
         values: dict,
-        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
-    ) -> dict:
-        """Replace what an asset keeps under one attribute namespace, leaving its other attributes as they are.
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace what an asset keeps under one attribute namespace, unless another client changed it since it was read.
 
-        From FlexMeasures 1.3 on, the namespace is read and written on its own (``?namespace=``),
-        so the server keeps every other attribute and field as they are;
-        the write sends back the namespace's ``ETag`` in an ``If-Match`` header,
-        so that it is refused with 412 (Precondition Failed) if another client changed the namespace after it was read,
-        and the namespace is then read and written again, up to ``max_attempts`` times in all.
-        An older server gets the whole attributes, read again just before writing so that only this namespace changes,
-        with ``If-Match`` where it sends an ``ETag``, and retried after a 412 in the same way.
-        A server that sends no ``ETag`` is written to without ``If-Match``,
-        so that a change by another client between the read and the write can still be lost.
+        Pass the ``etag`` that :meth:`get_asset_attribute_namespace` returned with the values this change is based on.
+        It is sent in an ``If-Match`` header,
+        so the server refuses the write with 412 (Precondition Failed) if another client changed the namespace after that read.
+        This then raises a :class:`~flexmeasures_client.exceptions.StaleETagError`, without writing anything and without trying again:
+        read the namespace again and redo the change, or use :meth:`modify_asset_attribute_namespace`, which does that.
+        With ``etag=None``, the write is unconditional, and can undo a change another client made in between.
 
-        :param asset_id:     ID of the asset.
-        :param namespace:    key in the asset's attributes, such as ``s2``.
-        :param values:       the namespace's new dictionary, which replaces the old one as a whole.
-        :param max_attempts: how often to read and write before giving up.
-        :returns:            the namespace's new dictionary, as the server stored it.
-        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        From FlexMeasures 1.3 on, only the namespace is written (``?namespace=``), so the server keeps every other attribute and field,
+        and the ``ETag`` is of the namespace alone, so a change to another namespace does not count.
+        An older server gets the whole attributes: they are read again just before writing, and only this namespace is replaced in them.
+        Such a server sends no ``ETag``, so there the read-modify-write is not protected:
+        a change that another client makes to the namespace between the caller's read and this write is lost.
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes, such as ``s2``.
+        :param values:    the namespace's new dictionary, which replaces the old one as a whole.
+        :param etag:      the ``ETag`` read with the values this change is based on, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it,
+                          and its new ``ETag``, for a next update.
+        :raises StaleETagError: when the server refused the write with 412, as the namespace changed since ``etag`` was read.
         """
-        _check_namespace_values(namespace, values)
-        return await self._write_namespace(
-            "asset", asset_id, namespace, values, max_attempts
-        )
+        return await self._update_namespace("asset", asset_id, namespace, values, etag)
+
+    async def modify_asset_attribute_namespace(
+        self,
+        asset_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Change what an asset keeps under one attribute namespace with ``fn``, keeping what other clients change meanwhile.
+
+        Reads the namespace with its ``ETag``, applies ``fn`` to its values, and writes the result with that ``ETag``.
+        When the server refuses the write with 412 (Precondition Failed), as another client changed the namespace in between,
+        the namespace is read again and ``fn`` is applied to what it holds now, so that both changes are kept,
+        up to ``max_tries`` times in all.
+        So ``fn`` may be called more than once, and should derive the new values from the ones it gets only.
+
+        On a server older than FlexMeasures 1.3, which sends no ``ETag``, the write is not conditional,
+        and a change another client makes in between can be lost (see :meth:`update_asset_attribute_namespace`).
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes, such as ``s2``.
+        :param fn:        takes a copy of the namespace's dictionary (empty if the asset has none) and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        return await self._modify_namespace("asset", asset_id, namespace, fn, max_tries)
 
     async def delete_asset(self, asset_id: int, confirm_first: bool = True):
         """Deletes an asset and its sensors & data.
@@ -2191,46 +2233,69 @@ class FlexMeasuresClient:
 
     async def get_sensor_attribute_namespace(
         self, sensor_id: int, namespace: str
-    ) -> dict:
-        """Read the attributes a sensor keeps under one namespace, such as ``s2``.
+    ) -> AttributeNamespace:
+        """Read the attributes a sensor keeps under one namespace, such as ``s2``, with their ``ETag``.
 
         See :meth:`get_asset_attribute_namespace`.
 
         :param sensor_id: ID of the sensor.
         :param namespace: key in the sensor's attributes.
-        :returns:         the namespace's dictionary, or an empty dictionary if the sensor has none.
+        :returns:         the namespace's dictionary (empty if the sensor has none),
+                          and its ``ETag`` (``None`` from a server that sends none).
         :raises ContentTypeError: when the namespace holds something other than a dictionary.
         """
-        values, _ = await self._read_namespace("sensor", sensor_id, namespace)
-        return values
+        return await self._read_namespace("sensor", sensor_id, namespace)
 
     async def update_sensor_attribute_namespace(
         self,
         sensor_id: int,
         namespace: str,
         values: dict,
-        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
-    ) -> dict:
-        """Replace what a sensor keeps under one attribute namespace, leaving its other attributes as they are.
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace what a sensor keeps under one attribute namespace, unless another client changed it since it was read.
 
-        The namespace is written with ``If-Match`` and retried after a 412,
-        as described for :meth:`update_asset_attribute_namespace`.
+        The write is conditional on ``etag`` and is not tried again after a 412,
+        as described for :meth:`update_asset_attribute_namespace`
+        (also: on a server older than FlexMeasures 1.3, the read-modify-write is not protected).
 
-        :param sensor_id:    ID of the sensor.
-        :param namespace:    key in the sensor's attributes, such as ``s2``.
-        :param values:       the namespace's new dictionary, which replaces the old one as a whole.
-        :param max_attempts: how often to read and write before giving up.
-        :returns:            the namespace's new dictionary, as the server stored it.
-        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes, such as ``s2``.
+        :param values:    the namespace's new dictionary, which replaces the old one as a whole.
+        :param etag:      the ``ETag`` read with the values this change is based on, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it,
+                          and its new ``ETag``, for a next update.
+        :raises StaleETagError: when the server refused the write with 412, as the namespace changed since ``etag`` was read.
         """
-        _check_namespace_values(namespace, values)
-        return await self._write_namespace(
-            "sensor", sensor_id, namespace, values, max_attempts
+        return await self._update_namespace(
+            "sensor", sensor_id, namespace, values, etag
+        )
+
+    async def modify_sensor_attribute_namespace(
+        self,
+        sensor_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Change what a sensor keeps under one attribute namespace with ``fn``, keeping what other clients change meanwhile.
+
+        See :meth:`modify_asset_attribute_namespace`.
+
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes, such as ``s2``.
+        :param fn:        takes a copy of the namespace's dictionary (empty if the sensor has none) and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        return await self._modify_namespace(
+            "sensor", sensor_id, namespace, fn, max_tries
         )
 
     async def _read_namespace(
         self, entity: str, entity_id: int, namespace: str
-    ) -> tuple[dict, str | None]:
+    ) -> AttributeNamespace:
         """Read one attribute namespace of an asset or sensor, with the ``ETag`` to send back when writing it, if any.
 
         From FlexMeasures 1.3 on, only the namespace is read (``?namespace=``), and the ``ETag`` is of the namespace alone;
@@ -2247,72 +2312,117 @@ class FlexMeasuresClient:
             ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
         ):
             attributes, etag = await self._read_attributes(entity, entity_id)
-            return _namespace_values(attributes, namespace, owner), etag
+            return AttributeNamespace(
+                _namespace_values(attributes, namespace, owner), etag
+            )
         body, status, headers = await self.request_with_headers(
             uri=f"{entity}s/{entity_id}",
             method="GET",
             params={"namespace": namespace},
         )
         check_for_status(status, 200)
-        return _namespace_values({namespace: body}, namespace, owner), headers.get(
-            "ETag"
+        return AttributeNamespace(
+            _namespace_values({namespace: body}, namespace, owner),
+            headers.get("ETag"),
         )
 
-    async def _write_namespace(
+    async def _update_namespace(
         self,
         entity: str,
         entity_id: int,
         namespace: str,
         values: dict,
-        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
-    ) -> dict:
-        """Replace one attribute namespace of an asset or sensor, keeping its other attributes.
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace one attribute namespace of an asset or sensor, with ``If-Match`` and the caller's ``ETag``, and without trying again.
 
-        From FlexMeasures 1.3 on, the namespace is written on its own (``?namespace=``), with ``If-Match`` and the namespace's ``ETag``,
-        and read and written again after a 412; an older server gets the whole attributes, see :meth:`_write_attribute`.
+        From FlexMeasures 1.3 on, the namespace is written on its own (``?namespace=``).
+        An older server gets the whole attributes, read again just before writing, with only this namespace replaced;
+        that read-modify-write is not protected unless the caller has an ``ETag`` from that server.
 
-        :param entity:       ``asset`` or ``sensor``.
-        :param entity_id:    its ID.
-        :param namespace:    key in its attributes.
-        :param values:       the namespace's new dictionary.
-        :param max_attempts: how often to read and write before giving up.
-        :returns:            the namespace's new dictionary, as the server stored it.
-        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :param namespace: key in its attributes.
+        :param values:    the namespace's new dictionary.
+        :param etag:      the caller's ``ETag``, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises StaleETagError: when the server refused the write with 412.
         """
-        if not await self.server_version_at_least(
+        _check_namespace_values(namespace, values)
+        owner = f"{entity} {entity_id}"
+        namespace_endpoint = await self.server_version_at_least(
             ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
-        ):
-            updated = await self._write_attribute(
-                entity, entity_id, namespace, values, max_attempts
+        )
+        if namespace_endpoint:
+            json_payload, params = values, {"namespace": namespace}
+        else:
+            # The whole attributes are written, so read them again, to keep the other keys as they are now.
+            attributes, _ = await self._read_attributes(entity, entity_id)
+            attributes[namespace] = values
+            json_payload, params = {"attributes": json.dumps(attributes)}, None
+        body, status, headers = await self.request_with_headers(
+            uri=f"{entity}s/{entity_id}",
+            json_payload=json_payload,
+            method="PATCH",
+            params=params,
+            extra_headers=_if_match(etag),
+            pass_through_statuses=frozenset({412}),
+        )
+        if status == 412:
+            raise StaleETagError(
+                f"The {namespace!r} attributes of {owner} changed since they were read, so the server refused to overwrite them (HTTP 412 Precondition Failed). "
+                "Read them again and redo the change."
             )
-            return _namespace_values(
-                updated.get("attributes") or {}, namespace, f"{entity} {entity_id}"
+        check_for_status(status, 200)
+        if namespace_endpoint:
+            return AttributeNamespace(
+                _namespace_values({namespace: body}, namespace, owner),
+                headers.get("ETag"),
             )
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1.")
-        for attempt in range(1, max_attempts + 1):
-            _, etag = await self._read_namespace(entity, entity_id, namespace)
-            body, status, _ = await self.request_with_headers(
-                uri=f"{entity}s/{entity_id}",
-                json_payload=values,
-                method="PATCH",
-                params={"namespace": namespace},
-                extra_headers=_if_match(etag),
-                pass_through_statuses=frozenset({412}),
-            )
-            if status == 412:
-                self.logger.debug(
-                    f"The {namespace!r} attributes of {entity} {entity_id} changed since they were read (attempt {attempt} of {max_attempts}); reading them again."
+        if not isinstance(body, dict):
+            raise ContentTypeError(f"Expected a dict for {owner}, but got {type(body)}")
+        _parse_json_field(body, "attributes")
+        return AttributeNamespace(
+            _namespace_values(body.get("attributes") or {}, namespace, owner),
+            headers.get("ETag"),
+        )
+
+    async def _modify_namespace(
+        self,
+        entity: str,
+        entity_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Read one attribute namespace with its ``ETag``, apply ``fn`` and write the result with that ``ETag``, again after each 412.
+
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :param namespace: key in its attributes.
+        :param fn:        takes the namespace's dictionary and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        if max_tries < 1:
+            raise ValueError("max_tries must be at least 1.")
+        stale: StaleETagError | None = None
+        for attempt in range(1, max_tries + 1):
+            current = await self._read_namespace(entity, entity_id, namespace)
+            try:
+                return await self._update_namespace(
+                    entity, entity_id, namespace, fn(current.values), current.etag
                 )
-                continue
-            check_for_status(status, 200)
-            return _namespace_values(
-                {namespace: body}, namespace, f"{entity} {entity_id}"
-            )
+            except StaleETagError as exception:
+                stale = exception
+                self.logger.debug(
+                    f"The {namespace!r} attributes of {entity} {entity_id} changed since they were read (try {attempt} of {max_tries}); reading them again."
+                )
         raise ConcurrentUpdateError(
             f"Could not update the {namespace!r} attributes of {entity} {entity_id}: "
-            f"they changed between reading and writing in each of {max_attempts} attempts (HTTP 412 Precondition Failed)."
-        )
+            f"they changed between reading and writing in each of {max_tries} tries (HTTP 412 Precondition Failed)."
+        ) from stale
 
     async def _read_attributes(
         self, entity: str, entity_id: int, unreadable_as_empty: bool = False

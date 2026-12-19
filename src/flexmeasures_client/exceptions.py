@@ -93,3 +93,13 @@ class ConcurrentUpdateError(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class StaleETagError(ConcurrentUpdateError):
+    """Raised when the server refused a write with 412 (Precondition Failed), as the ``ETag`` sent in ``If-Match`` no longer matches.
+
+    Another client changed what was written to after the caller read it (with that ``ETag``),
+    so the server kept that change and wrote nothing.
+    Read the values again, with their new ``ETag``, redo the change and write again,
+    or let a ``modify_..._attribute_namespace`` helper of the client do that.
+    """
