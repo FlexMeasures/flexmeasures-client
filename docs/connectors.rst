@@ -15,6 +15,7 @@ so the box it runs on needs this client but no FlexMeasures server.
 - ``Backoff``, ``retry_with_backoff`` and ``retry_with_backoff_async`` reconnect with exponentially growing delays, up to a cap and with jitter, until the daemon is told to stop;
 - ``HealthFile`` is a small JSON file which the daemon beats and which a health check reads, such as a Docker ``HEALTHCHECK`` or a ``status`` command;
 - ``ConnectorDaemon`` ties these together: it runs your ``serve`` method (or ``serve_async`` for a daemon built on asyncio), installs the signal handlers, beats the health file and removes it when the daemon stopped on purpose.
+  The health file says ``starting`` until the first heartbeat (``heartbeat_interval``, 30 seconds by default), so give a Docker ``HEALTHCHECK`` a ``--start-period`` at least that long. A daemon built on asyncio beats from its event loop, so its health file goes stale when the loop hangs; a blocking ``serve`` gets a heartbeat thread, which shows only that the process lives. A blocking ``serve`` that wants a hang in its own loop to show calls ``beat`` from that loop and sets ``heartbeat_interval`` to None.
 
 The daemon's ``app`` is anything with a ``config`` mapping.
 A Flask app qualifies, so a connector can offer its commands both as a FlexMeasures plugin (``flexmeasures matter serve``) and standalone;

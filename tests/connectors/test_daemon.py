@@ -357,3 +357,138 @@ def test_connector_daemon_run_logs_its_settings_without_credentials(
     assert (
         daemon.settings["password"] == "s3cret-pw"
     ), "the daemon still uses the real credential"
+
+
+def test_redacted_settings_keeps_urls_as_written_and_redacts_query_credentials():
+    settings = {
+        "broker": "mqtt://cem:pw@[fd00::12]:1883",
+        "Broker_Host": "mqtt://cem:pw@Broker.Local:1883",
+        "webhook": "https://hooks.example.org/notify?token=t0ken&channel=ops",
+        "plain": "https://hooks.example.org/notify?channel=ops",
+        "mqtt_pwd": "s3cret",
+    }
+    assert redacted_settings(settings) == {
+        "broker": "mqtt://cem:***@[fd00::12]:1883",
+        "Broker_Host": "mqtt://cem:***@Broker.Local:1883",
+        "webhook": "https://hooks.example.org/notify?token=***&channel=ops",
+        "plain": "https://hooks.example.org/notify?channel=ops",
+        "mqtt_pwd": "***",
+    }
+
+
+def test_redacted_settings_redacts_signature_query_parameters_but_not_signal_settings():
+    """Signed URLs carry their credential as ``sig``, ``signature`` or ``X-Amz-Signature``; ``sig`` counts only as a whole parameter name."""
+    settings = {
+        "webhook": "https://hooks.example.org/notify?sig=a&signature=b&X-Amz-Signature=c&apikey=d&channel=ops",
+        "upload": "https://bucket.example.org/f?SIG=e&signal=f",
+        "signal_timeout": 5,
+    }
+    assert redacted_settings(settings) == {
+        "webhook": "https://hooks.example.org/notify?sig=***&signature=***&X-Amz-Signature=***&apikey=***&channel=ops",
+        "upload": "https://bucket.example.org/f?SIG=***&signal=f",
+        "signal_timeout": 5,
+    }
+
+
+def test_stop_reaches_an_asyncio_daemon(app, tmp_path):
+    """``stop`` sets the event as a signal would, so it ends ``serve_async`` too, from any thread."""
+
+    class Waits(ConnectorDaemon):
+        name = "waits"
+
+        async def serve_async(self):
+            await asyncio.wait_for(self.stop_async.wait(), timeout=5)
+
+    daemon = Waits(app, health_file=tmp_path / "health.json")
+    threading.Timer(0.1, daemon.stop.stop).start()
+    started = time.monotonic()
+    daemon.run()
+    assert time.monotonic() - started < 2
+
+
+def test_asyncio_daemon_runs_outside_the_main_thread(app, tmp_path):
+    """As a blocking daemon does: there the loop can't handle signals, and ``stop`` still ends it."""
+
+    class Waits(ConnectorDaemon):
+        name = "waits"
+
+        async def serve_async(self):
+            await asyncio.wait_for(self.stop_async.wait(), timeout=5)
+
+    daemon = Waits(app, health_file=tmp_path / "health.json")
+    errors = []
+
+    def target():
+        try:
+            daemon.run()
+        except Exception as exc:  # pragma: no cover - the failure this test looks for
+            errors.append(exc)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    time.sleep(0.2)
+    daemon.stop.stop()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_asyncio_daemon_health_goes_stale_while_its_loop_hangs(app, tmp_path):
+    """An asyncio daemon beats from its event loop only, so a loop stuck in a blocking call shows in the health file."""
+    health_path = tmp_path / "health.json"
+
+    class Hangs(ConnectorDaemon):
+        name = "hangs"
+        heartbeat_interval = 0.05
+
+        async def serve_async(self):
+            await asyncio.sleep(0.3)
+            time.sleep(1.0)  # the loop is stuck
+
+    ages = []
+
+    def sample():
+        time.sleep(0.9)
+        ages.append(HealthFile.read(health_path, max_age=0.5))
+
+    sampler = threading.Thread(target=sample)
+    sampler.start()
+    Hangs(app, health_file=health_path).run()
+    sampler.join()
+    assert ages[0]["healthy"] is False
+    assert ages[0]["age"] > 0.5
+
+
+def test_failed_status_is_not_overwritten_by_the_heartbeat(app, tmp_path):
+    class Fails(ConnectorDaemon):
+        name = "fails"
+        heartbeat_interval = 0.0002  # a beat due at about every moment
+
+        def serve(self):
+            time.sleep(0.002)
+            raise RuntimeError("the broker went away")
+
+    for i in range(50):
+        health_path = tmp_path / f"health-{i}.json"
+        with pytest.raises(RuntimeError):
+            Fails(app, health_file=health_path).run()
+        assert HealthFile.read(health_path)["status"] == "failed"
+
+
+def test_interrupted_daemon_leaves_no_healthy_file(app, tmp_path):
+    """A second signal raises KeyboardInterrupt out of ``serve``: the health file must not keep saying "ok"."""
+
+    class Interrupted(ConnectorDaemon):
+        name = "interrupted"
+        heartbeat_interval = 0.01
+
+        def serve(self):
+            time.sleep(0.05)
+            raise KeyboardInterrupt
+
+    health_path = tmp_path / "health.json"
+    with pytest.raises(KeyboardInterrupt):
+        Interrupted(app, health_file=health_path).run()
+    status = HealthFile.read(health_path)
+    assert status["status"] == "interrupted"
+    assert status["healthy"] is False

@@ -33,7 +33,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, ContextManager, Protocol, TypeVar
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 T = TypeVar("T")
 
@@ -86,13 +86,19 @@ def load_daemon_settings(
 SECRET_KEY_PARTS = (
     "password",
     "passwd",
+    "pwd",
     "passphrase",
     "token",
     "secret",
     "key",
     "credential",
     "cookie",
+    "signature",
 )
+
+#: A URL query parameter with one of these whole names (in any case) also holds a credential, as in a signed URL's ``?sig=...``;
+#: not a substring of a key, which would also hide settings such as ``signal_timeout``.
+SECRET_QUERY_NAMES = ("sig",)
 
 #: What a redacted value is logged as.
 REDACTED = "***"
@@ -104,20 +110,44 @@ def _is_secret_key(key: Any) -> bool:
     )
 
 
-def _redact_url_password(value: str) -> str:
-    """Replace the password in a URL such as ``mqtt://user:pw@broker:1883``, and leave any other string as it is."""
-    if "@" not in value or "://" not in value:
+def _is_secret_query_name(name: str) -> bool:
+    return _is_secret_key(name) or name.lower() in SECRET_QUERY_NAMES
+
+
+def _redact_url(value: str) -> str:
+    """Redact the credentials in a URL, and leave any other string as it is.
+
+    That is the password in ``mqtt://user:pw@broker:1883`` and a query parameter whose name holds a credential,
+    as in ``https://hooks.example.org/notify?token=abc``; the rest of the URL is kept as it was written.
+    """
+    if "://" not in value:
         return value
     try:
         parts = urlsplit(value)
+        password = parts.password
     except ValueError:
         return value
-    if parts.password is None:
+    netloc = parts.netloc
+    if password is not None:
+        # Keep the host as written: ``parts.hostname`` lowercases it and drops the brackets of an IPv6 address.
+        userinfo, _, host = netloc.rpartition("@")
+        netloc = f"{userinfo.split(':', 1)[0]}:{REDACTED}@{host}"
+    query = parts.query
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if any(_is_secret_query_name(name) and secret for name, secret in pairs):
+        query = urlencode(
+            [
+                (
+                    name,
+                    REDACTED if _is_secret_query_name(name) and secret else secret,
+                )
+                for name, secret in pairs
+            ],
+            safe="*",
+        )
+    if (netloc, query) == (parts.netloc, parts.query):
         return value
-    netloc = f"{parts.username or ''}:{REDACTED}@{parts.hostname or ''}"
-    if parts.port is not None:
-        netloc += f":{parts.port}"
-    return urlunsplit(parts._replace(netloc=netloc))
+    return urlunsplit(parts._replace(netloc=netloc, query=query))
 
 
 def _redact(key: Any, value: Any) -> Any:
@@ -128,7 +158,7 @@ def _redact(key: Any, value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return type(value)(_redact(None, v) for v in value)
     if isinstance(value, str):
-        return _redact_url_password(value)
+        return _redact_url(value)
     return value
 
 
@@ -136,7 +166,7 @@ def redacted_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     """The settings with every credential replaced by ``"***"``, for logging.
 
     A setting counts as a credential when its key contains one of :data:`SECRET_KEY_PARTS`, such as ``password``, ``token`` or ``api_key``;
-    nested mappings and lists are redacted the same way, and a password inside a URL is redacted too.
+    nested mappings and lists are redacted the same way, and so are a password inside a URL and a URL's query parameters which hold a credential.
     Unset values (None or empty) are kept, so that an operator can still see that a credential is missing.
 
     :param settings: The daemon's settings, by name.
@@ -144,8 +174,10 @@ def redacted_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
 
     Example::
 
-        >>> redacted_settings({"user": "cem@example.org", "password": "s3cret", "api_token": None, "broker": "mqtt://cem:pw@broker:1883"})
-        {'user': 'cem@example.org', 'password': '***', 'api_token': None, 'broker': 'mqtt://cem:***@broker:1883'}
+        >>> redacted_settings({"user": "cem@example.org", "password": "s3cret", "api_token": None, "broker": "mqtt://cem:pw@[fd00::12]:1883"})
+        {'user': 'cem@example.org', 'password': '***', 'api_token': None, 'broker': 'mqtt://cem:***@[fd00::12]:1883'}
+        >>> redacted_settings({"webhook": "https://hooks.example.org/notify?token=s3cret&channel=ops"})
+        {'webhook': 'https://hooks.example.org/notify?token=***&channel=ops'}
     """
     return {key: _redact(key, value) for key, value in settings.items()}
 
@@ -155,6 +187,7 @@ class ShutdownSignal:
 
     Use it as a context manager in the main thread: it installs the handlers on entry and restores the previous ones on exit.
     Signal handlers can only be installed in the main thread; elsewhere, only :meth:`stop` sets the event.
+    :meth:`stop` sets the asyncio events from :meth:`install_async` too, from any thread, so it stops a daemon built on asyncio as a signal would.
     A second signal while stopping raises ``KeyboardInterrupt``, so that a daemon which hangs on shutdown can still be interrupted.
     """
 
@@ -168,13 +201,14 @@ class ShutdownSignal:
         self.signals = tuple(signals)
         self.received: int | None = None
         self._previous_handlers: dict[int, Any] = {}
+        self._async_events: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
     def _handle(self, signum: int, frame: Any) -> None:
         if self.event.is_set():
             raise KeyboardInterrupt
         self.received = signum
         self.logger.info("Received %s, shutting down ...", signal.Signals(signum).name)
-        self.event.set()
+        self.stop()
 
     def __enter__(self) -> "ShutdownSignal":
         if threading.current_thread() is threading.main_thread():
@@ -188,8 +222,13 @@ class ShutdownSignal:
         self._previous_handlers.clear()
 
     def stop(self) -> None:
-        """Set the event, as a signal would."""
+        """Set the event, as a signal would: also the asyncio events from :meth:`install_async`, from any thread."""
         self.event.set()
+        for loop, async_event in self._async_events:
+            try:
+                loop.call_soon_threadsafe(async_event.set)
+            except RuntimeError:  # that loop is closed already
+                pass
 
     def is_set(self) -> bool:
         return self.event.is_set()
@@ -203,15 +242,18 @@ class ShutdownSignal:
 
         The handlers are installed on the loop rather than with ``signal.signal``, as asyncio requires,
         and the threading event is set too, so :meth:`is_set` keeps answering.
+        Where the loop can't handle signals (outside the main thread, or on Windows), :meth:`stop`
+        and any handlers installed by entering this context still set the event.
         """
         async_event = asyncio.Event()
-
-        def handle(signum: int) -> None:
-            self._handle(signum, None)
+        self._async_events.append((loop, async_event))
+        if self.event.is_set():
             async_event.set()
-
         for signum in self.signals:
-            loop.add_signal_handler(signum, handle, signum)
+            try:
+                loop.add_signal_handler(signum, self._handle, signum, None)
+            except (NotImplementedError, RuntimeError):
+                break
         return async_event
 
 
@@ -405,7 +447,12 @@ class ConnectorDaemon:
     A subclass implements :meth:`serve` (blocking until ``self.stop`` is set) or :meth:`serve_async` (an asyncio coroutine),
     and :meth:`run` does the rest: it enters the app context (if the app has one), installs the signal handlers, beats the health file,
     logs the start and the end, and removes the health file when the daemon stopped on purpose.
-    A ``serve`` which raises leaves the health file behind with status ``"failed"``, so a health check sees what happened.
+    A ``serve`` which raises leaves the health file behind with status ``"failed"`` (``"interrupted"`` after a second signal),
+    so a health check sees what happened.
+
+    A daemon built on asyncio beats from its event loop, so its health file goes stale when the loop hangs.
+    A blocking ``serve`` gets a heartbeat thread, which shows only that the process lives;
+    to have a hang in its own loop show too, it calls :meth:`beat` from that loop and sets ``heartbeat_interval`` to None.
 
     Example::
 
@@ -427,7 +474,7 @@ class ConnectorDaemon:
 
     name: str = "connector"
     settings_defaults: Mapping[str, Any] = {}
-    heartbeat_interval: float = 30.0
+    heartbeat_interval: float | None = 30.0
 
     def __init__(
         self,
@@ -470,6 +517,8 @@ class ConnectorDaemon:
             heartbeat.cancel()
 
     async def _heartbeat_async(self) -> None:
+        if self.heartbeat_interval is None:
+            return
         while True:
             await asyncio.sleep(self.heartbeat_interval)
             self.beat()
@@ -477,6 +526,15 @@ class ConnectorDaemon:
     def _heartbeat(self) -> None:
         while not self.stop.wait(self.heartbeat_interval):
             self.beat()
+
+    def _uses_asyncio(self) -> bool:
+        """Whether this daemon runs ``serve_async``, which beats from its event loop, rather than a ``serve`` of its own."""
+        return type(self).serve is ConnectorDaemon.serve
+
+    def _stop_heartbeat(self, heartbeat: threading.Thread | None) -> None:
+        self.stop.stop()
+        if heartbeat is not None:
+            heartbeat.join(timeout=1)
 
     def beat(self, status: str = "ok", **details: Any) -> None:
         """Write the health file; a subclass may add details, such as how many devices are connected."""
@@ -495,17 +553,23 @@ class ConnectorDaemon:
         )
         with self._app_context(), self.stop:
             self.beat(status="starting")
-            heartbeat = threading.Thread(target=self._heartbeat, daemon=True)
-            heartbeat.start()
+            heartbeat = None
+            if not self._uses_asyncio() and self.heartbeat_interval is not None:
+                heartbeat = threading.Thread(target=self._heartbeat, daemon=True)
+                heartbeat.start()
             try:
                 self.serve()
-            except Exception as exc:
-                self.beat(status="failed", error=f"{type(exc).__name__}: {exc}")
-                self.logger.exception("%s daemon failed.", self.name.capitalize())
+            except BaseException as exc:
+                # Stop the heartbeat first, so that it can't write "ok" over what happened.
+                self._stop_heartbeat(heartbeat)
+                if isinstance(exc, Exception):
+                    self.beat(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    self.logger.exception("%s daemon failed.", self.name.capitalize())
+                else:
+                    self.beat(status="interrupted", error=type(exc).__name__)
                 raise
             finally:
-                self.stop.stop()
-                heartbeat.join(timeout=1)
+                self._stop_heartbeat(heartbeat)
         self.health.remove()
         self.logger.info("%s daemon stopped.", self.name.capitalize())
 
