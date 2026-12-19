@@ -114,6 +114,22 @@ def _align(moment: datetime, step: timedelta, how: str) -> pd.Timestamp:
     return getattr(at, how)(step, ambiguous=bool(at.dst()), nonexistent="shift_forward")
 
 
+def _same_forecast(
+    forecast: tuple[str, datetime, timedelta, list[float]],
+    other: tuple[str, datetime, timedelta, list[float]] | None,
+) -> bool:
+    """Whether two forecasts, as ``(key, start, resolution, values)``, cover the same slots with the same values.
+
+    Their starts are compared in UTC, as Python compares two datetimes of one timezone on the wall clock, which repeats an hour when DST ends.
+    """
+    if other is None:
+        return False
+    return (
+        forecast[1].astimezone(timezone.utc) == other[1].astimezone(timezone.utc)
+        and forecast[2:] == other[2:]
+    )
+
+
 def _attributes(asset: Mapping) -> dict:
     attributes = asset.get("attributes")
     return dict(attributes) if isinstance(attributes, Mapping) else {}
@@ -236,6 +252,10 @@ class AdapterHost:
             int, tuple[str, datetime, timedelta, list[float]]
         ] = {}
         self._forecast_tasks: dict[int, asyncio.Task] = {}
+        #: Per forecast sensor, the last forecast posted to it, so that an equal one is not posted again.
+        self._last_forecasts: dict[
+            int, tuple[str, datetime, timedelta, list[float]]
+        ] = {}
         #: Records measured power in the background, per slot rather than per sample (see :meth:`post_measurement`).
         self._recorder = MeasurementRecorder(
             _CurrentClient(self),  # type: ignore[arg-type]
@@ -596,6 +616,8 @@ class AdapterHost:
         believed later than the request, it would not count.
 
         At most one forecast per device is posted per ``forecast_min_interval`` (a second by default).
+        A forecast for the same slots with the same values as the last one posted is not posted again (only :attr:`own_forecast_until` is kept up to date),
+        as FlexMeasures holds it already.
         A forecast sent sooner after the previous post is held, replacing one held already, and posted once the interval is over, believed then (not at ``prior``);
         so a device that forecasts many times a second has only its latest forecast posted, once a second, and never believed ahead of the clock.
         FlexMeasures keeps belief times to the second, so a forecast believed within the same second as the previous one (only with a ``prior``, or a shorter interval)
@@ -667,7 +689,10 @@ class AdapterHost:
         )
         # Decided under the sensor's lock, so that two forecasts sent at once are not both posted at once, and the posts to one sensor go out in order.
         async with self._forecast_locks.setdefault(sensor, asyncio.Lock()):
-            if sensor in self._forecast_tasks or self._forecast_wait(sensor) > 0:
+            if _same_forecast(forecast, self._last_forecasts.get(sensor)):
+                # FlexMeasures holds these values for these slots already; a forecast held since is outdated by this one.
+                self._held_forecasts.pop(sensor, None)
+            elif sensor in self._forecast_tasks or self._forecast_wait(sensor) > 0:
                 self._held_forecasts[sensor] = forecast
                 if sensor not in self._forecast_tasks:
                     self._forecast_tasks[sensor] = asyncio.create_task(
@@ -702,9 +727,12 @@ class AdapterHost:
                 async with lock:
                     if self._forecast_wait(sensor) > 0:
                         continue
-                    forecast = self._held_forecasts.pop(sensor)
+                    forecast = self._held_forecasts.pop(sensor, None)
                     # Done before the post, under the lock, so that a forecast sent while it is under way is held for a new task, not left behind.
                     del self._forecast_tasks[sensor]
+                    if forecast is None:
+                        # Dropped, as a later forecast equals the last one posted.
+                        return
                     try:
                         await self._send_forecast(sensor, *forecast, prior=None)
                     except (ConnectionError, ValueError, ContentTypeError) as exc:
@@ -751,6 +779,7 @@ class AdapterHost:
             prior=believed,
         )
         self._forecast_priors[sensor] = believed
+        self._last_forecasts[sensor] = (key, start, resolution, values)
 
     async def observe_meter(self, when: datetime, power: Quantity) -> None:
         """Take a sample of the site meter, which drives the control loop.

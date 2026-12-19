@@ -878,3 +878,46 @@ async def test_forecasts_around_a_half_hour_dst_change_start_at_the_next_slot(cl
         ahead = post["start"].astimezone(timezone.utc) - start.astimezone(timezone.utc)
         # The slot from 01:00 to 03:00 on 4 October lasts an hour and a half, as 02:00 to 02:30 is skipped.
         assert timedelta(0) <= ahead <= timedelta(minutes=90), start
+
+
+@pytest.mark.asyncio
+async def test_a_forecast_equal_to_the_last_one_posted_is_not_posted_again(client):
+    """Each one would be a new set of beliefs in FlexMeasures, for slots it already holds the same values for."""
+    host = AdapterHost(client, now=_running_clock(), forecast_min_interval=timedelta(0))  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    for _ in range(3):
+        assert (
+            await host.post_forecast("ev-1", T0, [timedelta(minutes=30)], ["1 kW"]) == 2
+        )
+    assert len(client.posts) == 1
+    # Another slot, or another value, is posted.
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=45)], ["1 kW"])
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=45)], ["2 kW"])
+    assert len(client.posts) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_forecast_equal_to_the_last_one_posted_still_moves_the_end_of_the_devices_own_forecast(
+    client,
+):
+    host = AdapterHost(client, now=_running_clock(), forecast_min_interval=timedelta(0))  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"], own=False)
+    assert "ev-1" not in host.own_forecast_until
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
+    assert len(client.posts) == 1
+    assert host.own_forecast_until["ev-1"] == T0 + timedelta(minutes=15)
+
+
+@pytest.mark.asyncio
+async def test_a_forecast_held_is_dropped_once_a_later_one_equals_the_last_one_posted(
+    client,
+):
+    """A forecast that changed and changed back within the interval leaves FlexMeasures with what it holds already."""
+    host = AdapterHost(client, now=_running_clock(), forecast_min_interval=timedelta(seconds=0.2))  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["2 kW"])
+    await host.post_forecast("ev-1", T0, [timedelta(minutes=15)], ["1 kW"])
+    await host.settle_recordings()
+    assert [post["values"] for post in client.posts] == [[1.0]]
