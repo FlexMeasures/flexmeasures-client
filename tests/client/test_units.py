@@ -116,3 +116,40 @@ def test_units_live_in_their_own_module_and_reaction_reexports_them():
     assert reaction.to_unit is units.to_unit
     assert reaction.Quantity is units.Quantity
     assert units.to_unit("1.4 kW", "W") == pytest.approx(1400.0)
+
+
+def test_power_units_are_the_power_kind_of_the_one_table():
+    from flexmeasures_client import units
+
+    assert units.POWER_UNITS == ("W", "kW", "MW")
+    for unit in units.POWER_UNITS:
+        assert units._UNITS[unit][0] == "power"
+
+
+def test_as_quantity_writes_a_power_back_as_a_quantity():
+    from flexmeasures_client.units import as_quantity
+
+    assert as_quantity(11, "kW") == "11 kW"
+    assert as_quantity(-0.0, "W") == "0 W"
+    assert to_unit(as_quantity(1234567.25, "W"), "W") == 1234567.25
+    with pytest.raises(ValueError, match="Unsupported unit 'kWh'"):
+        as_quantity(1, "kWh")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("0 W", True),
+        ("-1.4 kW", True),
+        ("2 MW", True),
+        ("1 kWh", False),
+        ("1 kw", False),
+        ("230", False),
+        (5, False),
+        (None, False),
+    ],
+)
+def test_is_power_tells_power_quantities_apart(value, expected):
+    from flexmeasures_client.units import is_power
+
+    assert is_power(value) is expected

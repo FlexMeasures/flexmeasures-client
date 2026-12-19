@@ -35,6 +35,7 @@ Contents
    Reporting <reporting>
    Automations <automations>
    Connector daemons <connectors>
+   Adapters <adapters>
    Contributions & Help <contributing>
    License <license>
    Authors <authors>

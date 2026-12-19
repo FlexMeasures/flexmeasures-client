@@ -48,6 +48,10 @@ s2 = [
     "tzdata>=2023.3",
 ]
 
+[project.entry-points.pytest11]
+# Fixtures for testing adapters, named fm_* and used only by tests that ask for them.
+flexmeasures_client = "flexmeasures_client.testing.plugin"
+
 [dependency-groups]
 test = [
     "aioresponses>=0.7.8",
