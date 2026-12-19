@@ -2207,13 +2207,14 @@ class FlexMeasuresClient:
         )
 
     async def _read_attributes(
-        self, entity: str, entity_id: int
+        self, entity: str, entity_id: int, unreadable_as_empty: bool = False
     ) -> tuple[dict, str | None]:
         """Read the attributes of an asset or sensor, with the ``ETag`` the server tagged them with, if any.
 
-        :param entity:    ``asset`` or ``sensor``.
-        :param entity_id: its ID.
-        :returns:         its attributes, and the ``ETag`` (``None`` from a server that sends none).
+        :param entity:              ``asset`` or ``sensor``.
+        :param entity_id:           its ID.
+        :param unreadable_as_empty: whether attributes that are not valid JSON count as empty, instead of raising a ContentTypeError.
+        :returns:                   its attributes, and the ``ETag`` (``None`` from a server that sends none).
         """
         body, status, headers = await self.request_with_headers(
             uri=f"{entity}s/{entity_id}", method="GET"
@@ -2228,6 +2229,8 @@ class FlexMeasuresClient:
             try:
                 attributes = json.loads(attributes)
             except json.JSONDecodeError as exception:
+                if unreadable_as_empty:
+                    return {}, headers.get("ETag")
                 # Writing back without the attributes that could not be read would lose them.
                 raise ContentTypeError(
                     f"The attributes of {entity} {entity_id} are not valid JSON: {exception}"
@@ -2245,6 +2248,7 @@ class FlexMeasuresClient:
         key: str,
         value: Any,
         max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+        unreadable_as_empty: bool = False,
     ) -> dict:
         """Set one key in the attributes of an asset or sensor, re-reading them first and keeping the other keys.
 
@@ -2255,13 +2259,16 @@ class FlexMeasuresClient:
         :param key:                    the attribute to set.
         :param value:                  its new value.
         :param max_attempts:           how often to read and write before giving up.
+        :param unreadable_as_empty:    whether attributes that are not valid JSON count as empty (and are overwritten), instead of raising a ContentTypeError.
         :returns:                      the updated asset or sensor, with its JSON fields parsed.
         :raises ConcurrentUpdateError: when every attempt was refused with 412.
         """
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1.")
         for attempt in range(1, max_attempts + 1):
-            attributes, etag = await self._read_attributes(entity, entity_id)
+            attributes, etag = await self._read_attributes(
+                entity, entity_id, unreadable_as_empty
+            )
             attributes[key] = value
             body, status, _ = await self.request_with_headers(
                 uri=f"{entity}s/{entity_id}",
@@ -2445,21 +2452,15 @@ class FlexMeasuresClient:
                 )
             # The scheduler can currently not be set in the trigger message itself
             # message["scheduler"] = scheduler
-            # Instead, we patch the custom-scheduler attribute of the asset
-            asset = await self.get_asset(asset_id=asset_id, parse_json_fields=True)
-            asset_attributes = asset.get("attributes", "{}")
-            # Defensive: ensure attributes is a dict even if _parse_json_field failed silently
-            if isinstance(asset_attributes, str):
-                try:
-                    asset_attributes = json.loads(asset_attributes)
-                except json.JSONDecodeError:
-                    # If parsing fails, start with empty dict
-                    asset_attributes = {}
-            asset_attributes["custom-scheduler"] = scheduler
-            await self.update_asset(
-                asset_id=asset_id,
-                updates=dict(attributes=asset_attributes),
-                parse_json_fields=True,
+            # Instead, we patch the custom-scheduler attribute of the asset,
+            # leaving its other attributes as they are, also when another client changes them meanwhile.
+            # Attributes that are not valid JSON are overwritten rather than refused, as they always were here.
+            await self._write_attribute(
+                "asset",
+                asset_id,
+                "custom-scheduler",
+                scheduler,
+                unreadable_as_empty=True,
             )
 
         if force_new_job_creation_requested:

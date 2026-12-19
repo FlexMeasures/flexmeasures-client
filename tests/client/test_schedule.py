@@ -771,6 +771,48 @@ async def test_trigger_schedule_scheduler_with_str_attributes():
 
 
 @pytest.mark.asyncio
+async def test_trigger_schedule_scheduler_retries_after_a_concurrent_change():
+    """With an ETag, the custom-scheduler attribute is written with If-Match, and written again after a 412, keeping the other client's change."""
+    with aioresponses() as m:
+        client = FlexMeasuresClient(email="test@test.test", password="test")
+        client.access_token = "test-token"
+        asset_url = "http://localhost:5000/api/v3_0/assets/1"
+        m.get(
+            asset_url,
+            status=200,
+            payload={"id": 1, "attributes": '{"a": 1}'},
+            headers={"ETag": '"v1"'},
+        )
+        m.patch(asset_url, status=412, payload={"message": "Precondition Failed"})
+        m.get(
+            asset_url,
+            status=200,
+            payload={"id": 1, "attributes": '{"a": 1, "s2": {"b": 2}}'},
+            headers={"ETag": '"v2"'},
+        )
+        m.patch(asset_url, status=200, payload={"id": 1})
+        m.post(
+            "http://localhost:5000/api/v3_0/assets/1/schedules/trigger",
+            status=200,
+            payload={"schedule": "sched-uuid"},
+        )
+        schedule_id = await client.trigger_schedule(
+            asset_id=1,
+            start="2023-01-01T00:00+00:00",
+            duration="PT1H",
+            scheduler="my-scheduler",
+        )
+        assert schedule_id == "sched-uuid"
+        first, second = m.requests[("PATCH", URL(asset_url))]
+        assert first.kwargs["headers"]["If-Match"] == '"v1"'
+        assert second.kwargs["headers"]["If-Match"] == '"v2"'
+        assert second.kwargs["json"] == {
+            "attributes": '{"a": 1, "s2": {"b": 2}, "custom-scheduler": "my-scheduler"}'
+        }
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_trigger_schedule_sensor_id_uses_asset_endpoint():
     """sensor_id resolves the asset and uses the asset scheduling endpoint."""
     with aioresponses() as m:
