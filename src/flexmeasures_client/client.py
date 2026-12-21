@@ -10,10 +10,11 @@ import socket
 import sys
 import time
 import warnings
+from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
-from typing import Any, Callable, cast
+from typing import Any, Callable, NamedTuple, cast
 
 import async_timeout
 import pandas as pd
@@ -27,6 +28,7 @@ from flexmeasures_client.constants import (
     CONTENT_TYPE_HEADERS,
 )
 from flexmeasures_client.exceptions import (
+    ConcurrentUpdateError,
     ContentTypeError,
     EmailValidationError,
     EmptyPasswordError,
@@ -35,6 +37,7 @@ from flexmeasures_client.exceptions import (
     JobTimeoutError,
     RefreshTokenCallbackError,
     RequestOutcomeUnknownError,
+    StaleETagError,
     WrongAPIVersionError,
     WrongHostError,
 )
@@ -91,6 +94,25 @@ AUTOMATIONS_MIN_SERVER_VERSION = "1.1.0"
 # an older server refuses ``react`` as an unknown field.
 REACTION_MIN_SERVER_VERSION = "1.2.0"
 
+# How often a write to one attribute (namespace) is tried before giving up,
+# when the server keeps answering 412 (Precondition Failed) because another client changed the attributes in between.
+ATTRIBUTE_UPDATE_MAX_ATTEMPTS = 3
+
+# Servers from this version on read and write one attribute namespace with ``?namespace=``,
+# with an ``ETag`` of that namespace alone (FlexMeasures #3053).
+ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION = "1.3.0"
+
+
+class AttributeNamespace(NamedTuple):
+    """What an asset or sensor keeps under one attribute namespace, with the ``ETag`` it was read or written with.
+
+    Pass the ``etag`` to the matching ``update_..._attribute_namespace`` helper along with the changed values,
+    so that the server refuses the write if another client changed the namespace in between.
+    """
+
+    values: dict
+    etag: str | None
+
 
 def _parse_json_field(data: dict, field_name: str) -> None:
     """Parse a JSON string field in-place if it exists and is a string."""
@@ -118,6 +140,41 @@ def _parse_asset_json_fields(asset: dict) -> None:
 def _parse_sensor_json_fields(sensor: dict) -> None:
     """Parse JSON fields in a sensor dictionary in-place."""
     _parse_json_field(sensor, "attributes")
+
+
+def _namespace_values(attributes: dict, namespace: str, owner: str) -> dict:
+    """Return a copy of what the attributes hold under a namespace, or an empty dictionary if nothing."""
+    values = attributes.get(namespace, {})
+    if not isinstance(values, dict):
+        raise ContentTypeError(
+            f"Expected the {namespace!r} attributes of {owner} to be a dict, but got {type(values)}"
+        )
+    return dict(values)
+
+
+def _if_match(etag: str | None) -> dict[str, str] | None:
+    """Return the ``If-Match`` header that sends an ``ETag`` back, or None without one.
+
+    A proxy that compresses the response, such as nginx with gzip, marks a strong ``ETag`` weak (``W/"..."``),
+    and ``If-Match`` compares strongly, so a weak ``ETag`` sent back would never match, and every write would be refused with 412.
+    FlexMeasures' ``ETag`` stands for the content (the asset or sensor, or one attribute namespace), not for the bytes of the response, so it is sent back as the strong one it was.
+    A server from FlexMeasures 1.3 on accepts either form.
+    """
+    if etag is None:
+        return None
+    if etag.startswith("W/"):
+        etag = etag[2:]
+    return {"If-Match": etag}
+
+
+def _check_namespace_values(namespace: str, values: dict) -> None:
+    """Refuse an empty namespace, and values that are not a dictionary."""
+    if not isinstance(namespace, str) or not namespace:
+        raise ValueError("An attribute namespace is a non-empty string.")
+    if not isinstance(values, dict):
+        raise ValueError(
+            f"The values of attribute namespace {namespace!r} are a dict, not {type(values)}."
+        )
 
 
 def _monotonic() -> float:
@@ -248,6 +305,9 @@ class FlexMeasuresClient:
     # When the server accepted this client's triggers (schedules and forecasts, which a server counts together),
     # for the budget of refresh_forecasts().
     _trigger_times: list[float] = field(default_factory=list, init=False, repr=False)
+    # Whether the server reads and writes one attribute namespace on its own (``?namespace=``),
+    # as found by the first namespace read; None until then.
+    _namespace_param: bool | None = field(default=None, init=False, repr=False)
 
     def __post_init__(
         self,
@@ -387,6 +447,7 @@ class FlexMeasuresClient:
         minimum_server_version_msg: str | None = None,
         pass_through_statuses: frozenset[int] = frozenset(),
         retry_on_timeout: bool = True,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[dict | list, int]:
         """Send a request to FlexMeasures.
 
@@ -412,7 +473,44 @@ class FlexMeasuresClient:
         statuses themselves. Such responses are returned without generic
         polling or error handling,
         except for a 503 with a ``Retry-After`` header, which is retried as above.
+
+        ``extra_headers`` are sent along with the client's own headers, such as an ``If-Match`` header.
+        To read the response headers, too, use :meth:`request_with_headers`.
         """  # noqa: E501
+        body, status, _ = await self.request_with_headers(
+            uri,
+            json_payload=json_payload,
+            method=method,
+            path=path,
+            params=params,
+            include_auth=include_auth,
+            minimum_server_version=minimum_server_version,
+            minimum_server_version_msg=minimum_server_version_msg,
+            pass_through_statuses=pass_through_statuses,
+            retry_on_timeout=retry_on_timeout,
+            extra_headers=extra_headers,
+        )
+        return body, status
+
+    async def request_with_headers(
+        self,
+        uri: str,
+        *,
+        json_payload: dict | None = None,
+        method: str = "POST",
+        path: str = path,
+        params: dict[str, Any] | None = None,
+        include_auth: bool = True,
+        minimum_server_version: str | None = None,
+        minimum_server_version_msg: str | None = None,
+        pass_through_statuses: frozenset[int] = frozenset(),
+        retry_on_timeout: bool = True,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[dict | list, int, Mapping[str, str]]:
+        """Send a request to FlexMeasures, as :meth:`request` does, and return the response headers, too.
+
+        :returns: the response body, its status and its headers (looked up case-insensitively), such as an ``ETag``.
+        """
         url = self.build_url(uri, path=path)
 
         self.ensure_session()
@@ -437,6 +535,8 @@ class FlexMeasuresClient:
             async with async_timeout.timeout(self.request_retry_timeout):
                 while polling_step < self.max_request_attempts:
                     headers = await self.get_headers(include_auth=include_auth)
+                    if extra_headers:
+                        headers |= extra_headers
                     try:
                         previous_polling_step = polling_step
                         (
@@ -515,7 +615,7 @@ class FlexMeasuresClient:
         # A check used to follow here, but it also refused JSON variants that aiohttp accepts, such as application/problem+json.
         # Its error could not even be printed, so the check was removed.
         # A body that is not JSON under a JSON content type makes json() itself raise a JSONDecodeError.
-        return await response.json(), response.status
+        return await response.json(), response.status, response.headers
 
     async def request_once(
         self,
@@ -1986,6 +2086,83 @@ class FlexMeasuresClient:
 
         return updated_asset
 
+    async def get_asset_attribute_namespace(
+        self, asset_id: int, namespace: str
+    ) -> AttributeNamespace:
+        """Read the attributes an asset keeps under one namespace, such as ``s2``, with their ``ETag``.
+
+        A namespace is a key in the asset's attributes,
+        under which one connector or client keeps its own settings as a dictionary.
+        To change them, pass the changed values and this ``ETag`` to :meth:`update_asset_attribute_namespace`,
+        or let :meth:`modify_asset_attribute_namespace` read, change and write them.
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes.
+        :returns:         the namespace's dictionary (empty if the asset has none),
+                          and its ``ETag`` (``None`` from a server that sends none).
+        :raises ContentTypeError: when the namespace holds something other than a dictionary.
+        """
+        return await self._read_namespace("asset", asset_id, namespace)
+
+    async def update_asset_attribute_namespace(
+        self,
+        asset_id: int,
+        namespace: str,
+        values: dict,
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace what an asset keeps under one attribute namespace, unless another client changed it since it was read.
+
+        Pass the ``etag`` that :meth:`get_asset_attribute_namespace` returned with the values this change is based on.
+        It is sent in an ``If-Match`` header,
+        so the server refuses the write with 412 (Precondition Failed) if another client changed the namespace after that read.
+        This then raises a :class:`~flexmeasures_client.exceptions.StaleETagError`, without writing anything and without trying again:
+        read the namespace again and redo the change, or use :meth:`modify_asset_attribute_namespace`, which does that.
+        With ``etag=None``, the write is unconditional, and can undo a change another client made in between.
+
+        From FlexMeasures 1.3 on, only the namespace is written (``?namespace=``), so the server keeps every other attribute and field,
+        and the ``ETag`` is of the namespace alone, so a change to another namespace does not count.
+        An older server gets the whole attributes: they are read again just before writing, and only this namespace is replaced in them.
+        Such a server sends no ``ETag``, so there the read-modify-write is not protected:
+        a change that another client makes to the namespace between the caller's read and this write is lost.
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes, such as ``s2``.
+        :param values:    the namespace's new dictionary, which replaces the old one as a whole.
+        :param etag:      the ``ETag`` read with the values this change is based on, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it,
+                          and its new ``ETag``, for a next update.
+        :raises StaleETagError: when the server refused the write with 412, as the namespace changed since ``etag`` was read.
+        """
+        return await self._update_namespace("asset", asset_id, namespace, values, etag)
+
+    async def modify_asset_attribute_namespace(
+        self,
+        asset_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Change what an asset keeps under one attribute namespace with ``fn``, keeping what other clients change meanwhile.
+
+        Reads the namespace with its ``ETag``, applies ``fn`` to its values, and writes the result with that ``ETag``.
+        When the server refuses the write with 412 (Precondition Failed), as another client changed the namespace in between,
+        the namespace is read again and ``fn`` is applied to what it holds now, so that both changes are kept,
+        up to ``max_tries`` times in all.
+        So ``fn`` may be called more than once, and should derive the new values from the ones it gets only.
+
+        On a server older than FlexMeasures 1.3, which sends no ``ETag``, the write is not conditional,
+        and a change another client makes in between can be lost (see :meth:`update_asset_attribute_namespace`).
+
+        :param asset_id:  ID of the asset.
+        :param namespace: key in the asset's attributes, such as ``s2``.
+        :param fn:        takes a copy of the namespace's dictionary (empty if the asset has none) and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        return await self._modify_namespace("asset", asset_id, namespace, fn, max_tries)
+
     async def delete_asset(self, asset_id: int, confirm_first: bool = True):
         """Deletes an asset and its sensors & data.
 
@@ -2056,6 +2233,303 @@ class FlexMeasuresClient:
             _parse_sensor_json_fields(updated_sensor)
 
         return updated_sensor
+
+    async def get_sensor_attribute_namespace(
+        self, sensor_id: int, namespace: str
+    ) -> AttributeNamespace:
+        """Read the attributes a sensor keeps under one namespace, such as ``s2``, with their ``ETag``.
+
+        See :meth:`get_asset_attribute_namespace`.
+
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes.
+        :returns:         the namespace's dictionary (empty if the sensor has none),
+                          and its ``ETag`` (``None`` from a server that sends none).
+        :raises ContentTypeError: when the namespace holds something other than a dictionary.
+        """
+        return await self._read_namespace("sensor", sensor_id, namespace)
+
+    async def update_sensor_attribute_namespace(
+        self,
+        sensor_id: int,
+        namespace: str,
+        values: dict,
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace what a sensor keeps under one attribute namespace, unless another client changed it since it was read.
+
+        The write is conditional on ``etag`` and is not tried again after a 412,
+        as described for :meth:`update_asset_attribute_namespace`
+        (also: on a server older than FlexMeasures 1.3, the read-modify-write is not protected).
+
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes, such as ``s2``.
+        :param values:    the namespace's new dictionary, which replaces the old one as a whole.
+        :param etag:      the ``ETag`` read with the values this change is based on, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it,
+                          and its new ``ETag``, for a next update.
+        :raises StaleETagError: when the server refused the write with 412, as the namespace changed since ``etag`` was read.
+        """
+        return await self._update_namespace(
+            "sensor", sensor_id, namespace, values, etag
+        )
+
+    async def modify_sensor_attribute_namespace(
+        self,
+        sensor_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Change what a sensor keeps under one attribute namespace with ``fn``, keeping what other clients change meanwhile.
+
+        See :meth:`modify_asset_attribute_namespace`.
+
+        :param sensor_id: ID of the sensor.
+        :param namespace: key in the sensor's attributes, such as ``s2``.
+        :param fn:        takes a copy of the namespace's dictionary (empty if the sensor has none) and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        return await self._modify_namespace(
+            "sensor", sensor_id, namespace, fn, max_tries
+        )
+
+    async def _read_namespace(
+        self, entity: str, entity_id: int, namespace: str
+    ) -> AttributeNamespace:
+        """Read one attribute namespace of an asset or sensor, with the ``ETag`` to send back when writing it, if any.
+
+        From FlexMeasures 1.3 on, only the namespace is read (``?namespace=``), and the ``ETag`` is of the namespace alone;
+        from an older server, the whole asset or sensor is read, and its ``ETag`` (if it sends one) is of the whole.
+        A server that has ``?namespace=`` sends an ``ETag`` with every namespace it serves.
+        One that reports 1.3 or newer but answers without an ``ETag`` has ignored the parameter and served the whole asset or sensor,
+        so this client then reads and writes the whole attributes, as with an older server.
+
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :param namespace: key in its attributes.
+        :returns:         a copy of the namespace's dictionary (empty if there is none), and the ``ETag`` (``None`` from a server that sends none).
+        :raises ContentTypeError: when the namespace holds something other than a dictionary.
+        """
+        owner = f"{entity} {entity_id}"
+        if self._namespace_param is not False and await self.server_version_at_least(
+            ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
+        ):
+            body, status, headers = await self.request_with_headers(
+                uri=f"{entity}s/{entity_id}",
+                method="GET",
+                params={"namespace": namespace},
+            )
+            check_for_status(status, 200)
+            etag = headers.get("ETag")
+            if etag is not None:
+                self._namespace_param = True
+                return AttributeNamespace(
+                    _namespace_values({namespace: body}, namespace, owner), etag
+                )
+            self._namespace_param = False
+            self.logger.warning(
+                f"The server reports version {self.server_version}, but answered ?namespace={namespace} for {owner} without an ETag, "
+                "so it does not serve attribute namespaces on their own: reading and writing the whole attributes instead."
+            )
+        attributes, etag = await self._read_attributes(entity, entity_id)
+        return AttributeNamespace(_namespace_values(attributes, namespace, owner), etag)
+
+    async def _update_namespace(
+        self,
+        entity: str,
+        entity_id: int,
+        namespace: str,
+        values: dict,
+        etag: str | None,
+    ) -> AttributeNamespace:
+        """Replace one attribute namespace of an asset or sensor, with ``If-Match`` and the caller's ``ETag``, and without trying again.
+
+        From FlexMeasures 1.3 on, the namespace is written on its own (``?namespace=``).
+        An older server gets the whole attributes, read again just before writing, with only this namespace replaced;
+        that read-modify-write is not protected unless the caller has an ``ETag`` from that server.
+
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :param namespace: key in its attributes.
+        :param values:    the namespace's new dictionary.
+        :param etag:      the caller's ``ETag``, or ``None`` to write unconditionally.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises StaleETagError: when the server refused the write with 412.
+        """
+        _check_namespace_values(namespace, values)
+        owner = f"{entity} {entity_id}"
+        namespace_endpoint = await self.server_version_at_least(
+            ATTRIBUTE_NAMESPACE_MIN_SERVER_VERSION
+        )
+        if namespace_endpoint and self._namespace_param is None and etag is None:
+            # Only a server with ?namespace= sends an ETag (both came with FlexMeasures #3053).
+            # Without one, find out whether the server takes ?namespace=, before sending it the namespace's values as if they were fields.
+            await self._read_namespace(entity, entity_id, namespace)
+        namespace_endpoint = namespace_endpoint and self._namespace_param is not False
+        if namespace_endpoint:
+            json_payload, params = values, {"namespace": namespace}
+        else:
+            # The whole attributes are written, so read them again, to keep the other keys as they are now.
+            attributes, _ = await self._read_attributes(entity, entity_id)
+            attributes[namespace] = values
+            json_payload, params = {"attributes": json.dumps(attributes)}, None
+        body, status, headers = await self.request_with_headers(
+            uri=f"{entity}s/{entity_id}",
+            json_payload=json_payload,
+            method="PATCH",
+            params=params,
+            extra_headers=_if_match(etag),
+            pass_through_statuses=frozenset({412}),
+        )
+        if status == 412:
+            raise StaleETagError(
+                f"The {namespace!r} attributes of {owner} changed since they were read, so the server refused to overwrite them (HTTP 412 Precondition Failed). "
+                "Read them again and redo the change."
+            )
+        check_for_status(status, 200)
+        if namespace_endpoint:
+            return AttributeNamespace(
+                _namespace_values({namespace: body}, namespace, owner),
+                headers.get("ETag"),
+            )
+        if not isinstance(body, dict):
+            raise ContentTypeError(f"Expected a dict for {owner}, but got {type(body)}")
+        _parse_json_field(body, "attributes")
+        return AttributeNamespace(
+            _namespace_values(body.get("attributes") or {}, namespace, owner),
+            headers.get("ETag"),
+        )
+
+    async def _modify_namespace(
+        self,
+        entity: str,
+        entity_id: int,
+        namespace: str,
+        fn: Callable[[dict], dict],
+        max_tries: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+    ) -> AttributeNamespace:
+        """Read one attribute namespace with its ``ETag``, apply ``fn`` and write the result with that ``ETag``, again after each 412.
+
+        :param entity:    ``asset`` or ``sensor``.
+        :param entity_id: its ID.
+        :param namespace: key in its attributes.
+        :param fn:        takes the namespace's dictionary and returns the new one.
+        :param max_tries: how often to read, apply ``fn`` and write before giving up.
+        :returns:         the namespace's new dictionary, as the server stored it, and its new ``ETag``.
+        :raises ConcurrentUpdateError: when each of the ``max_tries`` writes was refused with 412.
+        """
+        if max_tries < 1:
+            raise ValueError("max_tries must be at least 1.")
+        stale: StaleETagError | None = None
+        for attempt in range(1, max_tries + 1):
+            current = await self._read_namespace(entity, entity_id, namespace)
+            try:
+                return await self._update_namespace(
+                    entity, entity_id, namespace, fn(current.values), current.etag
+                )
+            except StaleETagError as exception:
+                stale = exception
+                self.logger.debug(
+                    f"The {namespace!r} attributes of {entity} {entity_id} changed since they were read (try {attempt} of {max_tries}); reading them again."
+                )
+        raise ConcurrentUpdateError(
+            f"Could not update the {namespace!r} attributes of {entity} {entity_id}: "
+            f"they changed between reading and writing in each of {max_tries} tries (HTTP 412 Precondition Failed)."
+        ) from stale
+
+    async def _read_attributes(
+        self, entity: str, entity_id: int, unreadable_as_empty: bool = False
+    ) -> tuple[dict, str | None]:
+        """Read the attributes of an asset or sensor, with the ``ETag`` the server tagged them with, if any.
+
+        :param entity:              ``asset`` or ``sensor``.
+        :param entity_id:           its ID.
+        :param unreadable_as_empty: whether attributes that are not valid JSON count as empty, instead of raising a ContentTypeError.
+        :returns:                   its attributes, and the ``ETag`` (``None`` from a server that sends none).
+        """
+        body, status, headers = await self.request_with_headers(
+            uri=f"{entity}s/{entity_id}", method="GET"
+        )
+        check_for_status(status, 200)
+        if not isinstance(body, dict):
+            raise ContentTypeError(
+                f"Expected a dict for {entity} {entity_id}, but got {type(body)}"
+            )
+        attributes = body.get("attributes") or {}
+        if isinstance(attributes, str):
+            try:
+                attributes = json.loads(attributes)
+            except json.JSONDecodeError as exception:
+                if unreadable_as_empty:
+                    return {}, headers.get("ETag")
+                # Writing back without the attributes that could not be read would lose them.
+                raise ContentTypeError(
+                    f"The attributes of {entity} {entity_id} are not valid JSON: {exception}"
+                ) from exception
+        if not isinstance(attributes, dict):
+            raise ContentTypeError(
+                f"Expected the attributes of {entity} {entity_id} to be a dict, but got {type(attributes)}"
+            )
+        return attributes, headers.get("ETag")
+
+    async def _write_attribute(
+        self,
+        entity: str,
+        entity_id: int,
+        key: str,
+        value: Any,
+        max_attempts: int = ATTRIBUTE_UPDATE_MAX_ATTEMPTS,
+        unreadable_as_empty: bool = False,
+    ) -> dict:
+        """Set one key in the attributes of an asset or sensor, re-reading them first and keeping the other keys.
+
+        With an ``ETag`` from the read, the write is conditional (``If-Match``), and retried after a 412.
+
+        :param entity:                 ``asset`` or ``sensor``.
+        :param entity_id:              its ID.
+        :param key:                    the attribute to set.
+        :param value:                  its new value.
+        :param max_attempts:           how often to read and write before giving up.
+        :param unreadable_as_empty:    whether attributes that are not valid JSON count as empty (and are overwritten), instead of raising a ContentTypeError.
+        :returns:                      the updated asset or sensor, with its JSON fields parsed.
+        :raises ConcurrentUpdateError: when every attempt was refused with 412.
+        """
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1.")
+        for attempt in range(1, max_attempts + 1):
+            attributes, etag = await self._read_attributes(
+                entity, entity_id, unreadable_as_empty
+            )
+            attributes[key] = value
+            body, status, _ = await self.request_with_headers(
+                uri=f"{entity}s/{entity_id}",
+                json_payload={"attributes": json.dumps(attributes)},
+                method="PATCH",
+                extra_headers=_if_match(etag),
+                pass_through_statuses=frozenset({412}),
+            )
+            if status == 412:
+                self.logger.debug(
+                    f"The attributes of {entity} {entity_id} changed since they were read (attempt {attempt} of {max_attempts}); reading them again."
+                )
+                continue
+            check_for_status(status, 200)
+            if not isinstance(body, dict):
+                raise ContentTypeError(
+                    f"Expected a dict for {entity} {entity_id}, but got {type(body)}"
+                )
+            if entity == "asset":
+                _parse_asset_json_fields(body)
+            else:
+                _parse_sensor_json_fields(body)
+            return body
+        raise ConcurrentUpdateError(
+            f"Could not update the {key!r} attribute of {entity} {entity_id}: "
+            f"its attributes changed between reading and writing in each of {max_attempts} attempts (HTTP 412 Precondition Failed)."
+        )
 
     async def delete_sensor(self, sensor_id: int, confirm_first: bool = True):
         """Deletes a sensor and its data.
@@ -2212,21 +2686,15 @@ class FlexMeasuresClient:
                 )
             # The scheduler can currently not be set in the trigger message itself
             # message["scheduler"] = scheduler
-            # Instead, we patch the custom-scheduler attribute of the asset
-            asset = await self.get_asset(asset_id=asset_id, parse_json_fields=True)
-            asset_attributes = asset.get("attributes", "{}")
-            # Defensive: ensure attributes is a dict even if _parse_json_field failed silently
-            if isinstance(asset_attributes, str):
-                try:
-                    asset_attributes = json.loads(asset_attributes)
-                except json.JSONDecodeError:
-                    # If parsing fails, start with empty dict
-                    asset_attributes = {}
-            asset_attributes["custom-scheduler"] = scheduler
-            await self.update_asset(
-                asset_id=asset_id,
-                updates=dict(attributes=asset_attributes),
-                parse_json_fields=True,
+            # Instead, we patch the custom-scheduler attribute of the asset,
+            # leaving its other attributes as they are, also when another client changes them meanwhile.
+            # Attributes that are not valid JSON are overwritten rather than refused, as they always were here.
+            await self._write_attribute(
+                "asset",
+                asset_id,
+                "custom-scheduler",
+                scheduler,
+                unreadable_as_empty=True,
             )
 
         if force_new_job_creation_requested:

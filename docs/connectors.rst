@@ -34,3 +34,61 @@ when the app has an ``app_context``, the daemon runs within it, and its ``instan
             await self.stop_async.wait()
 
     MatterDaemon(app, overrides={"server_url": server_url}).run()
+
+
+Keeping a connector's attributes under a namespace
+--------------------------------------------------
+
+A connector often keeps details about its devices in the attributes of their assets and sensors.
+Keep them under one key of your own, a namespace, such as ``s2`` for the S2 connector,
+so that they do not mix with what other connectors and users keep there.
+A FlexMeasures host can list such namespaces in a server setting.
+
+Asset and sensor PATCH replace the attributes as a whole,
+so a connector that reads the attributes, changes its own part and writes them back can undo a change another client made in between.
+The client's namespace helpers protect that read-modify-write with the namespace's ``ETag``, which goes from your read to your write:
+
+.. code-block:: python
+
+    def set_resource_id(details: dict) -> dict:
+        return {**details, "resource-id": resource_id}
+
+    await client.modify_asset_attribute_namespace(asset_id, "s2", set_resource_id)
+
+``modify_asset_attribute_namespace`` reads the namespace with its ``ETag``, applies your function to it (to ``{}`` if there is nothing there yet),
+and writes the result with that ``ETag`` in an ``If-Match`` header,
+so that the server refuses the write with 412 (Precondition Failed) if another client changed the namespace after it was read.
+It then reads the namespace again and applies your function to what it holds now, so both changes are kept,
+up to three times in all (``max_tries``), and raises a ``flexmeasures_client.exceptions.ConcurrentUpdateError`` after that.
+So your function may be called more than once, and should derive the new values from the ones it gets only.
+
+To read and write in steps of your own, carry the ``ETag`` along yourself:
+
+.. code-block:: python
+
+    details, etag = await client.get_asset_attribute_namespace(asset_id, "s2")
+    details["resource-id"] = resource_id
+    details, etag = await client.update_asset_attribute_namespace(asset_id, "s2", details, etag)
+
+``update_asset_attribute_namespace`` sends your ``ETag`` in ``If-Match``, and does not try again:
+if another client changed the namespace since your read, it raises a ``flexmeasures_client.exceptions.StaleETagError`` (a ``ConcurrentUpdateError``) and writes nothing,
+as only you know whether your change still holds; read again and redo it.
+It returns the namespace as stored, with its new ``ETag``, for a next update.
+With ``etag=None``, the write is unconditional.
+
+``get_sensor_attribute_namespace``, ``update_sensor_attribute_namespace`` and ``modify_sensor_attribute_namespace`` do the same for a sensor.
+
+From FlexMeasures 1.3 on, the helpers read and write the namespace alone, with the ``namespace`` parameter of the asset and sensor endpoints (``?namespace=s2``),
+so the server keeps every other attribute and field as they are,
+and the ``ETag`` is of the namespace alone, so a change to another namespace does not count.
+Such a server sends an ``ETag`` with every namespace it serves; a server that reports 1.3 or newer but answers ``?namespace=`` without one
+has ignored the parameter, and the helpers then read and write the whole attributes, as with an older server.
+
+An older server gets the whole attributes: an update reads the asset or sensor again just before writing, and replaces only its own namespace in them, keeping every other key as just read.
+Such a server sends no ``ETag``, so there the read-modify-write is **not** protected:
+a change another client makes to the namespace between your read and your write is lost.
+A proxy in front of the server that compresses its responses, such as nginx with gzip, marks the ``ETag`` weak (``W/"..."``);
+the update sends it back as the strong ``ETag`` the server made, which every server matches (from FlexMeasures 1.3 on, the weak form matches too).
+
+To send other headers, or to read the response headers of your own requests, use ``client.request(..., extra_headers={...})`` and ``client.request_with_headers(...)``,
+which also returns the response headers.
