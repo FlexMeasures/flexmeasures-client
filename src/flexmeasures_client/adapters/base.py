@@ -264,7 +264,9 @@ class Adapter(Protocol):
     and keeps each device within the limits the host asks for in :meth:`apply`.
     It never talks to FlexMeasures directly.
 
-    :cvar name:       Name of the adapter, as registered under the ``flexmeasures_client.adapters`` entry-point group.
+    :cvar name:       Name of the adapter, as registered under the ``flexmeasures_client.adapters`` entry-point group:
+                      the protocol it speaks, in lowercase, such as ``ocpp``.
+                      The host keeps each device's details under it, in the attributes of the device's asset.
     :ivar safe_limit: The lowest and highest power a device may run at when no fresh plan is there, such as ``("0 W", "1.4 kW")``,
                       unless the device's :attr:`DeviceInfo.safe_limit` says otherwise.
     """
