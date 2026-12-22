@@ -286,3 +286,18 @@ async def test_a_device_forecasting_eagerly_passes_the_conformance_test_in_a_hos
             )
         finally:
             await run.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["OCPP", "my devices", "s2.cem", "2way"])
+async def test_the_conformance_tests_notice_an_adapter_not_named_after_its_protocol_in_lowercase(
+    name,
+):
+    """The host keeps each device's details under the adapter's name, which FlexMeasures lists as a namespace by default for known protocols."""
+
+    class Misnamed(DummyAdapter):
+        pass
+
+    Misnamed.name = name
+    with pytest.raises(AssertionError, match="in lowercase"):
+        await AdapterConformance().test_adapter_has_a_name_and_a_safe_limit(Misnamed)

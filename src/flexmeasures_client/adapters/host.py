@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AdapterHost",
-    "ADAPTER_ATTRIBUTE",
     "DEVICE_KEY_ATTRIBUTE",
     "DEFAULT_ASSET_TYPES",
     "SENSOR_ROLES",
@@ -45,10 +44,13 @@ __all__ = [
 
 _LOGGER = getLogger(__name__)
 
-ADAPTER_ATTRIBUTE = "adapter"
-"""The asset attribute holding the name of the adapter a device's asset belongs to."""
-DEVICE_KEY_ATTRIBUTE = "adapter-device-key"
-"""The asset attribute holding the device's key within its adapter."""
+DEVICE_KEY_ATTRIBUTE = "device-key"
+"""The attribute holding the device's key within its adapter, in the namespace of the adapter's attributes.
+
+A device's asset keeps all the attributes its adapter and the host set under one attribute named after the adapter,
+such as ``{"s2": {"device-key": "…", "kind": "battery", "node-id": "…"}}``,
+apart from the attributes FlexMeasures, users and other plugins set.
+"""
 
 DEFAULT_ASSET_TYPES: Mapping[str, str] = MappingProxyType(
     {
@@ -133,6 +135,12 @@ def _same_forecast(
 def _attributes(asset: Mapping) -> dict:
     attributes = asset.get("attributes")
     return dict(attributes) if isinstance(attributes, Mapping) else {}
+
+
+def _namespace(asset: Mapping, adapter_name: str) -> dict:
+    """Return the attributes kept under the adapter's name in an asset's attributes."""
+    namespace = _attributes(asset).get(adapter_name)
+    return dict(namespace) if isinstance(namespace, Mapping) else {}
 
 
 class AdapterHost:
@@ -335,9 +343,9 @@ class AdapterHost:
     async def register_device(self, info: DeviceInfo) -> DeviceHandle:
         """Find or create the device's asset and sensors in FlexMeasures, and return its handle.
 
-        The asset is found by the adapter's name and the device's key in its attributes, so registering again finds the same asset.
+        The asset is found by the device's key in the attributes kept under the adapter's name, so registering again finds the same asset.
         Its name is set when it is created only, so a name an operator gives it later stays.
-        Its attributes are updated with the device's details, keeping attributes set by others,
+        Its attributes under the adapter's name are updated with the device's details, keeping attributes set by others,
         and its flex-model with the device's consumption and production capacity.
         """
         adapter = self._require_adapter()
@@ -368,14 +376,14 @@ class AdapterHost:
         self._history.pop(key, None)
         self.own_forecast_until.pop(key, None)
 
-    def _wanted_attributes(self, adapter_name: str, info: DeviceInfo) -> dict:
+    def _wanted_attributes(self, info: DeviceInfo) -> dict:
+        """Return the attributes for the namespace of the device's adapter."""
         return {
-            **dict(info.attributes),
-            ADAPTER_ATTRIBUTE: adapter_name,
             DEVICE_KEY_ATTRIBUTE: info.key,
-            "device-kind": info.kind,
-            "device-control": info.control,
-            "device-capacity": list(info.capacity),
+            "kind": info.kind,
+            "control": info.control,
+            "capacity": list(info.capacity),
+            **dict(info.attributes),
         }
 
     def _wanted_flex_model(self, info: DeviceInfo) -> dict:
@@ -391,12 +399,11 @@ class AdapterHost:
             (
                 asset
                 for asset in assets
-                if _attributes(asset).get(ADAPTER_ATTRIBUTE) == adapter_name
-                and _attributes(asset).get(DEVICE_KEY_ATTRIBUTE) == info.key
+                if _namespace(asset, adapter_name).get(DEVICE_KEY_ATTRIBUTE) == info.key
             ),
             key=lambda asset: asset["id"],
         )
-        attributes = self._wanted_attributes(adapter_name, info)
+        attributes = {adapter_name: self._wanted_attributes(info)}
         flex_model = self._wanted_flex_model(info)
         if not mine:
             name = info.name
@@ -422,10 +429,15 @@ class AdapterHost:
                 f"Assets {[asset['id'] for asset in mine]} all belong to device {info.key!r} of adapter {adapter_name!r}; using the first."
             )
         asset = mine[0]
-        updates: dict[str, Any] = {}
-        merged_attributes = {**_attributes(asset), **attributes}
-        if merged_attributes != _attributes(asset):
-            updates["attributes"] = merged_attributes
+        wanted = attributes[adapter_name]
+        if {**_namespace(asset, adapter_name), **wanted} != _namespace(
+            asset, adapter_name
+        ):
+            # Write the adapter's namespace only, keeping what others set inside it and next to it,
+            # also when another client changes it in between (FlexMeasures refuses a stale write with 412, after which this reads and merges again).
+            await self.client.modify_asset_attribute_namespace(
+                asset["id"], adapter_name, lambda namespace: {**namespace, **wanted}
+            )
         existing_flex_model = asset.get("flex_model")
         existing_flex_model = (
             dict(existing_flex_model)
@@ -434,10 +446,10 @@ class AdapterHost:
         )
         merged_flex_model = {**existing_flex_model, **flex_model}
         if merged_flex_model != existing_flex_model:
-            updates["flex_model"] = merged_flex_model
-        if updates:
             await self.client.update_asset(
-                asset["id"], updates=updates, parse_json_fields=True
+                asset["id"],
+                updates={"flex_model": merged_flex_model},
+                parse_json_fields=True,
             )
         return asset["id"]
 

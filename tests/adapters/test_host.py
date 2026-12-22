@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,8 @@ class StubClient:
         self.posts: list[dict] = []
         self.calls: list[str] = []
         self._next_id = 100
+        #: Called right after the assets are listed, as another client changing them meanwhile.
+        self.after_listing = None
 
     def _id(self) -> int:
         self._next_id += 1
@@ -35,7 +38,10 @@ class StubClient:
 
     async def get_assets(self, parse_json_fields=None):
         self.calls.append("get_assets")
-        return [dict(asset) for asset in self.assets.values()]
+        listing = copy.deepcopy(list(self.assets.values()))
+        if self.after_listing is not None:
+            self.after_listing()
+        return listing
 
     async def get_account(self):
         return {"id": 1, "name": "Test organisation"}
@@ -77,6 +83,13 @@ class StubClient:
         self.calls.append("update_asset")
         self.assets[asset_id].update(updates)
         return self.assets[asset_id]
+
+    async def modify_asset_attribute_namespace(self, asset_id, namespace, fn):
+        """Like the client, apply ``fn`` to what the namespace holds now, and write it alone."""
+        self.calls.append("modify_asset_attribute_namespace")
+        attributes = self.assets[asset_id]["attributes"]
+        attributes[namespace] = fn(copy.deepcopy(attributes.get(namespace) or {}))
+        return attributes[namespace], None
 
     async def get_sensors(self, asset_id=None, parse_json_fields=None):
         return [s for s in self.sensors.values() if s["generic_asset_id"] == asset_id]
@@ -151,8 +164,15 @@ async def test_register_creates_asset_and_sensors(client, host):
     assert asset["name"] == "Charger"
     assert asset["parent_asset_id"] == 7
     assert asset["generic_asset_type_id"] == 2
-    assert asset["attributes"]["adapter"] == "recording"
-    assert asset["attributes"]["adapter-device-key"] == "ev-1"
+    # All the attributes the host sets are kept under the adapter's name.
+    assert asset["attributes"] == {
+        "recording": {
+            "device-key": "ev-1",
+            "kind": "ev-charger",
+            "control": "limits",
+            "capacity": ["0 W", "11 kW"],
+        }
+    }
     assert asset["flex_model"] == {
         "consumption-capacity": "11 kW",
         "production-capacity": "0 kW",
@@ -190,15 +210,37 @@ async def test_register_keeps_operator_attributes_and_refreshes_details(client, 
     await host.start(RecordingAdapter())
     asset = client.assets[host.devices["ev-1"].asset_id]
     asset["attributes"]["note"] = "set by an operator"
+    asset["attributes"]["recording"]["note"] = "set inside the namespace"
     asset["name"] = "Renamed by an operator"
     changed = DeviceInfo(
         key="ev-1", name="Charger", kind="ev-charger", capacity=("0 W", "7.4 kW")
     )
     await host.register_device(changed)
     assert asset["attributes"]["note"] == "set by an operator"
-    assert asset["attributes"]["device-capacity"] == ["0 W", "7.4 kW"]
+    assert asset["attributes"]["recording"]["note"] == "set inside the namespace"
+    assert asset["attributes"]["recording"]["capacity"] == ["0 W", "7.4 kW"]
     assert asset["flex_model"]["consumption-capacity"] == "7.4 kW"
     assert asset["name"] == "Renamed by an operator"
+
+
+@pytest.mark.asyncio
+async def test_register_keeps_what_another_client_sets_meanwhile(client, host):
+    await host.start(RecordingAdapter())
+    asset = client.assets[host.devices["ev-1"].asset_id]
+
+    def another_client_writes():
+        asset["attributes"]["note"] = "set by another client"
+        asset["attributes"]["recording"]["note"] = "set inside the namespace"
+
+    # Another client changes the asset's attributes after the host has listed the assets, and before it writes.
+    client.after_listing = another_client_writes
+    changed = DeviceInfo(
+        key="ev-1", name="Charger", kind="ev-charger", capacity=("0 W", "7.4 kW")
+    )
+    await host.register_device(changed)
+    assert asset["attributes"]["note"] == "set by another client"
+    assert asset["attributes"]["recording"]["note"] == "set inside the namespace"
+    assert asset["attributes"]["recording"]["capacity"] == ["0 W", "7.4 kW"]
 
 
 @pytest.mark.asyncio

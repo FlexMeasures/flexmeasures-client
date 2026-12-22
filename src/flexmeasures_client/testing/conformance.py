@@ -20,6 +20,7 @@ They need ``pytest-asyncio``.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -32,7 +33,10 @@ from flexmeasures_client.adapters.host import SENSOR_ROLES, AdapterHost
 from flexmeasures_client.testing.fake_server import FakeFlexMeasures
 from flexmeasures_client.units import as_quantity
 
-__all__ = ["AdapterConformance", "eventually"]
+__all__ = ["ADAPTER_NAME_PATTERN", "AdapterConformance", "eventually"]
+
+ADAPTER_NAME_PATTERN = r"[a-z][a-z0-9_-]*"
+"""The form of an adapter's name: the protocol it speaks, in lowercase, such as ``ocpp``."""
 
 
 async def eventually(
@@ -175,6 +179,10 @@ class AdapterConformance:
             adapter, Adapter
         ), "The adapter lacks start, apply, stop, name or safe_limit."
         assert isinstance(adapter.name, str) and adapter.name.strip()
+        assert re.fullmatch(ADAPTER_NAME_PATTERN, adapter.name), (
+            f"The adapter's name {adapter.name!r} should be the name of the protocol it speaks, in lowercase, such as 'ocpp': "
+            "the host keeps each device's details under it, and FlexMeasures lists the protocols' names as attribute namespaces by default."
+        )
         check_safe_limit(adapter.safe_limit, "safe_limit")
 
     @pytest.mark.asyncio
@@ -185,7 +193,9 @@ class AdapterConformance:
         for key, handle in run.host.devices.items():
             assert handle.asset_id in run.fm.assets
             assert (
-                run.fm.assets[handle.asset_id]["attributes"]["adapter-device-key"]
+                run.fm.assets[handle.asset_id]["attributes"][run.adapter.name][
+                    "device-key"
+                ]
                 == key
             )
             assert set(run.fm.sensors_of(handle.asset_id)) >= set(SENSOR_ROLES)

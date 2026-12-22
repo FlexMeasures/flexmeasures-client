@@ -20,7 +20,7 @@ An adapter is a class with a ``name``, a ``safe_limit`` and three coroutines:
 
 
     class MyDevicesAdapter:
-        name = "mydevices"
+        name = "mydevices"  # the protocol it speaks, in lowercase, such as "ocpp"
         safe_limit = ("0 W", "1.4 kW")  # the lowest and highest power while no fresh plan is there
 
         async def start(self, host: AdapterHost) -> None:
@@ -59,9 +59,18 @@ Datetimes are timezone-aware.
 A ``Limit`` asks a device to keep its power within ``[lower, upper]`` from ``start`` until ``end``,
 and says why: ``"plan"``, ``"react"``, ``"hold"``, ``"group-limit"``, ``"grid-limit"``, ``"ramp"`` or ``"failsafe"``.
 
-Registering a device creates an asset for it, found again by the adapter's name and the device's key,
+Registering a device creates an asset for it, found again by the device's key,
 with three sensors: ``power`` (where FlexMeasures writes the device's schedule), ``measured power`` and ``power forecast``.
 Registering again, also after a restart, finds the same asset and sensors.
+The host keeps the device's details in the asset's attributes under one attribute named after the adapter,
+apart from the attributes FlexMeasures, users and other plugins set, which it leaves as they are:
+its key (``device-key``), ``kind``, ``control`` and ``capacity``, and the ``attributes`` of its ``DeviceInfo``, such as ``{"s2": {"device-key": "…", "kind": "battery-inverter", "node-id": "…"}}``.
+When registering again, it writes that attribute only (with ``modify_asset_attribute_namespace``),
+so what other clients change meanwhile, inside it or next to it, is kept.
+FlexMeasures shows such a namespace as a table of its own on the asset's page if its ``FLEXMEASURES_ATTRIBUTE_NAMESPACES`` setting lists it.
+It lists ``s2``, ``ocpp``, ``matter``, ``eebus`` and ``modbus`` by default (FlexMeasures 1.3),
+so name an adapter after the protocol it speaks, in lowercase; the conformance tests check that form.
+An adapter for another protocol needs its name added to that setting by the host.
 
 
 Registering the adapter
