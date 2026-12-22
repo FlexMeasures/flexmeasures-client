@@ -243,11 +243,12 @@ class FakeFlexMeasures:
         return [post for post in self.posts if post.sensor_id == sensor_id]
 
     def assets_of(self, adapter: str) -> list[dict]:
-        """Return the assets registered for an adapter's devices."""
+        """Return the assets registered for an adapter's devices: those with a device key under the adapter's name."""
         return [
             asset
             for asset in self.assets.values()
-            if asset["attributes"].get("adapter") == adapter
+            if isinstance(namespace := asset["attributes"].get(adapter), dict)
+            and "device-key" in namespace
         ]
 
     def sensors_of(self, asset_id: int) -> dict[str, dict]:

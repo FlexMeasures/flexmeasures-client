@@ -27,7 +27,6 @@ from flexmeasures_client.adapters.discovery import (
     load,
 )
 from flexmeasures_client.adapters.host import (
-    ADAPTER_ATTRIBUTE,
     DEFAULT_ASSET_TYPES,
     DEVICE_KEY_ATTRIBUTE,
     SENSOR_ROLES,
@@ -52,7 +51,6 @@ __all__ = [
     "LIMIT_REASONS",
     "Quantity",
     "ENTRY_POINT_GROUP",
-    "ADAPTER_ATTRIBUTE",
     "DEVICE_KEY_ATTRIBUTE",
     "DEFAULT_ASSET_TYPES",
     "SENSOR_ROLES",

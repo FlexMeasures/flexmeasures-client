@@ -185,7 +185,9 @@ class AdapterConformance:
         for key, handle in run.host.devices.items():
             assert handle.asset_id in run.fm.assets
             assert (
-                run.fm.assets[handle.asset_id]["attributes"]["adapter-device-key"]
+                run.fm.assets[handle.asset_id]["attributes"][run.adapter.name][
+                    "device-key"
+                ]
                 == key
             )
             assert set(run.fm.sensors_of(handle.asset_id)) >= set(SENSOR_ROLES)
