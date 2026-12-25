@@ -324,7 +324,7 @@ class ConnectorLink:
 
         :param refresh:          Whether to ask for a fresh token anyway, such as after the API refused the last one.
         :returns:                The token.
-        :raises LinkUnavailable: When the connector is not paired (yet), or FlexMeasures hands out no token.
+        :raises LinkUnavailable: When the connector is not paired (yet), or FlexMeasures cannot be reached or hands out no token.
         """
         async with self._token_lock:
             fresh = (
@@ -338,10 +338,16 @@ class ConnectorLink:
                 raise LinkUnavailable(
                     "The connector is not paired with FlexMeasures (yet), so there is no API token."
                 )
-            async with open_session(self._ssl_context) as session:
-                answer, _ = await self._try_token(
-                    session, "/session/api-token", access_token
-                )
+            try:
+                async with open_session(self._ssl_context) as session:
+                    answer, _ = await self._try_token(
+                        session, "/session/api-token", access_token
+                    )
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                raise LinkUnavailable(
+                    f"FlexMeasures at {self.origin} cannot be reached, so there is no new API token "
+                    f"({type(exc).__name__}: {exc})."
+                ) from exc
             if answer is None:
                 raise LinkUnavailable(
                     "FlexMeasures does not accept the connector's token anymore, so there is no API token."

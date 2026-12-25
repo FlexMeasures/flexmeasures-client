@@ -79,6 +79,7 @@ An answer can have up to 1 MiB of JSON; a larger one becomes a 500.
 What it answers to ``GET /health`` is also pushed to FlexMeasures every minute (``status_interval``).
 A connector which already has admin routes in an ASGI app, such as a FastAPI app, passes ``asgi_dispatcher(app, prefix="/admin")`` instead.
 FlexMeasures can then call everything under that prefix, as if from the loopback address, and nothing else in the app.
+The dispatcher does not run the app's startup (its lifespan), so if no web server runs the app, do yourself what its routes need.
 
 ``link.run`` pairs if needed, and reconnects by itself when the connection is lost.
 It ends when the ``stop`` event is set, and raises a ``LinkStopped`` when only a person can help:
@@ -90,7 +91,7 @@ It ends when the ``stop`` event is set, and raises a ``LinkStopped`` when only a
 
 While FlexMeasures is out of reach, or the organisation's plan has no room for the connector's user, the link logs why, and tries again.
 
-When it did stop, have a FlexMeasures admin hand out a new installation code, configure it, and start the connector again.
+When it did stop, have a FlexMeasures admin hand out a new installation code (for a revoked connector, by adding it again), configure it, and start the connector again.
 A daemon which should go on serving its devices without FlexMeasures catches ``LinkStopped``.
 
 To call the FlexMeasures API as the connector's own user, ask the link for a token before each round of calls, as it renews the token before that expires:
@@ -100,6 +101,8 @@ To call the FlexMeasures API as the connector's own user, ask the link for a tok
     client = FlexMeasuresClient(host="flexmeasures.example.com", ssl=True, access_token=await link.api_token())
     ...
     client.access_token = await link.api_token()
+
+While FlexMeasures is out of reach, ``api_token`` raises a ``LinkUnavailable``. Catch it, and try again in the next round.
 
 How the link is kept safe:
 

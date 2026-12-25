@@ -277,6 +277,7 @@ def test_origin_is_written_in_one_way(url, origin):
         "https://",
         "https://fm.example.com:99999",
         "https://user:s3cret@fm.example.com",
+        None,
     ],
 )
 def test_unsafe_and_malformed_addresses_are_refused(url, store):
@@ -641,6 +642,15 @@ async def test_the_api_token_needs_pairing_and_not_the_channel(fm, store):
     assert await make_link(fm, store).api_token() == fm.api_tokens[-1]
     fm.access = None
     with pytest.raises(LinkUnavailable, match="not accept"):
+        await make_link(fm, store).api_token()
+
+
+@pytest.mark.asyncio
+async def test_no_api_token_while_the_server_is_out_of_reach(fm, store):
+    """A daemon which catches the link's own errors should not end on an outage."""
+    await run_one_session(fm, store)
+    await fm.stop()
+    with pytest.raises(LinkUnavailable, match="cannot be reached"):
         await make_link(fm, store).api_token()
 
 

@@ -39,7 +39,8 @@ def origin_of(url: str, allow_plain_http: bool = False) -> str:
         parsed = URL(url)
         host = parsed.raw_host
         port = parsed.port
-    except ValueError:
+    except (TypeError, ValueError):
+        # A TypeError is for None, such as for a setting which was not set.
         parsed, host, port = URL(), None, None
     if parsed.scheme not in ("http", "https") or not host:
         # Without the URL itself, which may hold a password.
