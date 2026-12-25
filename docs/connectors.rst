@@ -10,7 +10,7 @@ so the box it runs on needs this client but no FlexMeasures server.
 ``flexmeasures_client.connectors.daemon`` holds what every such daemon needs, whatever the protocol, using the standard library only:
 
 - ``load_daemon_settings`` reads the daemon's settings from a config mapping under the connector's prefix (``MATTER_PORT`` for the ``port`` setting of a daemon named ``matter``), with command line options taking precedence;
-- ``redacted_settings`` replaces every credential (a setting whose key contains ``password``, ``token``, ``secret`` or ``key``, among others) with ``***``, also in nested settings and in URLs; ``ConnectorDaemon`` logs its settings through it at start-up, so log yours through it too;
+- ``redacted_settings`` replaces every credential (a setting whose key contains ``password``, ``token``, ``secret``, ``key`` or ``code``, among others) with ``***``, also in nested settings and in URLs; ``ConnectorDaemon`` logs its settings through it at start-up, so log yours through it too;
 - ``ShutdownSignal`` is a stop event which SIGTERM and SIGINT set, so that the daemon's loop ends cleanly, with an asyncio counterpart;
 - ``Backoff``, ``retry_with_backoff`` and ``retry_with_backoff_async`` reconnect with exponentially growing delays, up to a cap and with jitter, until the daemon is told to stop;
 - ``HealthFile`` is a small JSON file which the daemon beats and which a health check reads, such as a Docker ``HEALTHCHECK`` or a ``status`` command;
