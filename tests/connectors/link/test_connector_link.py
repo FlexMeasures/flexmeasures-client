@@ -88,8 +88,7 @@ async def run_one_session(fm: FakeFlexMeasures, store: TokenStore) -> None:
     task = asyncio.create_task(make_link(fm, store).run())
     await fm.ask("GET", "/health")
     await cancel(task)
-    await fm.ws.close()
-    fm.channel_open.clear()
+    await eventually(lambda: not fm.channel_open.is_set())
     fm.requests.clear()
 
 
@@ -101,6 +100,8 @@ async def assert_connects(link: ConnectorLink, fm: FakeFlexMeasures) -> None:
         assert "pending_token" not in link.store.load()
     finally:
         await cancel(task)
+    # Else a next link's requests may go to this channel, while the server has not noticed yet that it closed.
+    await eventually(lambda: not fm.channel_open.is_set())
 
 
 # --- Pairing ---
@@ -541,14 +542,12 @@ async def test_reconnects_with_growing_delays_when_channels_do_not_last(fm, stor
     try:
         for _ in range(3):
             await fm.ask("GET", "/health")
-            fm.channel_open.clear()
             await fm.close_channel("replaced")
         await fm.ask("GET", "/health")
         assert backoff.attempts == 3
         # After a channel which lasted, the delays start over.
         backoff.cap = 0.01
         await asyncio.sleep(0.02)
-        fm.channel_open.clear()
         await fm.close_channel("replaced")
         await fm.ask("GET", "/health")
         assert backoff.attempts == 1

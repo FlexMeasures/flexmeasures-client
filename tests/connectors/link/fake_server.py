@@ -193,7 +193,9 @@ class FakeFlexMeasures:
                 )
             elif frame["type"] == "status":
                 self.statuses.append(frame["body"])
-        self.channel_open.clear()
+        # Unless a newer channel is open by now.
+        if self.ws is ws:
+            self.channel_open.clear()
         return ws
 
     async def ask(self, method: str, path: str, body=None, timeout: float = 5):
@@ -220,6 +222,7 @@ class FakeFlexMeasures:
 
     async def close_channel(self, reason: str) -> None:
         await self.send({"type": "close", "reason": reason})
+        self.channel_open.clear()
         await self.ws.close()
 
     async def revoke(self) -> None:
