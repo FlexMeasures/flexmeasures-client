@@ -285,7 +285,11 @@ class Backoff:
 
     def next_delay(self) -> float:
         """Return the delay before the next attempt, and count the attempt."""
-        delay = float(min(self.cap, self.base * self.factor**self.attempts))
+        try:
+            delay = float(min(self.cap, self.base * self.factor**self.attempts))
+        except OverflowError:
+            # After a thousand attempts or so, which a long outage takes.
+            delay = float(self.cap)
         self.attempts += 1
         if self.jitter:
             delay = delay * (1 + random.uniform(-self.jitter, self.jitter))

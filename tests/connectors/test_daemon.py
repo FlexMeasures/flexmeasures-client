@@ -76,6 +76,13 @@ def test_backoff_grows_to_the_cap_and_resets():
     assert backoff.next_delay() == 0.5
 
 
+def test_backoff_stays_at_the_cap_through_a_long_outage():
+    """Doubling a float a thousand times or so overflows, which used to end the daemon after about 17 hours of trying."""
+    backoff = Backoff(jitter=0)
+    delays = [backoff.next_delay() for _ in range(3000)]
+    assert set(delays[6:]) == {60}
+
+
 def test_backoff_jitter_stays_within_bounds():
     backoff = Backoff(base=10, cap=10, jitter=0.2)
     delays = [backoff.next_delay() for _ in range(50)]
