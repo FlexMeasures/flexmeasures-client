@@ -563,6 +563,8 @@ This happens when one phase is over its import limit and another is at or near i
 Check for it, as in the example, because :func:`~flexmeasures_client.reaction.cap_to_bounds` does not: it would follow ``high`` and leave the exporting phase to be overloaded further.
 Capping the device's present power to the bounds the other way around relieves one phase as far as the other has room,
 and keeps the device where it is when both are over their limits already.
+If that lands in a hole of the band, as with a charger below its minimum power, the device goes to an edge of the hole instead.
+That can take the other phase over its limit, but for a balanced device never by more than the worst overload there was.
 Devices on fewer phases, later in the walk, can then solve the rest.
 If a phase is still over its limit after the last device (check ``flows``), the devices cannot solve it: raise an alarm.
 The same check and answer apply after combining the bounds with those of :func:`~flexmeasures_client.reaction.group_bounds` (the highest ``low`` and the lowest ``high``).
@@ -573,6 +575,9 @@ The functions keep no state, and leave the following to the controller:
   Set the limits somewhat below the real ones, as a margin for what happens between two measurements.
 - **Minimum power.** Where a charger's minimum does not fit, :func:`~flexmeasures_client.reaction.cap_to_bounds` stops it, provided that off, ``(0, 0)``, is in the band.
   Without it, the charger stays at its minimum and the phase stays overloaded. Keep a charger that was stopped off for some minutes.
+- **Asking for a new plan.** Give :func:`~flexmeasures_client.reaction.unabsorbed` the setpoint from before the guard's cap, unlike a cap for what the device can do now [#live]_.
+  The server does not know what the guard holds back, so a new plan would ask for the same again, and the exit gate would keep requesting plans.
+  The drift gate, which is given the realized power, still notices the energy that the device misses.
 - **Missing or stale measurements.** A missing or NaN flow on one of the device's phases raises a ``ValueError``, but the functions cannot see how old a number is, so check that first.
   For a short gap, do not let the device move to a higher consumption or production than it had.
   If it lasts, fall back to a setpoint that is safe without measurements:

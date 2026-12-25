@@ -149,6 +149,30 @@ def test_conflicting_phases_are_recognisable_and_the_documented_answer_makes_non
     assert cap_to_bounds(power, high, low, [(-20, 20)]) == pytest.approx(expected)
 
 
+def test_a_hole_in_the_band_never_makes_the_worst_overload_worse():
+    """A charger with a minimum power cannot always stop where the other phase runs out of room, so it may take that phase over its limit, but not by more than the worst overload there was."""
+    rng = random.Random(316)
+    band = [(0, 0), (6, 16)]
+    limits, shares = dict.fromkeys(PHASES, FUSE_A), dict.fromkeys(PHASES, 1)
+    conflicts = pushed_over = 0
+    for _ in range(3000):
+        loads = {p: rng.uniform(-35, 35) for p in PHASES}
+        power = rng.choice([0.0, rng.uniform(6, 16)])
+        measured = {p: load + power for p, load in loads.items()}
+        low, high = phase_bounds(limits, measured, power, shares)
+        if low <= high:
+            continue
+        setpoint = cap_to_bounds(power, high, low, band)
+        assert setpoint == 0 or 6 <= setpoint <= 16
+        before = [max(abs(load + power) - FUSE_A, 0.0) for load in loads.values()]
+        after = [max(abs(load + setpoint) - FUSE_A, 0.0) for load in loads.values()]
+        assert max(after) <= max(before) + 1e-9
+        conflicts += 1
+        pushed_over += any(b == 0 and a > 1e-9 for b, a in zip(before, after))
+    # The draws cover both cases often enough to mean something.
+    assert min(conflicts - pushed_over, pushed_over) > 50
+
+
 def test_capping_to_crossed_bounds_favours_the_highest():
     """What the documentation warns for: the cap does not refuse crossed bounds, but follows one of them."""
     for value in (-10.0, 4.0, 10.0):
