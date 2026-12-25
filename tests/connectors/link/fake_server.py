@@ -9,7 +9,7 @@ import json
 import secrets
 import ssl
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
@@ -51,6 +51,8 @@ class FakeFlexMeasures:
         self.channel_url: str | None = None
         #: The error with which the access token is refused, such as once it lay unused for too long.
         self.refusal: str | None = None
+        #: How long an access token lasts unused, in seconds, as the server tells on confirming a session.
+        self.access_token_max_idle: Any = 7 * 24 * 3600
         #: What answers instead, by path below the API's root.
         self.overrides: dict[str, Callable[[], web.StreamResponse]] = {}
         #: Every request: its path below the API's root, its body as text, and its bearer token.
@@ -158,6 +160,7 @@ class FakeFlexMeasures:
                 "connection_token": self.connection,
                 "connector_id": 1,
                 "channel_url": self.channel_url or own_channel_url,
+                "access_token_max_idle": self.access_token_max_idle,
                 **self._api_token(),
             }
         )

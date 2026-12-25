@@ -659,7 +659,6 @@ async def test_renewing_the_api_token_waits_for_the_access_token_to_be_renewed(
 
 @pytest.mark.asyncio
 async def test_an_open_channel_keeps_the_access_token_alive(fm, store):
-    assert connection.ACCESS_TOKEN_KEEPALIVE < 7 * 24 * 3600 / 3
     link = make_link(fm, store, keepalive_interval=0.03)
     task = asyncio.create_task(link.run())
     try:
@@ -670,6 +669,32 @@ async def test_an_open_channel_keeps_the_access_token_alive(fm, store):
         before = len(fm.api_tokens)
         await eventually(lambda: len(fm.api_tokens) >= before + 2)
         assert fm.paths().count("/channel") == 1
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_the_server_says_how_soon_to_use_the_access_token(fm, store):
+    """A host may let unused tokens expire much sooner than the default 7 days."""
+    fm.access_token_max_idle = 0.12
+    task = asyncio.create_task(make_link(fm, store).run())
+    try:
+        await eventually(lambda: fm.paths().count("/session/api-token") >= 2)
+        assert fm.paths().count("/channel") == 1
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_idle", [None, 0, "soon"])
+async def test_a_server_which_does_not_say_so_gets_the_default(fm, store, max_idle):
+    fm.access_token_max_idle = max_idle
+    link = make_link(fm, store)
+    task = asyncio.create_task(link.run())
+    try:
+        await fm.ask("GET", "/health")
+        assert link._access_token_max_idle == connection.ACCESS_TOKEN_MAX_IDLE
+        assert "/session/api-token" not in fm.paths()
     finally:
         await cancel(task)
 

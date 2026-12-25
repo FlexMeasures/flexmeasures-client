@@ -85,7 +85,7 @@ It ends when the ``stop`` event is set, and raises a ``LinkStopped`` when only a
 
 - ``ConnectorRevoked``: FlexMeasures revoked the connector;
 - ``PairingRequired``: there is no token (anymore) which FlexMeasures accepts, and no unused installation code.
-  A connector which was offline for more than 7 days ends up here, as its token expired, and so does one which was revoked while it was offline, or whose user in FlexMeasures was deactivated;
+  A connector which was offline for longer than the server allows (7 days by default) ends up here, as its token expired, and so does one which was revoked while it was offline, or whose user in FlexMeasures was deactivated;
 - ``PairingRefused``: FlexMeasures refused the installation code, or could not prove that it knows it.
 
 While FlexMeasures is out of reach, or the organisation's plan has no room for the connector's user, the link logs why, and tries again.

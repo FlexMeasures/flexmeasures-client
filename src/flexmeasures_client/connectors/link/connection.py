@@ -37,9 +37,10 @@ _LOGGER = logging.getLogger(__name__)
 
 #: Renew the API token once this share of its lifetime has passed.
 API_TOKEN_RENEW_AFTER = 0.8
-#: Seconds between uses of the access token while the channel is open.
-#: FlexMeasures expires an access token which was not used for 7 days, and a channel may stay open for longer than that.
-ACCESS_TOKEN_KEEPALIVE = 7 * 24 * 3600 / 4
+#: How long an access token lasts unused, in seconds, for a server which does not say so.
+ACCESS_TOKEN_MAX_IDLE = 7 * 24 * 3600
+#: Use the access token every time this share of that has passed, as a channel may stay open for longer.
+KEEPALIVE_SHARE = 0.25
 #: Seconds between the pings which find out that the connection is gone.
 HEARTBEAT = 30
 
@@ -82,7 +83,8 @@ class ConnectorLink:
     :param ssl_context:        TLS settings, such as for a private certificate authority; by default, the system's authorities are trusted.
     :param allow_plain_http:   Whether to accept an ``http://`` address of another machine, which exposes the tokens to the network in between.
     :param backoff:            The delays between attempts; by default one second doubling up to a minute, with jitter.
-    :param keepalive_interval: Seconds between renewals of the API token while the channel is open, which keep the access token from expiring, or 0 for none.
+    :param keepalive_interval: Seconds between renewals of the API token while the channel is open, which keep the access token from expiring, or 0 for none;
+                               by default, a quarter of the time after which the server lets an unused token expire.
     :raises ValueError:        When the address or the installation code cannot be used.
     """
 
@@ -97,7 +99,7 @@ class ConnectorLink:
         ssl_context: ssl.SSLContext | None = None,
         allow_plain_http: bool = False,
         backoff: Backoff | None = None,
-        keepalive_interval: float = ACCESS_TOKEN_KEEPALIVE,
+        keepalive_interval: float | None = None,
     ):
         #: The server's origin, which is the only one this link connects to.
         self.origin = origin_of(server_url, allow_plain_http)
@@ -107,6 +109,7 @@ class ConnectorLink:
         self.status_interval = status_interval
         self.backoff = backoff or Backoff()
         self.keepalive_interval = keepalive_interval
+        self._access_token_max_idle: float = ACCESS_TOKEN_MAX_IDLE
         #: Set while the channel is open.
         self.connected = asyncio.Event()
         #: Why FlexMeasures closed the last channel, such as ``"replaced"``; None if it did not say.
@@ -296,6 +299,9 @@ class ConnectorLink:
 
     def _confirmed(self, token: str, details: dict) -> dict:
         self._update(access_token=token, pending_token=None)
+        max_idle = details.get("access_token_max_idle")
+        if isinstance(max_idle, (int, float)) and max_idle > 0:
+            self._access_token_max_idle = max_idle
         if details.get("api_token"):
             self._keep_api_token(details)
         return details
@@ -358,8 +364,11 @@ class ConnectorLink:
         _LOGGER.info("The connector link to %s is open.", self.origin)
         self.connected.set()
         spawn(self._push_status(ws))
-        if self.keepalive_interval:
-            spawn(self._keep_alive())
+        interval = self.keepalive_interval
+        if interval is None:
+            interval = self._access_token_max_idle * KEEPALIVE_SHARE
+        if interval:
+            spawn(self._keep_alive(interval))
         try:
             async for message in ws:
                 if message.type != aiohttp.WSMsgType.TEXT:
@@ -427,10 +436,10 @@ class ConnectorLink:
                 return
             await asyncio.sleep(self.status_interval)
 
-    async def _keep_alive(self) -> None:
+    async def _keep_alive(self, interval: float) -> None:
         """Use the access token now and then, as FlexMeasures expires one which lies unused, however long the channel is open."""
         while True:
-            await asyncio.sleep(self.keepalive_interval)
+            await asyncio.sleep(interval)
             try:
                 await self.api_token(refresh=True)
             except RETRYABLE as exc:
