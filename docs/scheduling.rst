@@ -489,6 +489,102 @@ for a group with a curve, that range is widened as far as the curve goes at the 
 and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
 The groups are experimental on the server: their design may still change.
 
+Phases of a connection
+~~~~~~~~~~~~~~~~~~~~~~
+
+The curves respond to the site's total power, so they do not notice when a single phase is overloaded:
+an oven that switches on at L2, and is covered by a three-phase battery, leaves the total on plan and L2 with two thirds of the oven's load.
+:func:`flexmeasures_client.reaction.phase_bounds` bounds a device's setpoint by the flow measured on each phase of the connection.
+It needs no reaction rule and no plan, only the limits, the measurements and the device's share on each phase,
+so it also covers loads that FlexMeasures does not know about, and keeps working when the schedule is outdated.
+
+.. warning::
+
+    This replaces neither a fuse nor hardware load balancing.
+    It acts only as fast as the controller measures, commands and gets a response, and not at all when the controller is down.
+    Keep the installation's own protection in place.
+
+Walk the devices in the order in which they react, cap the setpoint of each after its curve,
+and count its move with :func:`flexmeasures_client.reaction.phase_flows_after` before going to the next:
+
+.. code-block:: python
+
+    from flexmeasures_client.reaction import (
+        cap_to_bounds,
+        phase_bounds,
+        phase_flows_after,
+    )
+
+    # All in kW, consumption positive.
+    # A pair, such as (-3.7, 5.75), sets the lowest and highest flow where export and import differ.
+    limits = {"L1": 5.75, "L2": 5.75, "L3": 5.75}
+    # The oven is on, the battery covers it, and the car charges: L2 is 0.43 kW over its limit.
+    measured = {"L1": -1.0, "L2": 6.18, "L3": -1.0}
+    power = {"battery": -3.0, "car": 3.68}
+    shares = {"battery": {"L1": 1 / 3, "L2": 1 / 3, "L3": 1 / 3}, "car": {"L2": 1}}
+    # Every power the device can run at, including off.
+    bands = {"battery": [(-3.6, 3.6)], "car": [(0, 0), (1.38, 7.36)]}
+    # What the curve of each device asks for (or its plan, for a device that does not react).
+    wanted = {"battery": -3.0, "car": 3.68}
+
+    setpoints = {}
+    flows = measured
+    for device in ["battery", "car"]:
+        low, high = phase_bounds(limits, flows, power[device], shares[device])
+        if low <= high:
+            setpoint = cap_to_bounds(wanted[device], low, high, bands[device])
+        else:  # the phases conflict: see below
+            setpoint = cap_to_bounds(power[device], high, low, bands[device])
+        flows = phase_flows_after(flows, setpoint - power[device], shares[device])
+        setpoints[device] = setpoint
+    # The battery goes to its limit of -3.6 kW, which takes 0.2 kW off L2, and the car gives up the other 0.23 kW.
+
+The device that comes first gives way first, and also gets the room there is first.
+Relieving 1 kW on a phase takes 1 kW from a device on that phase alone, but 3 kW from a balanced three-phase device.
+
+What to give it:
+
+- **The device's full range.** The band given to :func:`~flexmeasures_client.reaction.cap_to_bounds` should hold every power the device can run at, including off.
+  With only the rule's ``band``, which is what its curve reaches in the slot, a device whose curve is flat would never give way.
+- **Shares per phase of the connection.** Installers rotate the phases between chargers, so the L1 of a device is often not the L1 of the connection.
+  With the device's own phase names, the guard relieves the wrong phase.
+- **Amperes, if you can.** A fuse limits current, and 5.75 kW equals 25 A only at 230 V and without reactive power.
+  The functions work in either, as long as limits and measured flows share a unit.
+  A share is how much the phase's flow changes for each unit of setpoint:
+  1/3 per phase for a balanced three-phase device in kilowatts, but 1 per phase for a charger whose setpoint is in amperes per phase.
+  Many meters report current without a sign: make it negative where the phase exports.
+  With power measurements only, or with currents that are out of phase with each other, set the limits lower to leave a margin.
+- **Measurements from the same moment.** The device's power is part of the flow measured on its phases.
+  If the device has moved between the two measurements, that move counts twice, or not at all.
+  Give what the device runs at, not its setpoint: a device that has yet to respond then gets the same bounds as before.
+
+**When phases conflict**, ``low`` is above ``high``: one phase needs the device to go down, another needs it to go up, and no setpoint of this device solves both.
+This happens when one phase is over its import limit and another is at or near its export limit, for a device that is on both.
+Check for it, as in the example, because :func:`~flexmeasures_client.reaction.cap_to_bounds` does not: it would follow ``high`` and leave the exporting phase to be overloaded further.
+Capping the device's present power to the bounds the other way around relieves one phase as far as the other has room,
+and keeps the device where it is when both are over their limits already.
+Devices on fewer phases, later in the walk, can then solve the rest.
+If a phase is still over its limit after the last device (check ``flows``), the devices cannot solve it: raise an alarm.
+The same check and answer apply after combining the bounds with those of :func:`~flexmeasures_client.reaction.group_bounds` (the highest ``low`` and the lowest ``high``).
+
+The functions keep no state, and leave the following to the controller:
+
+- **Timing.** Cap at once, but release slowly: raise a setpoint again only once the room has been there for a while, and in steps, so that devices do not switch back and forth.
+  Set the limits somewhat below the real ones, as a margin for what happens between two measurements.
+- **Minimum power.** Where a charger's minimum does not fit, :func:`~flexmeasures_client.reaction.cap_to_bounds` stops it, provided that off, ``(0, 0)``, is in the band.
+  Without it, the charger stays at its minimum and the phase stays overloaded. Keep a charger that was stopped off for some minutes.
+- **Missing or stale measurements.** A missing or NaN flow on one of the device's phases raises a ``ValueError``, but the functions cannot see how old a number is, so check that first.
+  For a short gap, do not let the device move to a higher consumption or production than it had.
+  If it lasts, fall back to a setpoint that is safe without measurements:
+  take ``high`` from :func:`~flexmeasures_client.reaction.phase_bounds` with a ``power`` of 0 and the highest flow to be expected from everything else on each phase as ``measured``,
+  and ``low`` with the lowest flow to be expected. If you cannot tell what to expect, stop the device.
+  With several devices, everything else includes the other devices at their highest and lowest power.
+- **Shares that change.** A charger may choose its number of phases itself, so take its shares from what it reports, or from a measurement, each time.
+  Leave out phases with only a trace of the device's power: a tiny share asks for a huge move.
+- **Devices that set their own power**, such as an inverter in a self-consumption mode, do not follow a setpoint.
+  Leave such a device out of the walk, as its flow is in the measurements already, and limit other devices or change its mode.
+  Likewise, count a move of 0 for a device that turns out not to follow its setpoint, or the devices after it count on relief that never comes.
+
 A day after net metering ends
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
