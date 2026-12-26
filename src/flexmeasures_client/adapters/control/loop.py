@@ -20,11 +20,13 @@ class SiteLoop(_Failsafe, _Requests):
 
     On every tick (:meth:`tick`):
 
-    1. A device whose schedule is missing or stale (see :class:`FailsafeGate`) gets its safe limit.
+    1. A device whose schedule is missing or stale (see :class:`FailsafeGate`) gets its safe limit, which is renewed for as long as that lasts.
     2. A device with a new schedule gets the limits that schedule brings.
     3. New schedules are asked for when they get old (``replan_every``) or are missing (``retry_every``).
        Requests go out one at a time, within the :class:`TriggerBudget`, and a request that is not allowed yet is retried on a later tick.
        Something the loop cannot see, such as a new forecast, asks through :meth:`request`, which takes the same path.
+
+    A device that cannot be given its limits (its adapter raises, or it was unregistered) is tried again on the next tick, and does not keep the others from theirs.
 
     The devices follow their plans: the loop does not react to what the meter shows.
 
@@ -104,7 +106,11 @@ class SiteLoop(_Failsafe, _Requests):
             if reason is None:
                 if not state.following:
                     await self._apply_plan(state, now)
-            elif state.failsafe is None:
+            elif state.failsafe is None or (
+                state.failsafe_until is not None
+                and state.failsafe_until - now <= self.failsafe_span / 2
+            ):
+                # Not on its safe limit yet, or that runs out in a while: FlexMeasures may be away for longer than the failsafe span.
                 failing[state.key] = reason
         await self._apply_failsafes(now, failing)
         return self._renewal_due(now, states)
@@ -115,15 +121,16 @@ class SiteLoop(_Failsafe, _Requests):
         assert schedule is not None
         until = state.gate.fresh_until(schedule, state.fetched_at)
         assert until is not None
-        limits = plan_limits(
-            schedule,
-            start=now,
-            until=until,
-            capacity=state.capacity,
-            control=state.control,
+        state.following = await self._apply(
+            state.key,
+            lambda: [
+                *plan_limits(
+                    schedule,
+                    start=now,
+                    until=until,
+                    capacity=state.info.capacity,
+                    control=state.info.control,
+                ),
+                self.host.failsafe_limit(state.key, until, until + self.failsafe_span),
+            ],
         )
-        limits.append(
-            self.host.failsafe_limit(state.key, until, until + self.failsafe_span)
-        )
-        await self.host.apply(state.key, limits)
-        state.following = True

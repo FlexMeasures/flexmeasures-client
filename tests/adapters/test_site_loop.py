@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -380,3 +381,60 @@ async def test_the_loop_survives_a_scheduling_job_that_fails(site, monkeypatch, 
     await site.tick(timedelta(minutes=3))
     assert loop.requests[-1] == (T0 + timedelta(minutes=3), "operator")
     assert site.adapter.last("ev")[0].reason == "plan"
+
+
+@pytest.mark.asyncio
+async def test_the_safe_limit_is_renewed_for_as_long_as_flexmeasures_is_away(site):
+    await site.start()
+    site.fm.offline = True
+    for hours in range(1, 73):
+        when = T0 + timedelta(hours=hours)
+        await site.tick(timedelta(hours=hours))
+        (limit,) = site.adapter.last("ev")
+        assert limit.reason == "failsafe"
+        assert limit.start <= when < limit.end
+    # Twice a day or so, not on every tick.
+    assert site.adapter.count("ev") < 10
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_cannot_be_reached_does_not_keep_the_others_from_their_limits(
+    site, monkeypatch
+):
+    loop = await site.start()
+    apply = site.adapter.apply
+
+    async def apply_but_to_the_pv(device, limits):
+        if device == "pv":
+            raise RuntimeError("The inverter does not answer.")
+        await apply(device, limits)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(site.adapter, "apply", apply_but_to_the_pv)
+        # A new plan reaches the charger, which comes after the PV in the chain.
+        site.seed("ev", [3.0] * SLOTS, band=[[0.0, 11.0]])
+        await site.tick(timedelta(minutes=30))
+        assert loop.failures == 0
+        assert site.adapter.last("ev")[0].bounds("kW") == (0, 3)
+        # So does its safe limit.
+        site.fm.offline = True
+        await site.tick(timedelta(minutes=90))
+        assert site.adapter.last("ev")[0].reason == "failsafe"
+        assert site.adapter.last("pv")[0].reason == "plan"
+    # Once the inverter answers, the PV gets its safe limit too.
+    await site.tick(timedelta(minutes=91))
+    assert site.adapter.last("pv")[0].reason == "failsafe"
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_is_unregistered_or_changes_its_capacity(site):
+    await site.start()
+    # The charger may take less from now on: what it holds is brought within that at the next tick.
+    await site.host.register_device(replace(EV, capacity=("0 W", "6 kW")))
+    await site.tick(timedelta(minutes=5))
+    assert site.adapter.last("ev")[0].bounds("kW") == (0, 6)
+    # Without the PV, the loop goes on for the charger.
+    await site.host.unregister_device("pv")
+    site.seed("ev", [3.0] * SLOTS, band=[[0.0, 11.0]])
+    await site.tick(timedelta(minutes=30))
+    assert site.adapter.last("ev")[0].bounds("kW") == (0, 3)

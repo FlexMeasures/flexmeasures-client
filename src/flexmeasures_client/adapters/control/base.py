@@ -92,15 +92,20 @@ class _LoopBase:
     def _setup_devices(self) -> None:
         for key in self.chain:
             handle = self.host.devices.get(key)
+            state = self._devices.get(key)
+            if state is not None:
+                if handle is not None and handle.info != state.info:
+                    # Registered again with other details, such as a lower capacity: its limits go out again, within those.
+                    state.info = handle.info
+                    state.following = False
+                    state.failsafe = None
+                continue
             if handle is None:
                 raise KeyError(f"No device {key!r} is registered with the host.")
-            if key in self._devices:
-                continue
             self._devices[key] = _DeviceState(
                 key=key,
                 sensor_id=handle.sensors["power"],
-                capacity=handle.info.capacity,
-                control=handle.info.control,
+                info=handle.info,
                 gate=self.failsafes.get(key, self.failsafe),
             )
         sensors = [self._devices[key].sensor_id for key in self.chain]

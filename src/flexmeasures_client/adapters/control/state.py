@@ -8,7 +8,7 @@ from datetime import datetime
 
 import aiohttp
 
-from flexmeasures_client.adapters.base import Control
+from flexmeasures_client.adapters.base import DeviceInfo
 from flexmeasures_client.adapters.control.gates import FailsafeGate
 from flexmeasures_client.exceptions import (
     ContentTypeError,
@@ -16,7 +16,7 @@ from flexmeasures_client.exceptions import (
     JobTimeoutError,
 )
 from flexmeasures_client.reaction import ReactionRule, ReactionSchedule
-from flexmeasures_client.units import Quantity, to_unit
+from flexmeasures_client.units import to_unit
 
 #: What a failed scheduling request may raise, which the loop survives.
 _REQUEST_FAILURES: tuple[type[BaseException], ...] = (
@@ -36,8 +36,7 @@ class _DeviceState:
 
     key: str
     sensor_id: int
-    capacity: tuple[Quantity, Quantity]
-    control: Control
+    info: DeviceInfo
     gate: FailsafeGate
     schedule: ReactionSchedule | None = None
     fetched_at: datetime | None = None
@@ -45,6 +44,8 @@ class _DeviceState:
     following: bool = False
     #: Why the device fell back on its safe limit, while it does.
     failsafe: str | None = None
+    #: When the safe limit it was given then runs out.
+    failsafe_until: datetime | None = None
 
 
 def _in_unit(schedule: ReactionSchedule, unit: str) -> ReactionSchedule:

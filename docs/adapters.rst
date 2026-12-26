@@ -130,7 +130,9 @@ A producer steered by limits (a device whose capacity reaches no higher than zer
 its lower limit is its capacity low, such as ``[-8 kW, 0 kW]`` for a PV panel planned at -2 kW, so more sun than forecast is used rather than curtailed.
 
 A device whose schedule is missing (none served, none for this slot) or stale (``FailsafeGate.max_age`` after it was asked for, two hours by default)
-gets its safe limit.
+gets its safe limit, renewed for as long as that lasts.
+The safe limit at the end of a plan covers ``failsafe_span`` (24 hours by default), for when the loop itself is gone.
+A device that cannot be given its limits, as its adapter raises, is tried again on the next tick, and does not keep the others from theirs.
 ``SiteLoop(failsafes={"ev-1": FailsafeGate(max_age=timedelta(hours=1))})`` sets that age per device.
 
 New schedules are asked for every ``replan_every`` (30 minutes by default), and every ``retry_every`` (5 minutes) while a schedule is missing;
