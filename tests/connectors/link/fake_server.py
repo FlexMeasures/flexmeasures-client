@@ -108,15 +108,15 @@ class FakeFlexMeasures:
         body = await request.json()
         if body.get("installation") != self.lookup or self.key is None:
             return refusal(400, "no_valid_installation_code")
-        challenge = base64.b64decode(body["client_challenge"])
+        challenge = base64.b64decode(body["client-challenge"])
         self.challenge = secrets.token_bytes(32)
         origin = self.proof_origin or self.origin
         return web.json_response(
             {
-                "server_response": base64.b64encode(
+                "server-response": base64.b64encode(
                     pairing_proof(self.key, "server", challenge, origin)
                 ).decode(),
-                "server_challenge": base64.b64encode(self.challenge).decode(),
+                "server-challenge": base64.b64encode(self.challenge).decode(),
                 "origin": origin,
             }
         )
@@ -127,7 +127,7 @@ class FakeFlexMeasures:
             self.key, "client", self.challenge, self.proof_origin or self.origin
         )
         self.challenge = None
-        if not hmac.compare_digest(expected, base64.b64decode(body["client_response"])):
+        if not hmac.compare_digest(expected, base64.b64decode(body["client-response"])):
             return refusal(403, "verification_failed")
         self.key = None
         self.access, self.pending = secrets.token_urlsafe(16), None
@@ -135,7 +135,7 @@ class FakeFlexMeasures:
         self.revoked = False
         self.pairings += 1
         self.connector = body.get("connector")
-        return web.json_response({"access_token": self.access, "connector_id": 1})
+        return web.json_response({"access-token": self.access, "connector-id": 1})
 
     def _refuse_access_token(self, request) -> web.Response | None:
         if self.revoked:
@@ -151,7 +151,7 @@ class FakeFlexMeasures:
         if refused is not None:
             return refused
         self.pending = secrets.token_urlsafe(16)
-        return web.json_response({"pending_token": self.pending})
+        return web.json_response({"pending-token": self.pending})
 
     async def confirm(self, request):
         if self.pending is None or self._bearer(request) != self.pending:
@@ -159,8 +159,8 @@ class FakeFlexMeasures:
         self.access, self.pending = self.pending, None
         return web.json_response(
             {
-                "connector_id": 1,
-                "reported_paths": self.reported_paths,
+                "connector-id": 1,
+                "reported-paths": self.reported_paths,
                 **self._api_token(),
             }
         )
@@ -168,8 +168,8 @@ class FakeFlexMeasures:
     def _api_token(self) -> dict:
         self.api_tokens.append(f"api-{secrets.token_urlsafe(8)}")
         return {
-            "api_token": self.api_tokens[-1],
-            "api_token_max_age": self.api_token_max_age,
+            "api-token": self.api_tokens[-1],
+            "api-token-max-age": self.api_token_max_age,
         }
 
     async def renew_api_token(self, request):
@@ -190,7 +190,7 @@ class FakeFlexMeasures:
             )
         requests, self.waiting = self.waiting, []
         return web.json_response(
-            {"requests": requests, "next_check_in": self.next_check_in}
+            {"requests": requests, "next-check-in": self.next_check_in}
         )
 
     async def ask(self, method: str, path: str, body=None, timeout: float = 5):

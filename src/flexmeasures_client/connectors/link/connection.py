@@ -63,9 +63,9 @@ TOKEN_REFUSALS = {
 #: What FlexMeasures' answer to each request always holds. An answer without it is not from FlexMeasures,
 #: but such as the maintenance page of a proxy, which may come with a 200 too.
 ANSWER_KEYS = {
-    "/session/initiate": "pending_token",
-    "/session/confirm": "connector_id",
-    "/session/api-token": "api_token",
+    "/session/initiate": "pending-token",
+    "/session/confirm": "connector-id",
+    "/session/api-token": "api-token",
     "/check-in": "requests",
 }
 
@@ -216,7 +216,7 @@ class ConnectorLink:
                     task.add_done_callback(self._tasks.discard)
             try:
                 await asyncio.wait_for(
-                    self._answered.wait(), _interval(instructions.get("next_check_in"))
+                    self._answered.wait(), _interval(instructions.get("next-check-in"))
                 )
             except asyncio.TimeoutError:
                 pass
@@ -323,7 +323,7 @@ class ConnectorLink:
                 if answer is None:
                     errors.append(error)
                     continue
-                renewed = token_from(answer, "pending_token")
+                renewed = token_from(answer, "pending-token")
                 # Store the renewed token before confirming it, so that it survives a crash right after FlexMeasures switched over.
                 self._update(access_token=token, pending_token=renewed)
                 details, error = await self._try_token(
@@ -381,17 +381,17 @@ class ConnectorLink:
 
     def _confirmed(self, token: str, details: dict) -> str:
         self._update(access_token=token, pending_token=None)
-        paths = details.get("reported_paths")
+        paths = details.get("reported-paths")
         if isinstance(paths, list):
             self._reported_paths = [path for path in paths if isinstance(path, str)]
-        if details.get("api_token"):
+        if details.get("api-token"):
             self._keep_api_token(details)
         return token
 
     def _keep_api_token(self, body: dict) -> str:
         """Keep the API token FlexMeasures handed out, and when to renew it."""
-        self._api_token = token_from(body, "api_token")
-        max_age = body.get("api_token_max_age")
+        self._api_token = token_from(body, "api-token")
+        max_age = body.get("api-token-max-age")
         self._api_token_renew_at = (
             time.monotonic() + max_age * API_TOKEN_RENEW_AFTER
             if isinstance(max_age, (int, float)) and max_age > 0

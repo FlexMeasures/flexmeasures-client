@@ -671,7 +671,7 @@ async def test_failing_handlers_do_not_end_the_link(fm, store):
 @pytest.mark.asyncio
 async def test_odd_requests_are_ignored(fm, store, requests):
     fm.overrides["/check-in"] = lambda: web.json_response(
-        {"requests": requests, "next_check_in": 0.01}
+        {"requests": requests, "next-check-in": 0.01}
     )
     problems = []
     asyncio.get_running_loop().set_exception_handler(

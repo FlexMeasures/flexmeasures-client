@@ -93,12 +93,12 @@ async def pair(
         "/pairing/request",
         {
             "installation": lookup,
-            "client_challenge": base64.b64encode(challenge).decode(),
+            "client-challenge": base64.b64encode(challenge).decode(),
         },
     )
     try:
-        server_response = base64.b64decode(body["server_response"], validate=True)
-        server_challenge = base64.b64decode(body["server_challenge"], validate=True)
+        server_response = base64.b64decode(body["server-response"], validate=True)
+        server_challenge = base64.b64decode(body["server-challenge"], validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise LinkUnavailable("FlexMeasures sent no proof.") from exc
 
@@ -124,13 +124,13 @@ async def pair(
         "/pairing/finalize",
         {
             "installation": lookup,
-            "client_response": base64.b64encode(
+            "client-response": base64.b64encode(
                 pairing_proof(key, "client", server_challenge, origin)
             ).decode(),
             "connector": connector or {},
         },
     )
-    return token_from(body, "access_token")
+    return token_from(body, "access-token")
 
 
 async def _step(
