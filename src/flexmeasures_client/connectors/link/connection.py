@@ -12,17 +12,19 @@ A connector which dies at any point keeps a token which works, because it tries 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import ssl
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from yarl import URL
 
 from flexmeasures_client.connectors.daemon import Backoff
+from flexmeasures_client.connectors.link.devices import AnnouncedDevice, DeviceHandler
 from flexmeasures_client.connectors.link.dispatch import Dispatcher
 from flexmeasures_client.connectors.link.errors import (
     ConnectorRevoked,
@@ -32,10 +34,10 @@ from flexmeasures_client.connectors.link.errors import (
 from flexmeasures_client.connectors.link.pairing import pair, split_installation_code
 from flexmeasures_client.connectors.link.store import TokenStore
 from flexmeasures_client.connectors.link.transport import (
+    call,
     describe,
     open_session,
     origin_of,
-    post,
     token_from,
 )
 
@@ -72,7 +74,11 @@ ANSWER_KEYS = {
     "/session/confirm": "connector-id",
     "/session/api-token": "api-token",
     "/check-in": "requests",
+    "/devices": "devices",
 }
+
+#: The most devices FlexMeasures takes in one announcement.
+MAX_DEVICES_PER_REQUEST = 100
 
 #: FlexMeasures refuses a check-in larger than this many bytes.
 MAX_CHECK_IN_SIZE = 1024 * 1024
@@ -83,6 +89,14 @@ RETRYABLE = (aiohttp.ClientError, OSError, asyncio.TimeoutError, LinkUnavailable
 
 class AnswerTooLarge(Exception):
     """What the connector's handler answered does not fit in a check-in."""
+
+
+class UnexpectedAnswer(LinkUnavailable):
+    """FlexMeasures answered with an error which says nothing about the token."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
 
 
 def _failure(exc: BaseException) -> dict:
@@ -121,6 +135,7 @@ class ConnectorLink:
     :param ssl_context:        TLS settings, such as for a private certificate authority; by default, the system's authorities are trusted.
     :param allow_plain_http:   Whether to accept an ``http://`` address of another machine, which exposes the tokens to the network in between.
     :param backoff:            The delays between attempts; by default one second doubling up to a minute, with jitter.
+    :param on_device:          Called with an ``AnnouncedDevice`` when FlexMeasures approved or rejected a device, see ``announce``.
     :raises ValueError:        When the address or the installation code cannot be used.
     """
 
@@ -134,6 +149,7 @@ class ConnectorLink:
         ssl_context: ssl.SSLContext | None = None,
         allow_plain_http: bool = False,
         backoff: Backoff | None = None,
+        on_device: DeviceHandler | None = None,
     ):
         #: The server's origin, which is the only one this link connects to.
         self.origin = origin_of(server_url, allow_plain_http)
@@ -148,8 +164,15 @@ class ConnectorLink:
         #: Answers which FlexMeasures did not get yet, and an event for when there are more.
         self._answers: list[dict] = []
         self._answered = asyncio.Event()
-        #: The requests which the dispatcher is busy with.
+        #: What goes on next to the check-ins: the requests which the dispatcher is busy with, and the decisions being passed on.
         self._tasks: set[asyncio.Task] = set()
+        self.on_device = on_device
+        #: What FlexMeasures decided on each device which the connector announced, by protocol and identifier.
+        self.devices: dict[tuple[str, str], AnnouncedDevice] = {}
+        #: The devices to announce at the next check-in, by protocol and identifier.
+        self._announcements: dict[tuple[str, str], dict] = {}
+        #: When FlexMeasures last decided on a device, as far as ``devices`` knows.
+        self._devices_decided_at: Any = None
         self._code = installation_code or None
         self._lookup = split_installation_code(self._code)[0] if self._code else None
         self._ssl_context = ssl_context or ssl.create_default_context()
@@ -230,18 +253,156 @@ class ConnectorLink:
                 _LOGGER.info("The connector is connected to %s.", self.origin)
             self.connected.set()
             self.backoff.reset()
+            await self._update_devices(session, token, instructions)
             requests = instructions.get("requests")
             for request in requests if isinstance(requests, list) else []:
                 if isinstance(request, dict):
-                    task = asyncio.ensure_future(self._answer(request))
-                    self._tasks.add(task)
-                    task.add_done_callback(self._tasks.discard)
+                    self._in_background(self._answer(request))
             try:
                 await asyncio.wait_for(
                     self._answered.wait(), _interval(instructions.get("next-check-in"))
                 )
             except asyncio.TimeoutError:
                 pass
+
+    def announce(
+        self,
+        protocol: str,
+        identifier: str,
+        template: dict,
+        details: dict | None = None,
+    ) -> None:
+        """Tell FlexMeasures of a device which showed up by itself, such as a charge point which connected, so that an admin can approve it.
+
+        Do so each time the device shows up: FlexMeasures then shows when it was last seen, and ``on_device`` hears what was decided earlier, such as before a restart.
+        This returns at once. The link tells FlexMeasures as soon as it can, also after an outage.
+
+        :param protocol:   The protocol the device speaks, such as ``"ocpp"``.
+        :param identifier: The device's identifier within that protocol, such as a charge point ID.
+        :param template:   The asset to create for the device: its ``asset-type`` (by name), and optionally its ``name``, ``attributes``, ``flex-model`` and ``sensors``,
+                           each of those with its ``name``, ``unit`` and ``event-resolution``, and optionally its ``timezone`` and ``attributes``.
+        :param details:    What to show the admin of the device, such as its vendor and model.
+        """
+        self._announcements[protocol, identifier] = {
+            "protocol": protocol,
+            "identifier": identifier,
+            "details": details or {},
+            "template": template,
+        }
+        self._answered.set()
+
+    async def _update_devices(
+        self, session: aiohttp.ClientSession, token: str, instructions: dict
+    ) -> None:
+        """Announce the devices which wait for that, and ask what was decided if FlexMeasures says that something was.
+
+        A failure here is logged, and tried again after the next check-in, unless it is about the connection or the token, which is for a new session to solve.
+        """
+        try:
+            one_by_one = False
+            while self._announcements:
+                batch = self._next_announcements(1 if one_by_one else None)
+                try:
+                    states = await self._call_devices(
+                        session, token, "POST", {"devices": batch}
+                    )
+                except UnexpectedAnswer as exc:
+                    if exc.status not in (413, 422):
+                        raise
+                    if len(batch) > 1:
+                        # FlexMeasures refuses them all if there is something wrong with one of them, so find out which.
+                        one_by_one = True
+                        continue
+                    states = []
+                    _LOGGER.error(
+                        "FlexMeasures refused to take in %s device %r: %s",
+                        batch[0]["protocol"],
+                        batch[0]["identifier"],
+                        exc,
+                    )
+                for device in batch:
+                    key = (device["protocol"], device["identifier"])
+                    # Unless the device was announced anew in the meantime.
+                    if self._announcements.get(key) is device:
+                        del self._announcements[key]
+                self._keep_devices(states)
+            decided_at = instructions.get("devices-decided-at")
+            if decided_at is not None and decided_at != self._devices_decided_at:
+                self._keep_devices(await self._call_devices(session, token, "GET"))
+                self._devices_decided_at = decided_at
+        except UnexpectedAnswer as exc:
+            _LOGGER.warning(
+                "Could not update the connector's devices: %s; trying again after the next check-in.",
+                exc,
+            )
+
+    def _next_announcements(self, at_most: int | None) -> list[dict]:
+        """The devices to announce in one request: as many as fit, and at least one."""
+        batch: list[dict] = []
+        size = 0
+        for device in list(self._announcements.values())[
+            : at_most or MAX_DEVICES_PER_REQUEST
+        ]:
+            size += _size(device) + 2
+            if batch and size > MAX_CHECK_IN_SIZE - 1024:
+                break
+            batch.append(device)
+        return batch
+
+    async def _call_devices(
+        self,
+        session: aiohttp.ClientSession,
+        token: str,
+        method: str,
+        json: dict | None = None,
+    ) -> list:
+        """The state of the devices which FlexMeasures answers with."""
+        answer, error = await self._try_token(session, "/devices", token, json, method)
+        if answer is None:
+            raise LinkUnavailable(
+                f"{TOKEN_REFUSALS[str(error)]} Starting a new session."
+            )
+        states = answer["devices"]
+        return states if isinstance(states, list) else []
+
+    def _keep_devices(self, states: list) -> None:
+        """Keep what FlexMeasures decided on these devices, and pass on what changed."""
+        for state in states:
+            device = AnnouncedDevice.from_answer(state)
+            if device is None:
+                continue
+            key = (device.protocol, device.identifier)
+            known = self.devices.get(key)
+            self.devices[key] = device
+            if device == known or (known is None and device.status == "pending"):
+                continue
+            _LOGGER.info(
+                "%s device %r is %s in FlexMeasures.",
+                device.protocol,
+                device.identifier,
+                device.status,
+            )
+            if self.on_device is not None:
+                self._in_background(self._pass_on(device))
+
+    async def _pass_on(self, device: AnnouncedDevice) -> None:
+        assert self.on_device is not None
+        try:
+            result = self.on_device(device)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: B902 - a failing handler must not end the link
+            _LOGGER.exception(
+                "Handling the decision on %s device %r failed.",
+                device.protocol,
+                device.identifier,
+            )
+
+    def _in_background(self, work: Coroutine) -> None:
+        """Do this while the link goes on, until it ends."""
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _check_in_body(self) -> tuple[dict, int]:
         """What to send with a check-in, and how many of the waiting answers that includes: as many as fit, and at least one.
@@ -372,17 +533,21 @@ class ConnectorLink:
         path: str,
         token: str,
         json: dict | None = None,
+        method: str = "POST",
     ) -> tuple[dict | None, str | None]:
-        """Post with this token, and return the answer, or None and the error with which FlexMeasures refused the token.
+        """Send a request with this token, and return the answer, or None and the error with which FlexMeasures refused the token.
 
         :raises ConnectorRevoked: When FlexMeasures revoked the connector, and no unused installation code is configured.
         :raises LinkUnavailable:  When there is one, so that the link pairs again, and on any other failure, which leaves open whether the token works.
         """
-        status, body = await post(session, self.origin, path, json=json, token=token)
+        status, body = await call(
+            session, self.origin, path, json=json, token=token, method=method
+        )
         if status == 200:
             if ANSWER_KEYS[path] not in body:
-                raise LinkUnavailable(
-                    f"{path} was answered with 200, but not by FlexMeasures (a proxy's maintenance page, perhaps)"
+                raise UnexpectedAnswer(
+                    f"{path} was answered with 200, but not by FlexMeasures (a proxy's maintenance page, perhaps)",
+                    status,
                 )
             return body, None
         error = body.get("error")
@@ -392,7 +557,9 @@ class ConnectorLink:
             raise self._revoked()
         if status == 401 and error in TOKEN_REFUSALS:
             return None, error
-        raise LinkUnavailable(f"{path} was answered with {describe(status, body)}")
+        raise UnexpectedAnswer(
+            f"{path} was answered with {describe(status, body)}", status
+        )
 
     def _revoked(self) -> ConnectorRevoked | LinkUnavailable:
         """What to raise on a revocation: the link goes on if it can pair again, as when the connector was off while it was revoked, and then got a new code."""
