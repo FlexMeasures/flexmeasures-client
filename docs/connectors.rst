@@ -109,6 +109,7 @@ To call the FlexMeasures API as the connector's own user, ask the link for a tok
     client.access_token = await link.api_token()
 
 While FlexMeasures is out of reach, ``api_token`` raises a ``LinkUnavailable``. Catch it, and try again in the next round.
+Once FlexMeasures revoked the connector, it raises a ``ConnectorRevoked``, as ``link.run`` does.
 
 How the link is kept safe:
 

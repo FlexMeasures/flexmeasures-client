@@ -298,9 +298,17 @@ class ConnectorLink:
         _LOGGER.info("Paired with FlexMeasures at %s.", self.origin)
 
     async def _start_session(self, session: aiohttp.ClientSession) -> str:
-        """Renew the access token, and return it."""
+        """Renew the access token, and return it.
+
+        :raises ConnectorRevoked: When FlexMeasures revoked the connector.
+        """
         async with self._token_lock:
             state = self._state()
+            if state.get("revoked"):
+                # Which ``api_token`` heard while we waited for it, and then dropped the tokens.
+                raise ConnectorRevoked(
+                    f"FlexMeasures at {self.origin} revoked this connector."
+                )
             pending = state.get("pending_token")
             errors = []
             if pending:

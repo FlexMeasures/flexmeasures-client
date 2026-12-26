@@ -881,6 +881,18 @@ async def test_no_api_token_while_the_server_is_out_of_reach(fm, store):
 
 
 @pytest.mark.asyncio
+async def test_a_revocation_which_api_token_hears_of_first_stops_the_link(fm, store):
+    """A daemon which asks for an API token as it starts may hear of it just before the link does."""
+    await run_one_session(fm, store)
+    fm.revoke()
+    link = make_link(fm, store)
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(link.api_token(), link.run(), return_exceptions=True), 5
+    )
+    assert [type(outcome) for outcome in outcomes] == [ConnectorRevoked] * 2
+
+
+@pytest.mark.asyncio
 async def test_renewing_the_api_token_waits_for_the_access_token_to_be_renewed(
     fm, store
 ):
