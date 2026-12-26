@@ -223,7 +223,14 @@ class FakeFlexMeasures:
         devices = (await request.json())["devices"]
         self.announcements.append(devices)
         if not all("asset-type" in device["template"] for device in devices):
-            return refusal(422, "invalid_devices")
+            return web.json_response(
+                {
+                    "error": "invalid_devices",
+                    "message": "These devices cannot be announced like this.",
+                    "details": {"devices": "There is no such asset type."},
+                },
+                status=422,
+            )
         states = [
             self.devices.setdefault(
                 (device["protocol"], device["identifier"]),

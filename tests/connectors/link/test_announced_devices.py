@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 import pytest_asyncio
@@ -115,10 +116,54 @@ async def test_a_refused_device_does_not_hold_up_the_others(fm, running, caplog)
     await eventually(lambda: not link._announcements)
     assert set(link.devices) == {key(1), key(3)}
     assert "refused to take in ocpp device 'CP2'" in caplog.text
+    assert "There is no such asset type." in caplog.text
     sent = len(fm.announcements)
     seen = len(fm.reports)
     await eventually(lambda: len(fm.reports) > seen + 2)
     assert len(fm.announcements) == sent
+
+
+@pytest.mark.asyncio
+async def test_a_refused_device_among_many_takes_few_requests(fm, running):
+    link, _ = running
+    for number in range(100):
+        link.announce(*key(number), TEMPLATE if number != 40 else {})
+    await eventually(lambda: not link._announcements)
+    assert len(link.devices) == 99
+    assert len(fm.announcements) < 20
+
+
+@pytest.mark.asyncio
+async def test_what_cannot_be_sent_is_refused_right_away(fm, running):
+    """Rather than when the link sends it, which would end the link."""
+    link, _ = running
+    with pytest.raises(TypeError, match="datetime"):
+        link.announce(*key(1), TEMPLATE, details={"last-boot": datetime(2026, 12, 27)})
+    link.announce(*key(2), TEMPLATE)
+    await eventually(lambda: key(2) in link.devices)
+
+
+@pytest.mark.asyncio
+async def test_an_admin_request_is_answered_when_announcing_fails(fm, running):
+    """FlexMeasures hands out a request once, so it may not get lost with the connection."""
+    link, _ = running
+    fm.redirect("/devices", "https://elsewhere.example.com")
+    link.announce(*key(1), TEMPLATE)
+    assert await fm.ask("GET", "/health") == (200, {"status": "ok"})
+
+
+@pytest.mark.asyncio
+async def test_the_connector_checks_in_between_announcements(fm, store):
+    link = make_link(fm, store)
+    for number in range(250):
+        link.announce(*key(number), TEMPLATE)
+    task = asyncio.create_task(link.run())
+    try:
+        await eventually(lambda: len(link.devices) == 250)
+        paths = [path for path in fm.paths() if path in ("/check-in", "/devices")]
+        assert paths[:6] == ["/check-in", "/devices"] * 3
+    finally:
+        await cancel(task)
 
 
 @pytest.mark.asyncio

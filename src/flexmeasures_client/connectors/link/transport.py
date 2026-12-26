@@ -132,4 +132,7 @@ def token_from(body: dict, key: str) -> str:
 def describe(status: int, body: dict) -> str:
     """What the server answered, for a log: its own words are quoted and cut short, so that they cannot pass for a log line."""
     message = body.get("message") or body.get("error")
-    return f"{status}: {str(message)[:200]!r}" if message else str(status)
+    said = f"{status}: {str(message)[:200]!r}" if message else str(status)
+    # Such as which field of an announced device is wrong.
+    details = body.get("details")
+    return f"{said} ({str(details)[:500]!r})" if details else said

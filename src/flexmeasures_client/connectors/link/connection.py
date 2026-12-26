@@ -171,6 +171,8 @@ class ConnectorLink:
         self.devices: dict[tuple[str, str], AnnouncedDevice] = {}
         #: The devices to announce at the next check-in, by protocol and identifier.
         self._announcements: dict[tuple[str, str], dict] = {}
+        #: How many of them to announce in one request, which is less while there is one among them which FlexMeasures refuses.
+        self._announce_at_most = MAX_DEVICES_PER_REQUEST
         #: When FlexMeasures last decided on a device, as far as ``devices`` knows.
         self._devices_decided_at: Any = None
         self._code = installation_code or None
@@ -253,11 +255,12 @@ class ConnectorLink:
                 _LOGGER.info("The connector is connected to %s.", self.origin)
             self.connected.set()
             self.backoff.reset()
-            await self._update_devices(session, token, instructions)
+            # First, as FlexMeasures hands out each request only once, and gives it a few seconds.
             requests = instructions.get("requests")
             for request in requests if isinstance(requests, list) else []:
                 if isinstance(request, dict):
                     self._in_background(self._answer(request))
+            await self._update_devices(session, token, instructions)
             try:
                 await asyncio.wait_for(
                     self._answered.wait(), _interval(instructions.get("next-check-in"))
@@ -282,50 +285,32 @@ class ConnectorLink:
         :param template:   The asset to create for the device: its ``asset-type`` (by name), and optionally its ``name``, ``attributes``, ``flex-model`` and ``sensors``,
                            each of those with its ``name``, ``unit`` and ``event-resolution``, and optionally its ``timezone`` and ``attributes``.
         :param details:    What to show the admin of the device, such as its vendor and model.
+        :raises TypeError: When the template or the details hold something which JSON has no place for, such as a ``datetime``.
         """
-        self._announcements[protocol, identifier] = {
+        announcement = {
             "protocol": protocol,
             "identifier": identifier,
             "details": details or {},
             "template": template,
         }
+        # Find out now whether it can be sent, rather than when the link does so. The copy keeps it as it is now.
+        self._announcements[protocol, identifier] = json.loads(json.dumps(announcement))
         self._answered.set()
 
     async def _update_devices(
         self, session: aiohttp.ClientSession, token: str, instructions: dict
     ) -> None:
-        """Announce the devices which wait for that, and ask what was decided if FlexMeasures says that something was.
+        """Announce devices which wait for that, and ask what was decided if FlexMeasures says that something was.
 
+        This takes one request for as many devices as fit, and leaves the others to the next check-in, which then follows at once.
+        So FlexMeasures keeps hearing from the connector, and gets its answers, also when there are many devices.
         A failure here is logged, and tried again after the next check-in, unless it is about the connection or the token, which is for a new session to solve.
         """
         try:
-            one_by_one = False
-            while self._announcements:
-                batch = self._next_announcements(1 if one_by_one else None)
-                try:
-                    states = await self._call_devices(
-                        session, token, "POST", {"devices": batch}
-                    )
-                except UnexpectedAnswer as exc:
-                    if exc.status not in (413, 422):
-                        raise
-                    if len(batch) > 1:
-                        # FlexMeasures refuses them all if there is something wrong with one of them, so find out which.
-                        one_by_one = True
-                        continue
-                    states = []
-                    _LOGGER.error(
-                        "FlexMeasures refused to take in %s device %r: %s",
-                        batch[0]["protocol"],
-                        batch[0]["identifier"],
-                        exc,
-                    )
-                for device in batch:
-                    key = (device["protocol"], device["identifier"])
-                    # Unless the device was announced anew in the meantime.
-                    if self._announcements.get(key) is device:
-                        del self._announcements[key]
-                self._keep_devices(states)
+            if self._announcements:
+                await self._announce_some(session, token)
+                if self._announcements:
+                    self._answered.set()
             decided_at = instructions.get("devices-decided-at")
             if decided_at is not None and decided_at != self._devices_decided_at:
                 self._keep_devices(await self._call_devices(session, token, "GET"))
@@ -336,13 +321,46 @@ class ConnectorLink:
                 exc,
             )
 
-    def _next_announcements(self, at_most: int | None) -> list[dict]:
+    async def _announce_some(self, session: aiohttp.ClientSession, token: str) -> None:
+        """Announce as many of the waiting devices as go in one request.
+
+        FlexMeasures refuses them all if there is something wrong with one of them.
+        Then the next request takes half as many, until the one is found, which is left out. After that, they take twice as many again.
+        """
+        batch = self._next_announcements()
+        try:
+            states = await self._call_devices(
+                session, token, "POST", {"devices": batch}
+            )
+        except UnexpectedAnswer as exc:
+            if exc.status not in (413, 422):
+                raise
+            if len(batch) > 1:
+                self._announce_at_most = len(batch) // 2
+                return
+            states = []
+            _LOGGER.error(
+                "FlexMeasures refused to take in %s device %r: %s",
+                batch[0]["protocol"],
+                batch[0]["identifier"],
+                exc,
+            )
+        else:
+            self._announce_at_most = min(
+                2 * self._announce_at_most, MAX_DEVICES_PER_REQUEST
+            )
+        for device in batch:
+            key = (device["protocol"], device["identifier"])
+            # Unless the device was announced anew in the meantime.
+            if self._announcements.get(key) is device:
+                del self._announcements[key]
+        self._keep_devices(states)
+
+    def _next_announcements(self) -> list[dict]:
         """The devices to announce in one request: as many as fit, and at least one."""
         batch: list[dict] = []
         size = 0
-        for device in list(self._announcements.values())[
-            : at_most or MAX_DEVICES_PER_REQUEST
-        ]:
+        for device in list(self._announcements.values())[: self._announce_at_most]:
             size += _size(device) + 2
             if batch and size > MAX_CHECK_IN_SIZE - 1024:
                 break

@@ -135,8 +135,10 @@ Some devices show up by themselves, such as a charge point which connects to an 
 ``announce`` returns at once, and the link sends the device with its next check-in, also after an outage.
 Once an admin approves the device, FlexMeasures creates the asset and sensors of the template, and ``on_device`` gets their IDs.
 It is called for each change, with a ``status`` of ``"approved"`` or ``"rejected"``, or of ``"pending"`` if the asset of an approved device was deleted.
-Announce a device each time it shows up, also after a restart of the connector: ``on_device`` then hears what was decided before. ``link.devices`` holds the latest state of each device.
-The asset type has to exist on the server. FlexMeasures refuses a template it cannot use, which the link logs as an error.
+Announce a device each time it shows up, so that FlexMeasures shows when it was last seen. ``link.devices`` holds the latest state of each device.
+After a restart of the connector, ``on_device`` hears once more of every device which was approved or rejected before, also of one which did not show up again yet.
+If ``on_device`` fails, the link logs that and does not call it again for the same decision, so try again there if it calls the FlexMeasures API, for example.
+The asset type has to exist on the server. FlexMeasures refuses a template it cannot use, which the link logs as an error, with the reason.
 With the attributes above, an ``AdapterHost`` for an adapter named ``ocpp`` recognises the asset as that of its device with the key ``CP001``.
 Devices which are paired by a code, as with S2, need no announcement.
 
