@@ -128,6 +128,7 @@ How much of that range a device gets depends on its ``DeviceInfo.control``:
 
 A producer steered by limits (a device whose capacity reaches no higher than zero, such as a PV panel) produces freely:
 its lower limit is its capacity low, such as ``[-8 kW, 0 kW]`` for a PV panel planned at -2 kW, so more sun than forecast is used rather than curtailed.
+That also goes for a plan that curtails it on purpose, such as when feeding in costs money: the loop does not hold the panel to that yet.
 
 A device whose schedule is missing (none served, none for this slot) or stale (``FailsafeGate.max_age`` after it was asked for, two hours by default)
 gets its safe limit, renewed for as long as that lasts.
