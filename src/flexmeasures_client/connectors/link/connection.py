@@ -60,6 +60,15 @@ TOKEN_REFUSALS = {
     "unauthorized": "FlexMeasures does not accept the connector's token anymore; it may have been paired again elsewhere.",
 }
 
+#: What FlexMeasures' answer to each request always holds. An answer without it is not from FlexMeasures,
+#: but such as the maintenance page of a proxy, which may come with a 200 too.
+ANSWER_KEYS = {
+    "/session/initiate": "pending_token",
+    "/session/confirm": "connector_id",
+    "/session/api-token": "api_token",
+    "/check-in": "requests",
+}
+
 #: FlexMeasures refuses a check-in larger than this many bytes.
 MAX_CHECK_IN_SIZE = 1024 * 1024
 
@@ -343,6 +352,10 @@ class ConnectorLink:
         """
         status, body = await post(session, self.origin, path, json=json, token=token)
         if status == 200:
+            if ANSWER_KEYS[path] not in body:
+                raise LinkUnavailable(
+                    f"{path} was answered with 200, but not by FlexMeasures (a proxy's maintenance page, perhaps)"
+                )
             return body, None
         error = body.get("error")
         if status == 401 and error == "revoked":

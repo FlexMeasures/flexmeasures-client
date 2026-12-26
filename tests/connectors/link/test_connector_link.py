@@ -463,6 +463,43 @@ async def test_a_failure_which_is_not_about_the_token_keeps_it(fm, store, answer
     await assert_connects(make_link(fm, store), fm)
 
 
+def maintenance_page() -> web.Response:
+    """What a proxy may answer while FlexMeasures is down, with a 200."""
+    return web.Response(text="<h1>Back soon</h1>", content_type="text/html")
+
+
+@pytest.mark.asyncio
+async def test_a_maintenance_page_does_not_confirm_a_token(fm, store):
+    """Else the connector drops the token which works, and somebody has to pair it again."""
+    await run_one_session(fm, store)
+    before = store.load()
+    fm.overrides["/session/confirm"] = maintenance_page
+    task = asyncio.create_task(make_link(fm, store).run())
+    await eventually(lambda: fm.paths().count("/session/confirm") >= 2)
+    await cancel(task)
+    assert store.load()["access_token"] == before["access_token"]
+    fm.overrides.clear()
+    fm.pending = None  # as it expires within a minute
+    await assert_connects(make_link(fm, store), fm)
+    assert fm.pairings == 1
+
+
+@pytest.mark.asyncio
+async def test_a_maintenance_page_is_no_check_in(fm, store):
+    link = make_link(fm, store)
+    task = asyncio.create_task(link.run())
+    try:
+        await fm.ask("GET", "/health")
+        fm.overrides["/check-in"] = maintenance_page
+        await eventually(lambda: not link.connected.is_set())
+        await link._answer({"id": "1", "path": "/health"})
+        fm.requests.clear()
+        await eventually(lambda: fm.paths().count("/check-in") >= 2)
+        assert [answer["id"] for answer in link._answers] == ["1"]
+    finally:
+        await cancel(task)
+
+
 @pytest.mark.asyncio
 async def test_tokens_are_not_sent_to_another_server(fm, store):
     await run_one_session(fm, store)
