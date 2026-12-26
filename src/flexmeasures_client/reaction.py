@@ -15,6 +15,7 @@ Signs are those of the schedule values: consumption positive, so import at the c
 This module is experimental, as the reaction rules are on the server: their format and this module's API may still change in a minor release, without a deprecation period.
 
 The rule functions (:func:`parse_reaction`, :func:`react`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
+So are :func:`phase_bounds` and :func:`phase_flows_after`, which need no rule: they bound a setpoint by the live flow on each phase of the connection.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
 :class:`Smoother` the window of recent samples, and :class:`ModePolicy` the operation mode the device is in.
@@ -30,6 +31,7 @@ import math
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from numbers import Real
 from typing import TypeVar
 
 import pandas as pd
@@ -51,6 +53,8 @@ __all__ = [
     "curve_slope",
     "group_bounds",
     "GroupLimit",
+    "phase_bounds",
+    "phase_flows_after",
     "convert_reaction_units",
     "ExitGate",
     "DriftGate",
@@ -68,6 +72,7 @@ Range = tuple[float, float]
 """One allowed range of a band, as ``(low, high)``; both sides are finite numbers."""
 
 Device = TypeVar("Device", bound=Hashable)
+Phase = TypeVar("Phase", bound=Hashable)
 
 
 #: The largest difference between two deviations of a curve that is still taken as one deviation: a jump, rather than a segment through a hole.
@@ -449,6 +454,12 @@ def cap_to_bounds(
 
     Pure and stateless.
     Where no range of the band reaches within the bounds, the nearest point of the band to them is taken, so the device never runs in a hole.
+    So the band decides how far a device can give way:
+    pass every power the device can run at, including off, rather than only what its curve reaches (:attr:`ReactionRule.band`).
+
+    Bounds with ``low`` above ``high`` leave no value that meets both, and are not refused here:
+    the result is then ``high``, as if there were no ``low``, or an edge of the band where ``high`` lies in a hole.
+    Check for them first, and see :func:`phase_bounds` for what to do instead.
     """
     if low <= value <= high and (not band or _contains(band, value)):
         return value
@@ -466,6 +477,158 @@ def cap_to_bounds(
         (edge for r in band for edge in r),
         key=lambda edge: max(low - edge, edge - high, 0.0),
     )
+
+
+def phase_bounds(
+    limits: Mapping[Phase, float | Range],
+    measured: Mapping[Phase, float],
+    power: float,
+    shares: Mapping[Phase, float],
+) -> Range:
+    """Return the lowest and highest setpoint of a device that keep each of its phases within its limits, given the flow measured on each phase of the connection.
+
+    Pure and stateless.
+    A phase's flow moves by the device's share on it for each unit that the device moves,
+    so the room left on the phase, divided by the share, is how far the device may move:
+
+        high = power + min over its phases of (highest flow − measured flow) / share
+        low  = power + max over its phases of (lowest flow − measured flow) / share
+
+    This needs no reaction rule and no plan, so it also covers loads that FlexMeasures does not know about.
+    Give the result to :func:`cap_to_bounds`, after the curve, with every power the device can run at as the band.
+    For several devices, see :func:`phase_flows_after`.
+
+    It replaces neither a fuse nor hardware load balancing: it acts only as fast as the controller measures, commands and gets a response.
+
+    **Conflicting phases.**
+    When one phase needs the device to go down and another needs it to go up by more than there is room for, no setpoint keeps both within their limits,
+    and ``low`` comes out above ``high``.
+    Check for that before capping, as :func:`cap_to_bounds` would favour ``high``.
+    The recommended answer is to cap the device's present power, rather than the curve's value, to the bounds the other way around::
+
+        if low > high:
+            setpoint = cap_to_bounds(power, high, low, band)
+
+    That relieves one phase as far as the other has room, and keeps the device where it is when both are over their limits already,
+    so it makes no phase worse (unless a hole in the band is in the way).
+    What remains is for devices on fewer phases to solve.
+
+    **Units and signs.**
+    Consumption is positive, so import is positive and export negative, for flows, limits and the device alike.
+    Any unit will do, such as amperes or kilowatts, as long as limits and measured flows share one,
+    and ``power`` is in the unit of the setpoint, with ``shares`` in units of flow per unit of setpoint:
+
+    - in kilowatts, a balanced three-phase device has a share of 1/3 on each phase, and a single-phase device a share of 1 on its phase;
+    - in amperes, with a setpoint in amperes per phase, as chargers take it, a balanced three-phase device has a share of 1 on each phase.
+
+    :param limits:      Per phase of the connection, the largest flow in either direction, or a ``(lowest, highest)`` pair where import and export differ; an infinite side does not limit.
+    :param measured:    Per phase of the connection, the flow measured on it, of everything on the phase, including the device.
+    :param power:       The device's own flow, from the same moment as ``measured``: what it runs at, not its setpoint.
+    :param shares:      Per phase of the connection (which need not be the phase of that name at the device), how much its flow changes for each unit the device changes.
+                        A phase with a share of 0, or left out, is ignored, also when its flow is unknown.
+    :returns:           ``(low, high)``, with ``low`` above ``high`` when phases conflict.
+    :raises ValueError: When a share is negative or no share is above 0, when a phase with a share lacks a limit or a measured flow,
+                        or when a number is missing, NaN, or (except for a limit) infinite.
+    """
+    power = _finite(power, "the device's power")
+    low, high = -math.inf, math.inf
+    for phase, share in _used_shares(shares).items():
+        lowest, highest = _phase_limit(limits, phase)
+        flow = _phase_flow(measured, phase)
+        low = max(low, power + (lowest - flow) / share)
+        high = min(high, power + (highest - flow) / share)
+    return low, high
+
+
+def phase_flows_after(
+    measured: Mapping[Phase, float], move: float, shares: Mapping[Phase, float]
+) -> dict[Phase, float]:
+    """Return the flow per phase once a device has made a move, to bound the next device with.
+
+    Pure and stateless.
+    Walk the devices in the order in which they react, and count each move just commanded before bounding the next device,
+    so that no two devices take the same room, nor both make up for the same overload::
+
+        flows = measured
+        for device in order:
+            low, high = phase_bounds(limits, flows, power[device], shares[device])
+            ...  # the setpoint from the curve, capped to these bounds
+            flows = phase_flows_after(flows, setpoint - power[device], shares[device])
+
+    Start each walk from a new measurement, as the moves counted in the previous walk are in it once the devices have made them.
+    Count a move of 0 for a device that does not follow its setpoints: relief that never comes would hide the overload from the devices after it.
+
+    :param measured:    Per phase of the connection, the flow measured on it, or as returned for the previous device.
+    :param move:        The device's setpoint less its own flow, as given to :func:`phase_bounds`.
+    :param shares:      The device's share per phase of the connection, as for :func:`phase_bounds`.
+    :returns:           A new mapping, with the phases without a share as they were.
+    :raises ValueError: As for :func:`phase_bounds`.
+    """
+    move = _finite(move, "the device's move")
+    flows = dict(measured)
+    for phase, share in _used_shares(shares).items():
+        flows[phase] = _phase_flow(measured, phase) + share * move
+    return flows
+
+
+def _finite(value: object, what: str) -> float:
+    """Return a number given by the caller as a float, refusing a missing, NaN or infinite one."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"Expected a number for {what}, but got {value!r}.")
+    if not math.isfinite(value):
+        raise ValueError(f"Expected a finite number for {what}, but got {value!r}.")
+    return float(value)
+
+
+def _used_shares(shares: Mapping[Phase, float]) -> dict[Phase, float]:
+    """Return the shares above 0, after checking all of them."""
+    used = {}
+    for phase, value in shares.items():
+        share = _finite(value, f"the share on phase {phase!r}")
+        if share < 0:
+            raise ValueError(
+                f"The share on phase {phase!r} should not be negative, but got {value!r}."
+            )
+        if share > 0:
+            used[phase] = share
+    if not used:
+        # Without a phase, nothing would bound the device, which would silently switch the guard off.
+        raise ValueError(
+            "The device should have a share above 0 on at least one phase."
+        )
+    return used
+
+
+def _phase_flow(measured: Mapping[Phase, float], phase: Phase) -> float:
+    """Return the flow measured on a phase that the device is on."""
+    if phase not in measured:
+        raise ValueError(
+            f"The device has a share on phase {phase!r}, which has no measured flow."
+        )
+    return _finite(measured[phase], f"the measured flow on phase {phase!r}")
+
+
+def _phase_limit(limits: Mapping[Phase, float | Range], phase: Phase) -> Range:
+    """Return the lowest and highest flow allowed on a phase that the device is on; either may be infinite."""
+    if phase not in limits:
+        raise ValueError(
+            f"The device has a share on phase {phase!r}, which has no limit."
+        )
+    limit = limits[phase]
+    sides = tuple(limit) if isinstance(limit, (tuple, list)) else (limit,)
+    if len(sides) not in (1, 2) or any(
+        isinstance(side, bool) or not isinstance(side, Real) or math.isnan(side)
+        for side in sides
+    ):
+        raise ValueError(
+            f"The limit on phase {phase!r} should be a number or a (lowest, highest) pair, but got {limit!r}."
+        )
+    low, high = (-sides[0], sides[0]) if len(sides) == 1 else sides
+    if low > high or low == math.inf or high == -math.inf:
+        raise ValueError(
+            f"The limit on phase {phase!r} should be 0 or more, or a pair with the lowest flow first, but got {limit!r}."
+        )
+    return float(low), float(high)
 
 
 def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...]:
