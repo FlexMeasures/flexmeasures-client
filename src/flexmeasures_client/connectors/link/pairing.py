@@ -18,7 +18,7 @@ import secrets
 import aiohttp
 
 from flexmeasures_client.connectors.link.errors import LinkUnavailable, PairingRefused
-from flexmeasures_client.connectors.link.transport import describe, post, token_from
+from flexmeasures_client.connectors.link.transport import call, describe, token_from
 
 #: Characters of an installation code: no 0/O or 1/I/L, so that a code read aloud or typed is not misread.
 CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
@@ -136,7 +136,7 @@ async def pair(
 async def _step(
     session: aiohttp.ClientSession, origin: str, path: str, json: dict
 ) -> dict:
-    status, body = await post(session, origin, path, json=json)
+    status, body = await call(session, origin, path, json=json)
     if status == 200:
         return body
     if body.get("error") in REFUSALS:

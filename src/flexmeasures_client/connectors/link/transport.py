@@ -86,20 +86,21 @@ def open_session(ssl_context: ssl.SSLContext) -> aiohttp.ClientSession:
     )
 
 
-async def post(
+async def call(
     session: aiohttp.ClientSession,
     origin: str,
     path: str,
     json: Any = None,
     token: str | None = None,
+    method: str = "POST",
 ) -> tuple[int, dict]:
-    """Post to the connector link API, and return the status and the JSON object answered (empty if there is none).
+    """Send a request to the connector link API, and return the status and the JSON object answered (empty if there is none).
 
     :raises LinkUnavailable: On a redirect, as another server could then send admin requests.
     """
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with session.post(
-        origin + API + path, json=json, headers=headers, allow_redirects=False
+    async with session.request(
+        method, origin + API + path, json=json, headers=headers, allow_redirects=False
     ) as response:
         if 300 <= response.status < 400:
             raise LinkUnavailable(

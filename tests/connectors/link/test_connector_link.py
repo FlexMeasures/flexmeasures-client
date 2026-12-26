@@ -13,7 +13,6 @@ import subprocess
 import time
 
 import pytest
-import pytest_asyncio
 from aiohttp import web
 
 from flexmeasures_client.connectors.daemon import Backoff
@@ -44,23 +43,6 @@ async def dispatcher(method, path, body):
     if path == "/large":
         return 200, "x" * 600 * 1024
     return 404, {"error": "not_found"}
-
-
-@pytest_asyncio.fixture
-async def fm():
-    fake = await FakeFlexMeasures().start()
-    yield fake
-    await fake.stop()
-
-
-@pytest.fixture(autouse=True)
-def allow_quick_check_ins(monkeypatch):
-    monkeypatch.setattr(connection, "MIN_CHECK_IN_INTERVAL", 0.01)
-
-
-@pytest.fixture
-def store(tmp_path) -> TokenStore:
-    return TokenStore(tmp_path / "state" / "link.json")
 
 
 def make_link(fm: FakeFlexMeasures, store: TokenStore, **kwargs) -> ConnectorLink:

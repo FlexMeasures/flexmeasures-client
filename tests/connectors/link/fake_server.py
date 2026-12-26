@@ -63,6 +63,10 @@ class FakeFlexMeasures:
         #: Requests for the connector to pick up, and what it reported and answered.
         self.waiting: list[Any] = []
         self.reports: list[dict] = []
+        #: The devices which the connector announced, by protocol and identifier, and when one was last decided on.
+        self.devices: dict[tuple[str, str], dict] = {}
+        self.decided_at: str | None = None
+        self.announcements: list[list[dict]] = []
         self.revoked = False
         self.replies: dict[str, asyncio.Future] = {}
         self.runner: web.AppRunner | None = None
@@ -82,6 +86,8 @@ class FakeFlexMeasures:
         app.router.add_post(API + "/session/api-token", self.renew_api_token)
         app.router.add_get("/api/v3_0/assets/types", self.asset_types)
         app.router.add_post(API + "/check-in", self.check_in)
+        app.router.add_post(API + "/devices", self.post_devices)
+        app.router.add_get(API + "/devices", self.get_devices)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=self.ssl_context)
@@ -202,8 +208,46 @@ class FakeFlexMeasures:
             )
         requests, self.waiting = self.waiting, []
         return web.json_response(
-            {"requests": requests, "next-check-in": self.next_check_in}
+            {
+                "requests": requests,
+                "next-check-in": self.next_check_in,
+                "devices-decided-at": self.decided_at,
+            }
         )
+
+    async def post_devices(self, request):
+        """Take in the devices, and refuse them all if there is one without an asset type."""
+        refused = self._refuse_access_token(request)
+        if refused is not None:
+            return refused
+        devices = (await request.json())["devices"]
+        self.announcements.append(devices)
+        if not all("asset-type" in device["template"] for device in devices):
+            return refusal(422, "invalid_devices")
+        states = [
+            self.devices.setdefault(
+                (device["protocol"], device["identifier"]),
+                {
+                    "protocol": device["protocol"],
+                    "identifier": device["identifier"],
+                    "status": "pending",
+                    "asset-id": None,
+                    "sensors": {},
+                },
+            )
+            for device in devices
+        ]
+        return web.json_response({"devices": states})
+
+    async def get_devices(self, request):
+        refused = self._refuse_access_token(request)
+        if refused is not None:
+            return refused
+        return web.json_response({"devices": list(self.devices.values())})
+
+    def decide(self, protocol: str, identifier: str, **state) -> None:
+        self.devices[protocol, identifier].update(state)
+        self.decided_at = f"decision {uuid.uuid4()}"
 
     async def ask(self, method: str, path: str, body=None, timeout: float = 5):
         """Leave an admin request for the connector, and return the status and body it answers."""

@@ -110,6 +110,36 @@ It needs no email and password: before each request, it asks the link for a toke
 While there is no token, as FlexMeasures is out of reach, the connector is not paired yet, or FlexMeasures revoked it, a call raises a ``ConnectionError``. Catch it, and try again in the next round.
 The connector's user is a member of the organisation: it can read and create assets and sensors, post data and trigger schedules, but it cannot delete data or change sensors.
 
+Some devices show up by themselves, such as a charge point which connects to an OCPP connector. Announce those, so that an admin can approve them on the connector's page in FlexMeasures:
+
+.. code-block:: python
+
+    async def use(device):
+        if device.approved:
+            start_recording(device.identifier, power_sensor_id=device.sensors["power"])
+
+    link = ConnectorLink(..., on_device=use)
+
+    link.announce(
+        "ocpp",
+        "CP001",
+        template={
+            "asset-type": "one-way_evse",
+            "name": "Charge point CP001",
+            "attributes": {"ocpp": {"device-key": "CP001"}},
+            "sensors": [{"name": "power", "unit": "kW", "event-resolution": "PT15M"}],
+        },
+        details={"vendor": "ACME", "model": "Wallbox 11"},
+    )
+
+``announce`` returns at once, and the link sends the device with its next check-in, also after an outage.
+Once an admin approves the device, FlexMeasures creates the asset and sensors of the template, and ``on_device`` gets their IDs.
+It is called for each change, with a ``status`` of ``"approved"`` or ``"rejected"``, or of ``"pending"`` if the asset of an approved device was deleted.
+Announce a device each time it shows up, also after a restart of the connector: ``on_device`` then hears what was decided before. ``link.devices`` holds the latest state of each device.
+The asset type has to exist on the server. FlexMeasures refuses a template it cannot use, which the link logs as an error.
+With the attributes above, an ``AdapterHost`` for an adapter named ``ocpp`` recognises the asset as that of its device with the key ``CP001``.
+Devices which are paired by a code, as with S2, need no announcement.
+
 How the link is kept safe:
 
 - The connector proves that it knows the installation code without sending it, and only after the server has proven the same for the address the connector dialled.
