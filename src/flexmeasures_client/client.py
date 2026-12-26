@@ -1515,6 +1515,10 @@ class FlexMeasuresClient:
 
         :raises ValueError: When such a client can see several organisations, or none.
         """
+        users, status = await self.request(uri="users", method="GET")
+        check_for_status(status, 200)
+
+        # Only now, as the first request may have asked for the email in the terminal.
         if self.email is None:
             accounts, status = await self.request(uri="accounts", method="GET")
             check_for_status(status, 200)
@@ -1527,9 +1531,6 @@ class FlexMeasuresClient:
                     f"Without an email, the client cannot tell which of the {len(accounts)} organisations it can see is its own."
                 )
             return accounts[0]
-
-        users, status = await self.request(uri="users", method="GET")
-        check_for_status(status, 200)
 
         account_id = None
         for user in users:
@@ -1555,15 +1556,21 @@ class FlexMeasuresClient:
                     "name": "toy-user",
                 }
 
-        :raises ValueError: When the client logs in without an email, such as with a refresh token, as it then does not know which user it is.
-        """
-        if self.email is None:
-            raise ValueError(
-                "Without an email, the client cannot tell which user it is."
-            )
+        A client which logs in without an email, such as with a refresh token, does not know which user it is.
+        It gets the user it can see, if that is only one.
 
+        :raises ValueError: When such a client can see several users, or none.
+        """
         users, status = await self.request(uri="users", method="GET")
         check_for_status(status, 200)
+
+        # Only now, as the first request may have asked for the email in the terminal.
+        if self.email is None:
+            if len(users) != 1:
+                raise ValueError(
+                    f"Without an email, the client cannot tell which of the {len(users)} users it can see it is."
+                )
+            return users[0]
 
         user = None
         for user in users:
