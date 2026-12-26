@@ -683,6 +683,16 @@ def test_the_server_says_when_to_check_in_again_within_bounds(
 
 
 @pytest.mark.asyncio
+async def test_no_connection_stays_open_between_check_ins(fm, store):
+    task = asyncio.create_task(make_link(fm, store).run())
+    try:
+        await eventually(lambda: fm.paths().count("/check-in") >= 3)
+        assert len(set(fm.client_ports)) == len(fm.client_ports)
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
 async def test_an_answer_does_not_wait_for_the_next_check_in(fm, store):
     fm.next_check_in = 60
     task = asyncio.create_task(make_link(fm, store).run())

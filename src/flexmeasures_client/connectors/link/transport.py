@@ -73,10 +73,14 @@ def _is_loopback(host: str) -> bool:
 
 
 def open_session(ssl_context: ssl.SSLContext) -> aiohttp.ClientSession:
-    """An HTTP session which verifies certificates as the TLS settings say."""
-    # Always a context, as older aiohttp versions take ``ssl=True`` for "do not verify".
+    """An HTTP session which verifies certificates as the TLS settings say, and opens a connection per request.
+
+    An idle connection may be closed by the server just as the next check-in is sent, which aiohttp does not send again, as it is a POST.
+    That happens over and over if the server keeps connections for as long as there is between check-ins.
+    """
     return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(ssl=ssl_context),
+        # Always a context, as older aiohttp versions take ``ssl=True`` for "do not verify".
+        connector=aiohttp.TCPConnector(ssl=ssl_context, force_close=True),
         cookie_jar=aiohttp.DummyCookieJar(),
         timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
     )

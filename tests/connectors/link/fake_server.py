@@ -55,6 +55,8 @@ class FakeFlexMeasures:
         self.overrides: dict[str, Callable[[], web.StreamResponse]] = {}
         #: Every request: its path below the API's root, its body as text, and its bearer token.
         self.requests: list[tuple[str, str, str]] = []
+        #: The client's port of every request, which tells connections apart.
+        self.client_ports: list[int] = []
         #: Requests for the connector to pick up, and what it reported and answered.
         self.waiting: list[Any] = []
         self.reports: list[dict] = []
@@ -91,6 +93,7 @@ class FakeFlexMeasures:
     async def _watch(self, request, handler):
         path = request.path.removeprefix(API)
         self.requests.append((path, await request.text(), self._bearer(request)))
+        self.client_ports.append(request.transport.get_extra_info("peername")[1])
         override = self.overrides.get(path)
         return override() if override else await handler(request)
 
