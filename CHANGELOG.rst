@@ -25,7 +25,7 @@ Added
 Fixed
 -----
 
-* A device whose residual lies right at a jump of its reaction curve gets the setpoint on the side of zero deviation, also if a rounding error puts the residual just past the jump. This matters where a device earlier in the chain keeps it there, such as a solar panel that is curtailed at the site's capacity [`#XXX <https://github.com/FlexMeasures/flexmeasures-client/pull/XXX>`__]
+* A device whose residual lies right at a jump of its reaction curve gets the setpoint on the side of zero deviation, also if a rounding error puts the residual just past the jump. This matters where a device earlier in the chain keeps it there, such as a solar panel that is curtailed at the site's capacity [`#319 <https://github.com/FlexMeasures/flexmeasures-client/pull/319>`__]
 
 v0.11.0 | 2026-12-14
 ====================
