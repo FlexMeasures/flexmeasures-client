@@ -724,6 +724,28 @@ async def test_a_report_which_takes_too_long_is_left_out(fm, store, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_slow_reports_together_take_no_longer_than_one(fm, store, monkeypatch):
+    """Otherwise, a few hanging handlers have FlexMeasures think that the connector is gone."""
+    monkeypatch.setattr(connection, "REPORT_TIMEOUT", 0.3)
+
+    async def hangs(method, path, body):
+        await asyncio.sleep(60)
+
+    link = make_link(fm, store)
+    link.dispatcher = hangs
+    link._reported_paths = [f"/{number}" for number in range(5)]
+    start = time.monotonic()
+    body, _ = await link._check_in_body()
+    assert time.monotonic() - start < 0.9
+    assert [report["status"] for report in body["reports"].values()] == [500] * 5
+
+
+def test_reports_leave_time_for_an_answer_to_arrive():
+    """FlexMeasures waits 10 seconds for an answer, which may have to wait for the reports of two check-ins."""
+    assert 2 * connection.REPORT_TIMEOUT < 10
+
+
+@pytest.mark.asyncio
 async def test_answers_are_kept_until_the_server_got_them(fm, store):
     task = asyncio.create_task(make_link(fm, store).run())
     try:

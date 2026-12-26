@@ -47,8 +47,9 @@ SESSION_LIFETIME = 24 * 3600
 CHECK_IN_INTERVAL = 10.0
 #: The shortest and longest time between check-ins which a server can ask for, in seconds.
 MIN_CHECK_IN_INTERVAL, MAX_CHECK_IN_INTERVAL = 0.5, 3600.0
-#: Seconds a handler gets to answer what is reported at every check-in, as the check-in waits for it.
-REPORT_TIMEOUT = 10.0
+#: Seconds the handlers get to answer what is reported at every check-in, as the check-in waits for them.
+#: This stays well below the 10 seconds which FlexMeasures gives an answer to arrive.
+REPORT_TIMEOUT = 3.0
 
 #: The errors with which FlexMeasures says that a token is of no use anymore.
 #: Any other failure, such as a 503 or a proxy's own 401, says nothing about the token, so it is kept.
@@ -225,8 +226,14 @@ class ConnectorLink:
             answers.append(answer)
         size = _size(answers)
         reports = {}
-        for path in self._reported_paths:
-            report = await self._dispatch("GET", path, None, REPORT_TIMEOUT)
+        # All at once, so that slow handlers together take no longer than one of them.
+        made = await asyncio.gather(
+            *(
+                self._dispatch("GET", path, None, REPORT_TIMEOUT)
+                for path in self._reported_paths
+            )
+        )
+        for path, report in zip(self._reported_paths, made):
             if size + _size({path: report}) > MAX_CHECK_IN_SIZE - 1024:
                 _LOGGER.error("What to report on %s does not fit in a check-in.", path)
                 report = _failure(AnswerTooLarge())
@@ -373,9 +380,10 @@ class ConnectorLink:
 
         A paired connector gets one also while it does not check in.
 
-        :param refresh:          Whether to ask for a fresh token anyway, such as after the API refused the last one.
-        :returns:                The token.
-        :raises LinkUnavailable: When the connector is not paired (yet), or FlexMeasures cannot be reached or hands out no token.
+        :param refresh:           Whether to ask for a fresh token anyway, such as after the API refused the last one.
+        :returns:                 The token.
+        :raises LinkUnavailable:  When the connector is not paired (yet), or FlexMeasures cannot be reached or hands out no token.
+        :raises ConnectorRevoked: When FlexMeasures revoked the connector, which also ends the link.
         """
         async with self._token_lock:
             fresh = (

@@ -77,7 +77,8 @@ Give the connector that code and the address of the server:
 ``answer`` is the dispatcher: it gets each request's method, path and JSON body, and returns a status and a JSON body.
 An answer can have up to 512 KiB of JSON; a larger one becomes a 500.
 At each check-in, the link also reports what ``answer`` says to ``GET /health`` and to the other paths FlexMeasures wants to show, such as ``GET /devices``.
-So these are called often: have them answer from memory, within 10 seconds at most.
+So these are called often: have them answer from memory.
+A report which takes longer than 3 seconds counts as failed.
 Any other request runs on its own, and its answer is sent as soon as it is there.
 
 The server decides how often the connector checks in: by default every 10 seconds, and every second while somebody has the connector's page open or waits for it.
