@@ -10,7 +10,7 @@ import socket
 import sys
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
@@ -240,7 +240,13 @@ def _describe_failed_job(job_id: str, job: dict) -> str:
 
 @dataclass
 class FlexMeasuresClient:
-    """Main class for connecting to the FlexMeasures API."""
+    """Main class for connecting to the FlexMeasures API.
+
+    The client logs in with ``email`` and ``password``, or with a ``refresh_token``.
+    With an ``access_token_provider``, it does not log in, but asks for a token:
+    before each request, and once more, for a fresh one, when the server refuses it.
+    So a connector can use its own user, see ``ConnectorLink.flexmeasures_client``.
+    """
 
     password: str | None = field(default=None, repr=False)
     email: str | None = None
@@ -254,6 +260,11 @@ class FlexMeasuresClient:
     refresh_token: str | None = field(default=None, repr=False, kw_only=True)
     # Called with each new refresh token, and with None when the server rejected the refresh token, so that a stored copy can be removed.
     refresh_token_callback: Callable[[str | None], None] | None = field(
+        default=None, repr=False, kw_only=True
+    )
+    # Called as ``await access_token_provider(refresh)``, where ``refresh`` tells that the server refused the last token.
+    # Whatever it raises becomes a ConnectionError, as without a token the server cannot be used for now.
+    access_token_provider: Callable[[bool], Awaitable[str]] | None = field(
         default=None, repr=False, kw_only=True
     )
     _auth_lock: asyncio.Lock = field(
@@ -338,6 +349,13 @@ class FlexMeasuresClient:
                 ),
             ),
         )
+
+        if self.access_token_provider is not None and any(
+            (self.email, self.password, self.access_token, self.refresh_token)
+        ):
+            raise ValueError(
+                "Pass either an access_token_provider, or what to log in with (email, password, access_token or refresh_token)."
+            )
 
         if self.session is None:
             self.session = ClientSession()
@@ -716,7 +734,9 @@ class FlexMeasuresClient:
         headers = dict(CONTENT_TYPE_HEADERS) | {CLIENT_VERSION_HEADER: client_version}
         if include_auth:
             access_token = self.access_token
-            if access_token is None:
+            if self.access_token_provider is not None:
+                access_token = await self._provided_token(refresh=False)
+            elif access_token is None:
                 access_token = await self._authenticate(None)
             elif self._access_token_expires_soon():
                 access_token = await self._renew_access_token(access_token)
@@ -765,11 +785,27 @@ class FlexMeasuresClient:
             )
             return access_token
 
+    async def _provided_token(self, refresh: bool) -> str:
+        """Ask the access_token_provider for a token.
+
+        :raises ConnectionError: When it raised anything.
+        """
+        assert self.access_token_provider is not None
+        try:
+            self.access_token = await self.access_token_provider(refresh)
+        except Exception as exception:
+            raise ConnectionError(
+                f"There is no access token to call the API with: {type(exception).__name__}: {exception}"
+            ) from exception
+        return self.access_token
+
     async def _authenticate(self, previous_token: str | None) -> str:
         """Refresh or log in once, even when several requests receive a 401."""
         async with self._auth_lock:
             if self.access_token is not None and self.access_token != previous_token:
                 return self.access_token
+            if self.access_token_provider is not None:
+                return await self._provided_token(refresh=True)
             if self.use_refresh_tokens and self.refresh_token:
                 response, status = await self._exchange_refresh_token(
                     self.refresh_token
