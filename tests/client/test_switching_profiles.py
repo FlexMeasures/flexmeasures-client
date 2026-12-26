@@ -81,6 +81,30 @@ def test_a_band_without_the_current_side_forces_the_plans_mode():
     assert mode.observe(at(10), -2.0) == 0.0
 
 
+def test_new_rules_without_the_current_mode_wait_for_the_timing_limits():
+    """With ``timing_at_slot_start``, a band that drops the current mode does not switch the device within its least gap."""
+    mode = policy(min_gap=timedelta(seconds=120), timing_at_slot_start=True)
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), -2.0)
+    assert mode.current == DISCHARGING
+    # New rules 10 s after the switch: the state of charge leaves no room to discharge.
+    mode.start_slot(0.0, [(0.0, 0.0), (1.4, 5.6)])
+    assert mode.current == DISCHARGING and mode.slot_start_changes == 0
+    assert mode.observe(at(10), 0.0) == pytest.approx(-1.4)
+    assert mode.kept_at(at(60), 3.0, [(0.0, 0.0), (1.4, 5.6)]) == pytest.approx(-1.4)
+    # Once the least gap has passed, the device leaves for the band's mode nearest the raw value.
+    assert mode.observe(at(119), 0.0) == pytest.approx(-1.4)
+    assert mode.observe(at(120), 0.0) == 0.0
+    assert mode.current == IDLE and mode.switches == 2
+
+
+def test_switching_profiles_keep_their_timing_limits_under_new_rules():
+    assert switching_profile("ev-charger").mode_policy("kW").timing_at_slot_start
+    assert (
+        not switching_profile("hold-plan-mode").mode_policy("kW").timing_at_slot_start
+    )
+
+
 def test_the_least_gap_counts_from_any_change_a_slot_starts_included():
     mode = policy(min_gap=timedelta(seconds=120), at_slot_start="plan")
     mode.start_slot(-2.0, BAND)
