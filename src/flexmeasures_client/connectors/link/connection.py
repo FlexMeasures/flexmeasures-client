@@ -306,9 +306,7 @@ class ConnectorLink:
             state = self._state()
             if state.get("revoked"):
                 # Which ``api_token`` heard while we waited for it, and then dropped the tokens.
-                raise ConnectorRevoked(
-                    f"FlexMeasures at {self.origin} revoked this connector."
-                )
+                raise self._revoked()
             pending = state.get("pending_token")
             errors = []
             if pending:
@@ -355,8 +353,8 @@ class ConnectorLink:
     ) -> tuple[dict | None, str | None]:
         """Post with this token, and return the answer, or None and the error with which FlexMeasures refused the token.
 
-        :raises ConnectorRevoked: When FlexMeasures revoked the connector.
-        :raises LinkUnavailable:  On any other failure, which leaves open whether the token works.
+        :raises ConnectorRevoked: When FlexMeasures revoked the connector, and no unused installation code is configured.
+        :raises LinkUnavailable:  When there is one, so that the link pairs again, and on any other failure, which leaves open whether the token works.
         """
         status, body = await post(session, self.origin, path, json=json, token=token)
         if status == 200:
@@ -369,12 +367,17 @@ class ConnectorLink:
         if status == 401 and error == "revoked":
             self._update(revoked=True, access_token=None, pending_token=None)
             self._api_token = None
-            raise ConnectorRevoked(
-                f"FlexMeasures at {self.origin} revoked this connector."
-            )
+            raise self._revoked()
         if status == 401 and error in TOKEN_REFUSALS:
             return None, error
         raise LinkUnavailable(f"{path} was answered with {describe(status, body)}")
+
+    def _revoked(self) -> ConnectorRevoked | LinkUnavailable:
+        """What to raise on a revocation: the link goes on if it can pair again, as when the connector was off while it was revoked, and then got a new code."""
+        message = f"FlexMeasures at {self.origin} revoked this connector."
+        if self._has_unused_code(self._state()):
+            return LinkUnavailable(f"{message} Pairing again.")
+        return ConnectorRevoked(message)
 
     def _confirmed(self, token: str, details: dict) -> str:
         self._update(access_token=token, pending_token=None)

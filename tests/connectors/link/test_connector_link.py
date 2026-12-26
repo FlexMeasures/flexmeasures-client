@@ -542,6 +542,23 @@ async def test_revoked_stops_the_link_for_good_until_registered_again(fm, store)
     await assert_connects(make_link(fm, store, installation_code=OTHER_CODE), fm)
 
 
+@pytest.mark.parametrize("api_token_hears_first", [False, True])
+@pytest.mark.asyncio
+async def test_a_connector_revoked_while_it_was_off_pairs_with_a_new_code(
+    fm, store, api_token_hears_first
+):
+    """Without having to start it twice."""
+    await run_one_session(fm, store)
+    fm.revoke()
+    fm.hand_out(OTHER_CODE)
+    link = make_link(fm, store, installation_code=OTHER_CODE)
+    asked = [link.api_token()] if api_token_hears_first else []
+    asking = asyncio.gather(*asked, return_exceptions=True)
+    await assert_connects(link, fm)
+    await asking
+    assert fm.pairings == 2
+
+
 @pytest.mark.parametrize(
     "error, reason",
     [
