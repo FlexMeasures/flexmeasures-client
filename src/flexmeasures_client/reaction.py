@@ -660,7 +660,7 @@ def curve_at(
 ) -> float:
     """Return the setpoint a curve gives for a residual: a pure function of the residual.
 
-    Linear between two points, flat beyond the first and last; a repeated deviation is a jump, and right at it the setpoint on the side of zero deviation applies.
+    Linear between two points, flat beyond the first and last; a repeated deviation is a jump, and right at it (within :data:`CURVE_JUMP_TOLERANCE`) the setpoint on the side of zero deviation applies.
     A jump at exactly zero deviation has no such side: there, the setpoint nearest the plan applies, so the device keeps to its plan, as FlexMeasures evaluates it.
     Without a plan, it is the first of the jump's points.
     Mode hysteresis is not the curve's: the device's :class:`ModePolicy` owns it (its dwell and timing limits).
@@ -671,6 +671,12 @@ def curve_at(
     :param plan:     The device's schedule value, in the curve's unit; needed only for a jump at exactly zero deviation.
     :returns:        The setpoint.
     """
+    # A device before this one may move just enough to keep the residual right at a jump, so a rounding error must not decide the side.
+    at = [
+        i for i, (d, _) in enumerate(curve) if abs(d - residual) <= CURVE_JUMP_TOLERANCE
+    ]
+    if len(at) > 1:
+        residual = curve[at[0]][0]
     if residual < curve[0][0]:
         return curve[0][1]
     if residual > curve[-1][0]:
