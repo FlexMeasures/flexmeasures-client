@@ -148,7 +148,7 @@ class AdapterHost:
 
     :param client:                  The client to reach FlexMeasures with.
     :param parent_asset_id:         The asset (such as the site) under which device assets are created; top-level assets when ``None``.
-    :param account_id:              The organisation account to create device assets in; the current user's when ``None``.
+    :param account_id:              The organisation account to create device assets in; by default, the one which owns the parent asset, or else the current user's.
     :param sensor_unit:             The power unit of the device sensors, and of the values posted to them.
     :param resolution:              The resolution of the devices' planned power and forecast sensors; forecasts are resampled to it.
     :param sensor_timezone:         The timezone given to new sensors.
@@ -417,7 +417,7 @@ class AdapterHost:
                 name = f"{info.name} ({info.key})"
             asset = await self.client.add_asset(
                 name=name,
-                account_id=await self._account_id(),
+                account_id=await self._account_id(assets),
                 generic_asset_type_id=await self._asset_type_id(info.kind),
                 parent_asset_id=self.parent_asset_id,
                 attributes=attributes,
@@ -453,8 +453,16 @@ class AdapterHost:
             )
         return asset["id"]
 
-    async def _account_id(self) -> int:
+    async def _account_id(self, assets: Sequence[Mapping]) -> int:
+        """The organisation to create a device's asset in: that of the site it goes under, whoever this client logs in as."""
         if self.account_id is None:
+            for asset in assets:
+                if (
+                    asset["id"] == self.parent_asset_id
+                    and asset.get("account_id") is not None
+                ):
+                    # Not kept, as the site can move to another organisation.
+                    return asset["account_id"]
             account = await self.client.get_account()
             if not account:
                 raise ValueError(
