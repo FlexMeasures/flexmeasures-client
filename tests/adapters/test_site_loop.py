@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -438,3 +439,25 @@ async def test_a_device_that_is_unregistered_or_changes_its_capacity(site):
     site.seed("ev", [3.0] * SLOTS, band=[[0.0, 11.0]])
     await site.tick(timedelta(minutes=30))
     assert site.adapter.last("ev")[0].bounds("kW") == (0, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_request_made_during_a_slow_start_waits_for_it(site, monkeypatch):
+    fetch, arrive = SiteLoop._fetch, asyncio.Event()
+
+    async def slow_fetch(self, now):
+        await arrive.wait()
+        return await fetch(self, now)
+
+    monkeypatch.setattr(SiteLoop, "_fetch", slow_fetch)
+    start = asyncio.create_task(site.start())
+    while not (hasattr(site, "loop") and site.loop.requests):
+        await asyncio.sleep(0.01)
+    site.clock.now = T0 + timedelta(minutes=2)
+    site.loop.request("car")
+    await asyncio.sleep(0.01)
+    assert [reason for _, reason in site.loop.requests] == ["start"]
+    arrive.set()
+    await start
+    await site.tick(timedelta(minutes=2, seconds=10))
+    assert [reason for _, reason in site.loop.requests] == ["start", "car"]

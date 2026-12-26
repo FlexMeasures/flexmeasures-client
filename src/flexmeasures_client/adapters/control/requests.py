@@ -45,7 +45,7 @@ class _Requests(_LoopBase):
     def _maybe_replan(self, now: datetime) -> None:
         if not self._pending or not self._running:
             return
-        if self._task is not None and not self._task.done():
+        if self._in_flight or (self._task is not None and not self._task.done()):
             return
         if not self.budget.allows(now):
             return
@@ -103,6 +103,7 @@ class _Requests(_LoopBase):
         self.requests.append((now, reason))
         self._last_request_at = now
         self.budget.spend(now)
+        self._in_flight += 1
         try:
             served = await self._fetch(now)
         except _REQUEST_FAILURES as exc:
@@ -111,6 +112,8 @@ class _Requests(_LoopBase):
                 f"Could not get new schedules ({reason}): {exc}; keeping the current ones until they go stale."
             )
             return False
+        finally:
+            self._in_flight -= 1
         schedules = self._parse(served)
         await self.install(
             schedules,

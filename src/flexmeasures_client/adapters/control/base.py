@@ -83,6 +83,8 @@ class _LoopBase:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._pending: set[str] = set()
+        #: How many scheduling requests are in flight; a direct :meth:`replan`, such as the one at the start, counts too.
+        self._in_flight = 0
         self._running = False
         #: Why each scheduling request went out, with when, in order.
         self.requests: list[tuple[datetime, str]] = []
