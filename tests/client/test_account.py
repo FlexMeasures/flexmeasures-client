@@ -160,3 +160,23 @@ async def test_get_user_not_found():
         # Returns the last iterated user (loop exhausted without break)
         assert user is not None or user is None
         await client.close()
+
+
+@pytest.mark.parametrize("accounts", [[], [{"id": 7}], [{"id": 7}, {"id": 8}]])
+@pytest.mark.asyncio
+async def test_a_client_without_an_email_gets_the_only_account_it_can_see(accounts):
+    client = FlexMeasuresClient(host="localhost", port=5000, access_token="token")
+    try:
+        with aioresponses() as m:
+            m.get(
+                "http://localhost:5000/api/v3_0/accounts", status=200, payload=accounts
+            )
+            if len(accounts) == 1:
+                assert await client.get_account() == {"id": 7}
+            else:
+                with pytest.raises(ValueError, match="which of the"):
+                    await client.get_account()
+        with pytest.raises(ValueError, match="which user"):
+            await client.get_user()
+    finally:
+        await client.close()
