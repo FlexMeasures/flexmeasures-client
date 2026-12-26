@@ -10,6 +10,7 @@ from flexmeasures_client.reaction import (
     InvalidReactionError,
     ReactionRule,
     convert_reaction_units,
+    curve_at,
     group_bounds,
     parse_reaction,
     react,
@@ -430,3 +431,18 @@ def test_a_device_that_does_not_react_leaves_over_the_whole_residual_wherever_it
         rule = ReactionRule(reference=0.0, curve=[(deviation, 7.4)])
         assert unabsorbed(rule, 7.4, -0.03, 7.4) == pytest.approx(-0.03)
         assert unabsorbed(rule, 7.4, 0.03, 7.4) == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize("noise", [-1e-14, 0, 1e-14])
+@pytest.mark.parametrize(
+    "jump, expected",
+    [
+        (-9.9, 7.4),  # inside the curve
+        (-2.5, 0),  # at its end
+        (2.5, 0),  # at its start, coming from above zero
+    ],
+)
+def test_a_rounding_error_does_not_decide_the_side_of_a_jump(jump, expected, noise):
+    """A device earlier in the chain may move just enough to keep the residual right at a jump, over a whole range of loads: a solar panel curtailed at the site's capacity, say."""
+    curve = [(-d, s) for d, s in CURVE[::-1]] if jump > 0 else CURVE
+    assert curve_at(curve, jump + noise) == expected
