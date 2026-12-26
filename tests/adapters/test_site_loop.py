@@ -10,6 +10,7 @@ import pytest_asyncio
 
 from flexmeasures_client.adapters import AdapterHost, DeviceInfo, Limit
 from flexmeasures_client.adapters.control import FailsafeGate, SiteLoop
+from flexmeasures_client.exceptions import JobFailedError, JobTimeoutError
 from flexmeasures_client.testing import FakeFlexMeasures
 from tests.reaction_curves import served_curve
 
@@ -353,3 +354,29 @@ async def test_a_request_that_fails_is_made_again(site):
     # It succeeded, so it is not made again.
     await site.tick(timedelta(minutes=5))
     assert len(loop.requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [JobFailedError, JobTimeoutError])
+async def test_the_loop_survives_a_scheduling_job_that_fails(site, monkeypatch, error):
+    """A job that fails, such as for an infeasible problem, is a failed request like any other: it is counted, and asked again."""
+
+    async def fail(job_id):
+        raise error("The job did not finish.")
+
+    loop = await site.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(site.host.client, "wait_for_job", fail)
+        site.clock.now = T0 + timedelta(minutes=2)
+        loop.request("operator")
+        await loop.wait_idle()
+        assert loop.failures == 1
+        # A loop that starts while jobs fail runs all the same, with its devices on their safe limits.
+        fresh = SiteLoop(
+            site.host, site_asset_id=site.site["id"], chain=["ev"], now=site.clock
+        )
+        assert not await fresh.start()
+        assert site.adapter.last("ev")[0].reason == "failsafe"
+    await site.tick(timedelta(minutes=3))
+    assert loop.requests[-1] == (T0 + timedelta(minutes=3), "operator")
+    assert site.adapter.last("ev")[0].reason == "plan"

@@ -10,7 +10,11 @@ import aiohttp
 
 from flexmeasures_client.adapters.base import Control
 from flexmeasures_client.adapters.control.gates import FailsafeGate
-from flexmeasures_client.exceptions import ContentTypeError
+from flexmeasures_client.exceptions import (
+    ContentTypeError,
+    JobFailedError,
+    JobTimeoutError,
+)
 from flexmeasures_client.reaction import ReactionRule, ReactionSchedule
 from flexmeasures_client.units import Quantity, to_unit
 
@@ -19,6 +23,8 @@ _REQUEST_FAILURES: tuple[type[BaseException], ...] = (
     ConnectionError,
     ValueError,
     ContentTypeError,
+    JobFailedError,
+    JobTimeoutError,
     aiohttp.ClientError,
     asyncio.TimeoutError,
 )
