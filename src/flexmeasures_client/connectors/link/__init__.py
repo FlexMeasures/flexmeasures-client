@@ -1,10 +1,10 @@
-"""The connector link: pair a connector daemon with a FlexMeasures server by a one-time installation code, and let FlexMeasures manage it over a channel the connector dials.
+"""The connector link: pair a connector daemon with a FlexMeasures server by a one-time installation code, and let FlexMeasures manage it by way of the connector's check-ins.
 
-FlexMeasures is always the server and the connector always dials out, so a connector behind a home router needs no open port.
+FlexMeasures is always the server and the connector always calls it, so a connector behind a home router needs no open port.
 
 - ``pairing``: the challenge-response by which the connector proves it knows the installation code, without sending it.
 - ``store``: where the connector keeps its access token, and a renewed one until FlexMeasures confirms it.
-- ``connection``: ``ConnectorLink``, which pairs when needed, renews the token per session and keeps the channel open,
+- ``connection``: ``ConnectorLink``, which pairs when needed, renews the token per session and checks in every few seconds,
   answering FlexMeasures' admin requests through a dispatcher.
 - ``dispatch``: what a dispatcher is, and one onto the admin routes of a connector's own ASGI app.
 - ``transport``: the HTTP rules all of this keeps to, such as HTTPS with verified certificates, and no redirects.

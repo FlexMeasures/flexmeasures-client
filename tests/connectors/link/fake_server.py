@@ -1,17 +1,16 @@
-"""A stand-in for a FlexMeasures server's connector link: pairing, token renewal and the channel, by the same protocol."""
+"""A stand-in for a FlexMeasures server's connector link: pairing, token renewal and check-ins, by the same protocol."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import hmac
-import json
 import secrets
 import ssl
 import uuid
 from typing import Any, Callable
 
-from aiohttp import WSMsgType, web
+from aiohttp import web
 
 from flexmeasures_client.connectors.link.pairing import (
     installation_key,
@@ -44,23 +43,23 @@ class FakeFlexMeasures:
         self.challenge: bytes | None = None
         self.access: str | None = None
         self.pending: str | None = None
-        self.connection: str | None = None
         self.connector: dict | None = None
         self.pairings = 0
         self.api_tokens: list[str] = []
-        self.channel_url: str | None = None
         #: The error with which the access token is refused, such as once it lay unused for too long.
         self.refusal: str | None = None
-        #: How long an access token lasts unused, in seconds, as the server tells on confirming a session.
-        self.access_token_max_idle: Any = 7 * 24 * 3600
+        #: What the server asks a connector to report, and in how many seconds to check in again.
+        self.reported_paths: Any = ["/health", "/devices"]
+        self.next_check_in: Any = 0.02
         #: What answers instead, by path below the API's root.
         self.overrides: dict[str, Callable[[], web.StreamResponse]] = {}
         #: Every request: its path below the API's root, its body as text, and its bearer token.
         self.requests: list[tuple[str, str, str]] = []
-        self.ws: web.WebSocketResponse | None = None
-        self.channel_open = asyncio.Event()
+        #: Requests for the connector to pick up, and what it reported and answered.
+        self.waiting: list[Any] = []
+        self.reports: list[dict] = []
+        self.revoked = False
         self.replies: dict[str, asyncio.Future] = {}
-        self.statuses: list[dict] = []
         self.runner: web.AppRunner | None = None
         self.origin = ""
 
@@ -69,13 +68,14 @@ class FakeFlexMeasures:
         self.key: bytes | None = installation_key(secret)
 
     async def start(self) -> "FakeFlexMeasures":
-        app = web.Application(middlewares=[self._watch])
+        # As FlexMeasures does, refuse a larger check-in.
+        app = web.Application(middlewares=[self._watch], client_max_size=1024 * 1024)
         app.router.add_post(API + "/pairing/request", self.request_pairing)
         app.router.add_post(API + "/pairing/finalize", self.finalize)
         app.router.add_post(API + "/session/initiate", self.initiate)
         app.router.add_post(API + "/session/confirm", self.confirm)
         app.router.add_post(API + "/session/api-token", self.renew_api_token)
-        app.router.add_get(API + "/channel", self.channel)
+        app.router.add_post(API + "/check-in", self.check_in)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=self.ssl_context)
@@ -85,8 +85,6 @@ class FakeFlexMeasures:
         return self
 
     async def stop(self) -> None:
-        if self.ws is not None:
-            await self.ws.close()
         await self.runner.cleanup()
 
     @web.middleware
@@ -131,11 +129,14 @@ class FakeFlexMeasures:
         self.key = None
         self.access, self.pending = secrets.token_urlsafe(16), None
         self.refusal = None
+        self.revoked = False
         self.pairings += 1
         self.connector = body.get("connector")
         return web.json_response({"access_token": self.access, "connector_id": 1})
 
     def _refuse_access_token(self, request) -> web.Response | None:
+        if self.revoked:
+            return refusal(401, "revoked")
         if self.access is None or self._bearer(request) != self.access:
             return refusal(401, "unauthorized")
         if self.refusal:
@@ -153,14 +154,10 @@ class FakeFlexMeasures:
         if self.pending is None or self._bearer(request) != self.pending:
             return refusal(401, "unauthorized")
         self.access, self.pending = self.pending, None
-        self.connection = secrets.token_urlsafe(16)
-        own_channel_url = self.origin.replace("http", "ws", 1) + API + "/channel"
         return web.json_response(
             {
-                "connection_token": self.connection,
                 "connector_id": 1,
-                "channel_url": self.channel_url or own_channel_url,
-                "access_token_max_idle": self.access_token_max_idle,
+                "reported_paths": self.reported_paths,
                 **self._api_token(),
             }
         )
@@ -178,37 +175,29 @@ class FakeFlexMeasures:
             return refused
         return web.json_response(self._api_token())
 
-    async def channel(self, request):
-        if self.connection is None or self._bearer(request) != self.connection:
-            return refusal(401, "unauthorized")
-        self.connection = None
-        ws = web.WebSocketResponse(max_msg_size=1024 * 1024)
-        await ws.prepare(request)
-        self.ws = ws
-        self.channel_open.set()
-        async for message in ws:
-            if message.type != WSMsgType.TEXT:
-                continue
-            frame = json.loads(message.data)
-            if frame["type"] == "response" and frame["id"] in self.replies:
-                self.replies.pop(frame["id"]).set_result(
-                    (frame["status"], frame["body"])
-                )
-            elif frame["type"] == "status":
-                self.statuses.append(frame["body"])
-        # Unless a newer channel is open by now.
-        if self.ws is ws:
-            self.channel_open.clear()
-        return ws
+    async def check_in(self, request):
+        refused = self._refuse_access_token(request)
+        if refused is not None:
+            return refused
+        body = await request.json()
+        self.reports.append(body["reports"])
+        for answer in body["answers"]:
+            self.replies.pop(answer["id"]).set_result(
+                (answer["status"], answer["body"])
+            )
+        requests, self.waiting = self.waiting, []
+        return web.json_response(
+            {"requests": requests, "next_check_in": self.next_check_in}
+        )
 
     async def ask(self, method: str, path: str, body=None, timeout: float = 5):
-        """Send an admin request over the channel once that is open, and return the status and body answered."""
-        await asyncio.wait_for(self.channel_open.wait(), timeout)
+        """Leave an admin request for the connector, and return the status and body it answers."""
         request_id = str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
         self.replies[request_id] = future
-        frame = {"id": request_id, "method": method, "path": path, "body": body}
-        await self.send({"type": "request", **frame})
+        self.waiting.append(
+            {"id": request_id, "method": method, "path": path, "body": body}
+        )
         return await asyncio.wait_for(future, timeout)
 
     def refuse(self, path: str, status: int, error: str, message: str = "") -> None:
@@ -220,14 +209,5 @@ class FakeFlexMeasures:
             status=307, headers={"Location": location}
         )
 
-    async def send(self, frame) -> None:
-        await self.ws.send_str(json.dumps(frame))
-
-    async def close_channel(self, reason: str) -> None:
-        await self.send({"type": "close", "reason": reason})
-        self.channel_open.clear()
-        await self.ws.close()
-
-    async def revoke(self) -> None:
-        self.access = self.pending = self.key = None
-        await self.close_channel("revoked")
+    def revoke(self) -> None:
+        self.revoked = True

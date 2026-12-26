@@ -72,26 +72,13 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-async def _refuse_redirect(session, context, params) -> None:
-    raise LinkUnavailable(
-        "FlexMeasures answered with a redirect, which the connector link does not follow; configure the address it redirects to."
-    )
-
-
 def open_session(ssl_context: ssl.SSLContext) -> aiohttp.ClientSession:
-    """An HTTP session which verifies certificates as the TLS settings say, and raises on any redirect.
-
-    The redirect is refused in a trace, as ``ws_connect`` has no option for it:
-    a redirected channel would let another server send admin requests.
-    """
-    trace = aiohttp.TraceConfig()
-    trace.on_request_redirect.append(_refuse_redirect)
+    """An HTTP session which verifies certificates as the TLS settings say."""
     # Always a context, as older aiohttp versions take ``ssl=True`` for "do not verify".
     return aiohttp.ClientSession(
         connector=aiohttp.TCPConnector(ssl=ssl_context),
         cookie_jar=aiohttp.DummyCookieJar(),
         timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
-        trace_configs=[trace],
     )
 
 
@@ -102,11 +89,18 @@ async def post(
     json: Any = None,
     token: str | None = None,
 ) -> tuple[int, dict]:
-    """Post to the connector link API, and return the status and the JSON object answered (empty if there is none)."""
+    """Post to the connector link API, and return the status and the JSON object answered (empty if there is none).
+
+    :raises LinkUnavailable: On a redirect, as another server could then send admin requests.
+    """
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with session.post(
-        origin + API + path, json=json, headers=headers
+        origin + API + path, json=json, headers=headers, allow_redirects=False
     ) as response:
+        if 300 <= response.status < 400:
+            raise LinkUnavailable(
+                "FlexMeasures answered with a redirect, which the connector link does not follow; configure the address it redirects to."
+            )
         try:
             body = await response.json(content_type=None)
         except ValueError:

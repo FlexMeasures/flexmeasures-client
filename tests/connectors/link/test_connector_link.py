@@ -1,8 +1,9 @@
-"""The connector link: pairing by installation code, token renewal per session, and admin requests over the channel."""
+"""The connector link: pairing by installation code, token renewal per session, and admin requests by way of check-ins."""
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import time
 
 import pytest
 import pytest_asyncio
+from aiohttp import web
 
 from flexmeasures_client.connectors.daemon import Backoff
 from flexmeasures_client.connectors.link import (
@@ -40,7 +42,7 @@ async def dispatcher(method, path, body):
     if path == "/not-json":
         return 200, object()
     if path == "/large":
-        return 200, "x" * 1024 * 1024
+        return 200, "x" * 600 * 1024
     return 404, {"error": "not_found"}
 
 
@@ -49,6 +51,11 @@ async def fm():
     fake = await FakeFlexMeasures().start()
     yield fake
     await fake.stop()
+
+
+@pytest.fixture(autouse=True)
+def allow_quick_check_ins(monkeypatch):
+    monkeypatch.setattr(connection, "MIN_CHECK_IN_INTERVAL", 0.01)
 
 
 @pytest.fixture
@@ -84,11 +91,10 @@ async def cancel(task: asyncio.Task) -> None:
 
 
 async def run_one_session(fm: FakeFlexMeasures, store: TokenStore) -> None:
-    """Have the connector pair and open its channel, and stop."""
+    """Have the connector pair and check in, and stop."""
     task = asyncio.create_task(make_link(fm, store).run())
     await fm.ask("GET", "/health")
     await cancel(task)
-    await eventually(lambda: not fm.channel_open.is_set())
     fm.requests.clear()
 
 
@@ -100,15 +106,13 @@ async def assert_connects(link: ConnectorLink, fm: FakeFlexMeasures) -> None:
         assert "pending_token" not in link.store.load()
     finally:
         await cancel(task)
-    # Else a next link's requests may go to this channel, while the server has not noticed yet that it closed.
-    await eventually(lambda: not fm.channel_open.is_set())
 
 
 # --- Pairing ---
 
 
 @pytest.mark.asyncio
-async def test_pairs_dials_in_and_answers_admin_requests(fm, store):
+async def test_pairs_checks_in_and_answers_admin_requests(fm, store):
     link = make_link(fm, store)
     task = asyncio.create_task(link.run())
     try:
@@ -117,7 +121,10 @@ async def test_pairs_dials_in_and_answers_admin_requests(fm, store):
         assert await fm.ask("GET", "/nope") == (404, {"error": "not_found"})
         assert link.connected.is_set()
         assert fm.connector == {"kind": "test", "version": "0"}
-        assert fm.statuses[0] == {"status": "ok"}
+        assert fm.reports[0] == {
+            "/health": {"status": 200, "body": {"status": "ok"}},
+            "/devices": {"status": 404, "body": {"error": "not_found"}},
+        }
     finally:
         await cancel(task)
     assert not link.connected.is_set()
@@ -294,34 +301,22 @@ def test_plain_http_is_accepted_when_explicitly_allowed(store):
 
 
 @pytest.mark.asyncio
-async def test_a_redirect_is_not_followed(fm, store):
-    """Not for a request, and not for the channel either, where another server could then send admin requests."""
+async def test_a_redirect_is_not_followed(fm, store, caplog):
+    """Not for pairing, and not for a check-in either, where another server could then send admin requests."""
     other = await FakeFlexMeasures().start()
     try:
-        for path in ("/pairing/request", "/channel"):
+        for path in ("/pairing/request", "/check-in"):
             fm.redirect(path, other.origin + API + path)
             link = make_link(fm, store)
             task = asyncio.create_task(link.run())
             await eventually(lambda: fm.paths().count(path) >= 2)
             await cancel(task)
+            assert "answered with a redirect" in caplog.text
+            caplog.clear()
             fm.overrides.clear()
         assert other.requests == []
     finally:
         await other.stop()
-
-
-@pytest.mark.parametrize(
-    "channel_url",
-    ["wss://evil.example/channel", "http://127.0.0.1/channel", "nonsense", 3],
-)
-@pytest.mark.asyncio
-async def test_a_channel_elsewhere_is_not_dialled(fm, store, channel_url, caplog):
-    fm.channel_url = channel_url
-    task = asyncio.create_task(make_link(fm, store).run())
-    await eventually(lambda: fm.paths().count("/session/confirm") >= 2)
-    await cancel(task)
-    assert "channel address which is not at" in caplog.text
-    assert "/channel" not in fm.paths()
 
 
 @pytest.fixture(scope="module")
@@ -493,7 +488,7 @@ async def test_revoked_stops_the_link_for_good_until_registered_again(fm, store)
     link = make_link(fm, store)
     task = asyncio.create_task(link.run())
     await fm.ask("GET", "/health")
-    await fm.revoke()
+    fm.revoke()
     with pytest.raises(ConnectorRevoked):
         await asyncio.wait_for(task, 5)
     assert "access_token" not in store.load()
@@ -515,7 +510,7 @@ async def test_revoked_stops_the_link_for_good_until_registered_again(fm, store)
     [
         ("access_token_expired", "not used for too long"),
         ("user_inactive", "deactivated or deleted"),
-        ("unauthorized", "may have been revoked"),
+        ("unauthorized", "paired again elsewhere"),
     ],
 )
 @pytest.mark.asyncio
@@ -536,22 +531,44 @@ async def test_an_expired_token_is_replaced_with_an_unused_code(fm, store):
 
 
 @pytest.mark.asyncio
-async def test_reconnects_with_growing_delays_when_channels_do_not_last(fm, store):
+async def test_a_connector_revoked_while_it_was_offline_hears_so(fm, store):
+    await run_one_session(fm, store)
+    fm.revoke()
+    with pytest.raises(ConnectorRevoked):
+        await run_to_end(make_link(fm, store))
+
+
+@pytest.mark.asyncio
+async def test_tries_again_with_growing_delays_until_a_check_in_goes_well(fm, store):
     backoff = Backoff(base=0.01, cap=1000, jitter=0)
     link = make_link(fm, store, backoff=backoff)
+    fm.refuse("/check-in", 503, "down")
     task = asyncio.create_task(link.run())
     try:
-        for _ in range(3):
-            await fm.ask("GET", "/health")
-            await fm.close_channel("replaced")
+        await eventually(lambda: fm.paths().count("/check-in") >= 3)
+        assert backoff.attempts >= 2
+        assert not link.connected.is_set()
+        fm.overrides.clear()
         await fm.ask("GET", "/health")
-        assert backoff.attempts == 3
-        # After a channel which lasted, the delays start over.
-        backoff.cap = 0.01
-        await asyncio.sleep(0.02)
-        await fm.close_channel("replaced")
+        assert backoff.attempts == 0
+        assert link.connected.is_set()
+        fm.refuse("/check-in", 503, "down")
+        await eventually(lambda: not link.connected.is_set())
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_check_in_has_the_connector_start_a_new_session(fm, store):
+    """The token may be the renewed one of a session which was interrupted, so only starting a session tells whether it is of no use."""
+    task = asyncio.create_task(make_link(fm, store).run())
+    try:
         await fm.ask("GET", "/health")
-        assert backoff.attempts == 1
+        fm.refuse("/check-in", 401, "unauthorized")
+        await eventually(lambda: fm.paths().count("/session/confirm") >= 2)
+        fm.overrides.clear()
+        assert (await fm.ask("GET", "/health"))[0] == 200
+        assert fm.pairings == 1
     finally:
         await cancel(task)
 
@@ -573,40 +590,190 @@ async def test_a_link_with_a_stop_event_still_raises(fm, store):
         await run_to_end(make_link(fm, store, installation_code=None), asyncio.Event())
 
 
-# --- The channel ---
+# --- Check-ins ---
 
 
 @pytest.mark.asyncio
-async def test_the_channel_survives_failing_handlers_and_odd_frames(fm, store):
+async def test_failing_handlers_do_not_end_the_link(fm, store):
+    fm.reported_paths = ["/health", "/broken", "/large", 5]
     task = asyncio.create_task(make_link(fm, store).run())
     try:
         for path, error in (
             ("/broken", "RuntimeError"),
             ("/not-json", "TypeError"),
-            ("/large", "FrameTooLarge"),
+            ("/large", "AnswerTooLarge"),
         ):
             status, body = await fm.ask("GET", path)
             assert (status, body["detail"]) == (500, error)
-        await fm.ws.send_str("not JSON")
-        await fm.send([1])
-        await fm.send({"type": "from-a-newer-server"})
+        reports = fm.reports[-1]
+        assert list(reports) == ["/health", "/broken", "/large"]
+        assert reports["/broken"]["body"]["detail"] == "RuntimeError"
+        assert reports["/large"]["body"]["detail"] == "AnswerTooLarge"
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.parametrize("requests", [None, "x", [None, 5]])
+@pytest.mark.asyncio
+async def test_odd_requests_are_ignored(fm, store, requests):
+    fm.overrides["/check-in"] = lambda: web.json_response(
+        {"requests": requests, "next_check_in": 0.01}
+    )
+    problems = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: problems.append(context)
+    )
+    task = asyncio.create_task(make_link(fm, store).run())
+    try:
+        await eventually(lambda: fm.paths().count("/check-in") >= 3)
+        assert fm.paths().count("/session/confirm") == 1
+        gc.collect()  # which has asyncio tell of tasks which failed unnoticed
+        assert problems == []
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.parametrize(
+    "asked, expected",
+    [(7, 7), (0.1, 0.5), (1e9, 3600), (0, 10), (-1, 10), ("5", 10), (None, 10)]
+    + [(float("nan"), 10), (True, 10)],
+)
+def test_the_server_says_when_to_check_in_again_within_bounds(
+    monkeypatch, asked, expected
+):
+    monkeypatch.setattr(connection, "MIN_CHECK_IN_INTERVAL", 0.5)
+    assert connection._interval(asked) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_answer_does_not_wait_for_the_next_check_in(fm, store):
+    fm.next_check_in = 60
+    task = asyncio.create_task(make_link(fm, store).run())
+    try:
         assert (await fm.ask("GET", "/health"))[0] == 200
-        assert fm.paths().count("/channel") == 1
+        assert fm.paths().count("/check-in") == 2
+        await asyncio.sleep(0.1)
+        assert fm.paths().count("/check-in") == 2
     finally:
         await cancel(task)
 
 
 @pytest.mark.asyncio
-async def test_the_channel_outlasts_the_request_timeout(fm, store, monkeypatch):
-    monkeypatch.setattr(
-        "flexmeasures_client.connectors.link.transport.REQUEST_TIMEOUT", 0.3
-    )
+async def test_a_slow_handler_does_not_hold_up_the_check_ins(fm, store):
+    may_finish = asyncio.Event()
+
+    async def slow(method, path, body):
+        if path == "/slow":
+            await may_finish.wait()
+        return 200, path
+
+    link = make_link(fm, store)
+    link.dispatcher = slow
+    task = asyncio.create_task(link.run())
+    asked = asyncio.create_task(fm.ask("POST", "/slow"))
+    try:
+        await eventually(lambda: len(fm.reports) >= 4)
+        assert await fm.ask("POST", "/quick") == (200, "/quick")
+        assert not asked.done()
+        may_finish.set()
+        assert await asked == (200, "/slow")
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_link_stops_its_handlers(fm, store):
+    stopped = asyncio.Event()
+
+    async def endless(method, path, body):
+        if path == "/endless":
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+        return 200, path
+
+    link = make_link(fm, store)
+    link.dispatcher = endless
+    task = asyncio.create_task(link.run())
+    asked = asyncio.create_task(fm.ask("POST", "/endless"))
+    await eventually(lambda: link._tasks)
+    await cancel(task)
+    assert stopped.is_set()
+    await cancel(asked)
+
+
+@pytest.mark.asyncio
+async def test_a_report_which_takes_too_long_is_left_out(fm, store, monkeypatch):
+    monkeypatch.setattr(connection, "REPORT_TIMEOUT", 0.02)
+
+    async def hangs(method, path, body):
+        if path == "/devices":
+            await asyncio.sleep(60)
+        return 200, path
+
+    link = make_link(fm, store)
+    link.dispatcher = hangs
+    task = asyncio.create_task(link.run())
+    try:
+        await eventually(lambda: len(fm.reports) >= 1)
+        assert fm.reports[0]["/devices"]["status"] == 500
+        assert fm.reports[0]["/health"] == {"status": 200, "body": "/health"}
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_answers_are_kept_until_the_server_got_them(fm, store):
     task = asyncio.create_task(make_link(fm, store).run())
     try:
         await fm.ask("GET", "/health")
-        await asyncio.sleep(0.6)
+        asked = asyncio.create_task(fm.ask("POST", "/echo", "kept"))
+        await eventually(lambda: fm.waiting != [])
+        await eventually(lambda: fm.waiting == [])
+        # The connector has the request by now, and its answer meets an outage.
+        fm.refuse("/check-in", 503, "down")
+        failures = fm.paths().count("/check-in")
+        await eventually(lambda: fm.paths().count("/check-in") >= failures + 2)
+        fm.overrides.clear()
+        assert await asked == (201, "kept")
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_many_large_answers_and_reports_are_spread_over_check_ins(fm, store):
+    """The server refuses a check-in of more than 1 MiB, so together they should stay below that."""
+
+    async def large(method, path, body):
+        return 200, "x" * 400 * 1024
+
+    fm.reported_paths = ["/a", "/b", "/c"]
+    link = make_link(fm, store)
+    link.dispatcher = large
+    task = asyncio.create_task(link.run())
+    try:
+        answers = await asyncio.gather(*(fm.ask("POST", "/x") for _ in range(4)))
+        assert all(status == 200 for status, _ in answers)
+        statuses = [[r["status"] for r in reports.values()] for reports in fm.reports]
+        assert statuses[0] == [200, 200, 500]
+        assert fm.paths().count("/session/confirm") == 1
+    finally:
+        await cancel(task)
+
+
+@pytest.mark.asyncio
+async def test_the_access_token_is_renewed_now_and_then(fm, store, monkeypatch):
+    monkeypatch.setattr(connection, "SESSION_LIFETIME", 0.05)
+    link = make_link(fm, store)
+    task = asyncio.create_task(link.run())
+    try:
+        await fm.ask("GET", "/health")
+        first = fm.access
+        await eventually(lambda: fm.paths().count("/session/confirm") >= 3)
+        assert fm.access != first
+        assert link.backoff.attempts == 0
         assert (await fm.ask("GET", "/health"))[0] == 200
-        assert fm.paths().count("/channel") == 1
     finally:
         await cancel(task)
 
@@ -635,7 +802,7 @@ async def test_the_api_token_is_kept_and_renewed_before_it_expires(fm, store):
 
 
 @pytest.mark.asyncio
-async def test_the_api_token_needs_pairing_and_not_the_channel(fm, store):
+async def test_the_api_token_needs_pairing_and_no_check_in(fm, store):
     with pytest.raises(LinkUnavailable, match="not paired"):
         await make_link(fm, store).api_token()
     await run_one_session(fm, store)
@@ -665,48 +832,6 @@ async def test_renewing_the_api_token_waits_for_the_access_token_to_be_renewed(
         _, token = await asyncio.gather(link._start_session(session), link.api_token())
     assert token == fm.api_tokens[-1]
     assert fm.paths() == ["/session/initiate", "/session/confirm"]
-
-
-@pytest.mark.asyncio
-async def test_an_open_channel_keeps_the_access_token_alive(fm, store):
-    link = make_link(fm, store, keepalive_interval=0.03)
-    task = asyncio.create_task(link.run())
-    try:
-        await fm.ask("GET", "/health")
-        fm.refuse("/session/api-token", 503, "down")
-        await eventually(lambda: fm.paths().count("/session/api-token") >= 2)
-        fm.overrides.clear()
-        before = len(fm.api_tokens)
-        await eventually(lambda: len(fm.api_tokens) >= before + 2)
-        assert fm.paths().count("/channel") == 1
-    finally:
-        await cancel(task)
-
-
-@pytest.mark.asyncio
-async def test_the_server_says_how_soon_to_use_the_access_token(fm, store):
-    """A host may let unused tokens expire much sooner than the default 7 days."""
-    fm.access_token_max_idle = 0.12
-    task = asyncio.create_task(make_link(fm, store).run())
-    try:
-        await eventually(lambda: fm.paths().count("/session/api-token") >= 2)
-        assert fm.paths().count("/channel") == 1
-    finally:
-        await cancel(task)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("max_idle", [None, 0, "soon"])
-async def test_a_server_which_does_not_say_so_gets_the_default(fm, store, max_idle):
-    fm.access_token_max_idle = max_idle
-    link = make_link(fm, store)
-    task = asyncio.create_task(link.run())
-    try:
-        await fm.ask("GET", "/health")
-        assert link._access_token_max_idle == connection.ACCESS_TOKEN_MAX_IDLE
-        assert "/session/api-token" not in fm.paths()
-    finally:
-        await cancel(task)
 
 
 # --- Dispatching onto an ASGI app ---

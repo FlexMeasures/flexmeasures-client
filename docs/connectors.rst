@@ -40,7 +40,7 @@ Letting FlexMeasures manage a connector
 ---------------------------------------
 
 With ``flexmeasures_client.connectors.link``, a FlexMeasures server can send a connector admin requests, such as asking for its health.
-The connector dials out to FlexMeasures and keeps a WebSocket open, so it needs no open port, and works from behind a home router.
+The connector checks in with FlexMeasures every few seconds over HTTPS, and answers what FlexMeasures asked, so it needs no open port, and works from behind a home router.
 This needs a FlexMeasures server which has the connector link too.
 
 An admin registers the connector in FlexMeasures and gets an installation code, such as ``FMC-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX``, which works once and for a short time.
@@ -75,18 +75,23 @@ Give the connector that code and the address of the server:
             await link.run(stop=self.stop_async)
 
 ``answer`` is the dispatcher: it gets each request's method, path and JSON body, and returns a status and a JSON body.
-An answer can have up to 1 MiB of JSON; a larger one becomes a 500.
-What it answers to ``GET /health`` is also pushed to FlexMeasures every minute (``status_interval``).
+An answer can have up to 512 KiB of JSON; a larger one becomes a 500.
+At each check-in, the link also reports what ``answer`` says to ``GET /health`` and to the other paths FlexMeasures wants to show, such as ``GET /devices``.
+So these are called often: have them answer from memory, within 10 seconds at most.
+Any other request runs on its own, and its answer is sent as soon as it is there.
+
+The server decides how often the connector checks in: by default every 10 seconds, and every second while somebody has the connector's page open or waits for it.
+So FlexMeasures may have to wait that long before the connector hears of a request.
 A connector which already has admin routes in an ASGI app, such as a FastAPI app, passes ``asgi_dispatcher(app, prefix="/admin")`` instead.
 FlexMeasures can then call everything under that prefix, as if from the loopback address, and nothing else in the app.
 The dispatcher does not run the app's startup (its lifespan), so if no web server runs the app, do yourself what its routes need.
 
-``link.run`` pairs if needed, and reconnects by itself when the connection is lost.
+``link.run`` pairs if needed, and tries again by itself when a check-in fails.
 It ends when the ``stop`` event is set, and raises a ``LinkStopped`` when only a person can help:
 
 - ``ConnectorRevoked``: FlexMeasures revoked the connector;
 - ``PairingRequired``: there is no token (anymore) which FlexMeasures accepts, and no unused installation code.
-  A connector which was offline for longer than the server allows (7 days by default) ends up here, as its token expired, and so does one which was revoked while it was offline, or whose user in FlexMeasures was deactivated;
+  A connector which was offline for longer than the server allows (7 days by default) ends up here, as its token expired, and so does one whose user in FlexMeasures was deactivated;
 - ``PairingRefused``: FlexMeasures refused the installation code, or could not prove that it knows it.
 
 While FlexMeasures is out of reach, or the organisation's plan has no room for the connector's user, the link logs why, and tries again.
@@ -110,10 +115,10 @@ How the link is kept safe:
   An impostor, or a relay at another address, learns nothing.
 - It takes ``https`` with a verified certificate. For a private certificate authority, pass an ``ssl_context`` which trusts it.
   Plain ``http`` is accepted for the machine itself, and otherwise only with ``allow_plain_http=True``.
-- It does not follow redirects, and opens the channel only at the address it was given.
+- It does not follow redirects, and only calls the address it was given.
 - The tokens are in the ``TokenStore`` file, which only its owner can read. They are not sent to any other server than the one which handed them out:
   after the server's address changes, the connector has to be paired again.
-- The access token is replaced at every connection. So give each connector a store of its own, and do not run a copy of it: the two would invalidate each other's tokens.
+- The access token is replaced when the connector starts, once a day, and after a failed check-in. So give each connector a store of its own, and do not run a copy of it: the two would invalidate each other's tokens.
 
 
 Keeping a connector's attributes under a namespace
