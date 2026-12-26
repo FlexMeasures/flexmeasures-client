@@ -93,6 +93,66 @@ The client then finds it by name:
     adapter_class = adapters.load("mydevices")
 
 
+Following the schedules
+-----------------------
+
+A ``SiteLoop`` (in ``flexmeasures_client.adapters.control``, experimental) keeps the devices behind one meter on the schedules FlexMeasures makes for them.
+It talks to the devices only through the host, so it works with any adapter:
+
+.. code-block:: python
+
+    from flexmeasures_client.adapters.control import FailsafeGate, SiteLoop
+
+    loop = SiteLoop(
+        host,
+        site_asset_id=site_id,
+        chain=["pv-1", "ev-1"],  # the flex-model order
+        failsafe=FailsafeGate(max_age=timedelta(hours=2)),
+        replan_every=timedelta(minutes=30),
+    )
+    await loop.run(interval=timedelta(seconds=10))
+
+It triggers the site asset with a flex-model that lists the devices' power sensors in chain order,
+waits for the scheduling job, fetches each device's schedule,
+and gives every device, through ``host.apply``, one ``Limit`` per slot until the schedule goes stale, followed by the device's safe limit.
+So a device whose adapter, loop or FlexMeasures goes away runs through its plan and then holds its safe limit by itself.
+
+Each slot's limit lies within one range of the device's band: the one that holds its setpoint (``band_limits``).
+A band with holes, as a device with operation modes has, is never sent as its hull, so a device is never asked to run in a hole.
+How much of that range a device gets depends on its ``DeviceInfo.control``:
+
+- ``"profile"``: the setpoint itself, as lower and upper limit;
+- ``"limits"``: a curtailment, from the setpoint towards zero, such as ``[0 kW, 6 kW]`` for a charger at 6 kW,
+  never below the edge of the device's mode (a charger's minimum current) or the band's own floor (a target that needs at least so much).
+  A device steered by limits takes as much as it may, so its setpoint is its ceiling.
+
+A producer steered by limits (a device whose capacity reaches no higher than zero, such as a PV panel) produces freely:
+its lower limit is its capacity low, such as ``[-8 kW, 0 kW]`` for a PV panel planned at -2 kW, so more sun than forecast is used rather than curtailed.
+
+A device whose schedule is missing (none served, none for this slot) or stale (``FailsafeGate.max_age`` after it was asked for, two hours by default)
+gets its safe limit.
+``SiteLoop(failsafes={"ev-1": FailsafeGate(max_age=timedelta(hours=1))})`` sets that age per device.
+
+New schedules are asked for every ``replan_every`` (30 minutes by default), and every ``retry_every`` (5 minutes) while a schedule is missing;
+one at a time, and within a ``TriggerBudget`` (by default at most 10 per 5 minutes, at least a minute apart).
+Where something the loop cannot see calls for a new plan, such as a new forecast, a car that arrives or an operator's request, ask with ``SiteLoop.request(reason)``:
+
+.. code-block:: python
+
+    loop.request("sun forecast")
+
+It goes out within the ``TriggerBudget`` too, and is asked again if it fails.
+Requests made before one goes out join it, so two quick requests cost one trigger.
+``SiteLoop.replan(now, reason)`` asks at once instead, whatever is in flight and whatever the budget says.
+
+Each request asks FlexMeasures for a fresh computation:
+it is triggered with ``prior`` set to the request time on the loop's clock, which makes the client ask for a new scheduling job (``force-new-job-creation``),
+computed with what FlexMeasures knew at that time.
+Without it, FlexMeasures would hand back the earlier job for a trigger message it has seen before, without looking at whether the sensor data the message names has changed;
+and as the loop's flex-model and flex-context name sensors (a state of charge, a grid limit, a forecast), two requests in the same slot would send the same message.
+Data the loop's schedule should take into account, such as a state of charge, is therefore best posted with a belief time no later than the request.
+
+
 Testing the adapter
 -------------------
 

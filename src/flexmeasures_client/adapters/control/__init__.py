@@ -3,6 +3,7 @@
 This package is protocol-neutral: it turns schedules and their rules (see :mod:`flexmeasures_client.reaction`) into :class:`~flexmeasures_client.adapters.base.Limit` elements;
 how a device holds them (an S2 power envelope, a Modbus register) is the adapter's part.
 
+- :class:`SiteLoop` keeps the devices behind one meter on their schedules.
 - :func:`band_limits` turns one slot's rule, plan value and setpoint into the single ``(lower, upper)`` range a device is asked to keep to.
 - :func:`plan_limits` does so for every slot of a schedule, from now on.
 - :func:`clip_to_site_limit` takes an excess over a grid limit from the devices, in chain order.
@@ -23,8 +24,10 @@ from flexmeasures_client.adapters.control.limits import (
     clip_to_site_limit,
     plan_limits,
 )
+from flexmeasures_client.adapters.control.loop import SiteLoop
 
 __all__ = [
+    "SiteLoop",
     "band_limits",
     "plan_limits",
     "clip_to_site_limit",

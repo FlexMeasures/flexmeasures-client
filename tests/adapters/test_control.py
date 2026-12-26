@@ -332,3 +332,48 @@ def test_the_budget_holds_a_least_interval_and_a_count_per_period():
     assert not budget.allows(T0 + timedelta(minutes=4))
     # The first trigger leaves the period.
     assert budget.allows(T0 + timedelta(minutes=5))
+
+
+# The schedule's unit
+
+
+def test_a_schedule_in_another_unit_keeps_its_curve_and_groups_in_step_with_its_values():
+    from flexmeasures_client.adapters.control.state import _in_unit
+    from flexmeasures_client.reaction import GroupLimit
+
+    group = GroupLimit(
+        group="asset:3",
+        members=(1, 2),
+        reference=5.0,
+        low=-1.0,
+        high=float("inf"),
+        curve=((0.0, 0.0), (2.0, -2.0)),
+    )
+    schedule = ReactionSchedule(
+        start=T0,
+        resolution=SLOT,
+        unit="kW",
+        values=[8.0],
+        rules=[
+            ReactionRule(
+                reference=4.0, curve=[(0.64, 8.0), (8.64, 0.0)], groups=[group]
+            )
+        ],
+    )
+    (converted,) = _in_unit(schedule, "W").rules
+    assert converted.reference == pytest.approx(4000)
+    assert converted.curve == (
+        (pytest.approx(640), pytest.approx(8000)),
+        (pytest.approx(8640), 0),
+    )
+    assert converted.band == [(0, pytest.approx(8000))]
+    (converted_group,) = converted.groups
+    assert converted_group.reference == pytest.approx(5000)
+    assert (converted_group.low, converted_group.high) == (
+        pytest.approx(-1000),
+        float("inf"),
+    )
+    assert converted_group.curve == (
+        (0, 0),
+        (pytest.approx(2000), pytest.approx(-2000)),
+    )
