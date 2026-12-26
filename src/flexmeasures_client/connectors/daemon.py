@@ -94,6 +94,8 @@ SECRET_KEY_PARTS = (
     "credential",
     "cookie",
     "signature",
+    # An installation or pairing code lets whoever holds it pair.
+    "code",
 )
 
 #: A URL query parameter with one of these whole names (in any case) also holds a credential, as in a signed URL's ``?sig=...``;
@@ -165,7 +167,7 @@ def _redact(key: Any, value: Any) -> Any:
 def redacted_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     """The settings with every credential replaced by ``"***"``, for logging.
 
-    A setting counts as a credential when its key contains one of :data:`SECRET_KEY_PARTS`, such as ``password``, ``token`` or ``api_key``;
+    A setting counts as a credential when its key contains one of :data:`SECRET_KEY_PARTS`, such as ``password``, ``token``, ``api_key`` or ``installation_code``;
     nested mappings and lists are redacted the same way, and so are a password inside a URL and a URL's query parameters which hold a credential.
     Unset values (None or empty) are kept, so that an operator can still see that a credential is missing.
 
