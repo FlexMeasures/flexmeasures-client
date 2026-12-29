@@ -566,7 +566,7 @@ and keeps the device where it is when both are over their limits already.
 If that lands in a hole of the band, as with a charger below its minimum power, the device goes to an edge of the hole instead.
 That can take the other phase over its limit, but for a balanced device never by more than the worst overload there was.
 Devices on fewer phases, later in the walk, can then solve the rest.
-If a phase is still over its limit after the last device (check ``flows``), the devices cannot solve it: raise an alarm.
+If a phase is still over its limit after the last device (check ``flows``), this walk cannot solve it: raise an alarm.
 The same check and answer apply after combining the bounds with those of :func:`~flexmeasures_client.reaction.group_bounds` (the highest ``low`` and the lowest ``high``).
 
 The functions keep no state, and leave the following to the controller:
