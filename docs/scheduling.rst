@@ -489,6 +489,16 @@ for a group with a curve, that range is widened as far as the curve goes at the 
 and :func:`flexmeasures_client.reaction.cap_to_bounds` caps a setpoint to them without landing in a hole.
 The groups are experimental on the server: their design may still change.
 
+A member may count towards a group for a share of its power only, such as a three-phase battery on one phase of a connection.
+The server then serves that ``share`` with the member, as in ``{"sensor": 1, "share": 0.3333333333333333}`` (see `devices in several groups <https://github.com/FlexMeasures/flexmeasures/pull/3103>`_),
+and the client keeps it in :attr:`GroupLimit.shares <flexmeasures_client.reaction.GroupLimit.shares>`; a member without a ``share`` counts in full.
+:func:`~flexmeasures_client.reaction.group_bounds` counts what the other members do for their shares, and divides the room that is left by the device's own share:
+with 2 kW left on a phase, a balanced three-phase battery may charge 6 kW more, and a single-phase charger 2 kW more.
+Give it the departures in each device's own power, not multiplied by a share.
+The server recognises clients before v0.12.0, which ignore shares, by the version that the client sends along.
+It gives them a flat curve and no groups for a device in a group with shares, so that the device keeps to its schedule.
+Development versions and pre-releases of v0.12.0 count as older too.
+
 Phases of a connection
 ~~~~~~~~~~~~~~~~~~~~~~
 
