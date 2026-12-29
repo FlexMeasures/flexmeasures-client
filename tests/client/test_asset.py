@@ -518,6 +518,86 @@ async def test_update_asset_invalid_type():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "kwargs", "expected"),
+    [
+        (
+            {"flex_context": {"site-power-capacity": "1 MW"}, "parent_asset_id": 3},
+            {},
+            {"flex_context": '{"site-power-capacity": "1 MW"}', "parent_asset_id": 3},
+        ),
+        (
+            None,
+            {"flex_context": {"site-power-capacity": "1 MW"}, "parent_asset_id": 3},
+            {"flex_context": '{"site-power-capacity": "1 MW"}', "parent_asset_id": 3},
+        ),
+        (
+            {"name": "Battery", "attributes": {"key": "value"}},
+            {"parent_asset_id": 3, "external_id": "bat-1"},
+            {
+                "name": "Battery",
+                "attributes": '{"key": "value"}',
+                "parent_asset_id": 3,
+                "external_id": "bat-1",
+            },
+        ),
+    ],
+)
+async def test_update_asset_updates_and_kwargs(updates, kwargs, expected):
+    """Dict updates, keyword arguments, and their combination send the same PATCH body."""
+    with aioresponses() as m:
+        m.patch(
+            "http://localhost:5000/api/v3_0/assets/5",
+            status=200,
+            payload={"id": 5},
+        )
+        client = FlexMeasuresClient(email="test@test.test", password="test")
+        client.access_token = "test-token"
+        if updates is None:
+            result = await client.update_asset(5, parse_json_fields=False, **kwargs)
+        else:
+            result = await client.update_asset(
+                5, updates, parse_json_fields=False, **kwargs
+            )
+
+        assert result == {"id": 5}
+        m.assert_called_once_with(
+            "http://localhost:5000/api/v3_0/assets/5",
+            method="PATCH",
+            json=expected,
+            headers={
+                "Content-Type": "application/json",
+                CLIENT_VERSION_HEADER: __version__,
+                "Authorization": "test-token",
+            },
+            params=None,
+            ssl=False,
+            allow_redirects=False,
+        )
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "kwargs", "error"),
+    [
+        (None, {}, "No fields to update"),
+        ({}, {}, "No fields to update"),
+        ({"parent_asset_id": 2}, {"parent_asset_id": 3}, "given both"),
+    ],
+)
+async def test_update_asset_refuses_ambiguous_updates(updates, kwargs, error):
+    """Raises ValueError before requesting when no fields are given or a field duplicates."""
+    with aioresponses() as m:
+        client = FlexMeasuresClient(email="test@test.test", password="test")
+        client.access_token = "test-token"
+        with pytest.raises(ValueError, match=error):
+            await client.update_asset(5, updates, parse_json_fields=False, **kwargs)
+        assert not m.requests
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_delete_asset_no_confirm():
     """confirm_first=False skips prompt."""
     with aioresponses() as m:
