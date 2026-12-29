@@ -117,6 +117,7 @@ class GroupLimit:
     :param reference: The group's planned flow, in the schedule's unit.
     :param low:       The lowest deviation of the group's flow from its reference (``-inf`` where it has no lower limit).
     :param high:      The highest deviation of the group's flow from its reference (``inf`` where it has no upper limit).
+    :raises InvalidReactionError: When there are shares, but not one per member, each above 0 and up to 1.
     """
 
     group: str
@@ -128,6 +129,28 @@ class GroupLimit:
     #: as ``(deviation, group deviation)`` points read like a curve (see :func:`curve_at`), so the group gives way where breaching its limit pays (see :func:`group_bounds`).
     #: The server keeps the curve within the group's hard power capacity.
     curve: tuple[tuple[float, float], ...] | None = None
+    #: The share of each member's power that counts towards the group, in the order of ``members``, such as a third for a three-phase device on one phase of a connection.
+    #: Empty where every member counts in full.
+    shares: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.shares:
+            return
+        if len(self.shares) != len(self.members):
+            raise InvalidReactionError(
+                f"Group {self.group} has {len(self.shares)} shares for {len(self.members)} members; expected one per member."
+            )
+        for member, share in zip(self.members, self.shares):
+            if not 0 < share <= 1:
+                raise InvalidReactionError(
+                    f"Group {self.group}: the share of sensor {member} should be above 0 and up to 1, but got {share}."
+                )
+
+    def share(self, sensor_id: int | None) -> float:
+        """The share of a device's power that counts towards the group, by its power sensor ID; 1 for a device that is not among the members."""
+        if self.shares and sensor_id in self.members:
+            return self.shares[self.members.index(sensor_id)]
+        return 1.0
 
     def room(self, deviation: float | None = None) -> tuple[float, float]:
         """The range the group's flow may deviate within at a deviation of the uncontrolled power: its range, widened as far as its curve goes."""
@@ -395,6 +418,15 @@ def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
             raise InvalidReactionError(
                 f'{where}: members should be sensor references, such as {{"sensor": 15}}.'
             )
+        # A member that counts in full comes without a share.
+        shares = tuple(
+            (
+                _number(m["share"], f"{where}: share of sensor {m['sensor']}")
+                if m.get("share") is not None
+                else 1.0
+            )
+            for m in members
+        )
         curve = (
             _parse_curve(group["curve"], index)
             if group.get("curve") is not None
@@ -408,6 +440,7 @@ def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
                 low=low,
                 high=high,
                 curve=curve,
+                shares=shares if any(share != 1 for share in shares) else (),
             )
         )
     return tuple(result)
@@ -423,12 +456,12 @@ def group_bounds(
     """Return the lowest and highest setpoint that keeps each of the device's groups within its range, given what the group's other members do.
 
     Pure and stateless.
-    A group's flow is its reference plus the departures of its members from their plans;
-    so the device may depart from its own plan by the group's range less the other members' departures.
+    A group's flow is its reference plus the departures of its members from their plans, each counting for its share (see :attr:`GroupLimit.shares`);
+    so the device may depart from its own plan by the group's range less the shares of the other members' departures, divided by its own share.
     A member not in ``departures`` (a device the controller does not know) counts at its plan.
 
     :param rule:       The slot's reaction rule.
-    :param sensor_id:  The device's own power sensor ID, which is no other member.
+    :param sensor_id:  The device's own power sensor ID, which is no other member. A device that is not among a group's members counts in full there.
     :param p:          The device's plan for the slot.
     :param departures: Per power sensor ID, what the device runs (or is about to be commanded) less its plan.
     :param deviation:  The deviation of the uncontrolled power from the reference, for a group with a breach-priced limit, which gives way as far as its curve goes (see :meth:`GroupLimit.room`).
@@ -438,12 +471,13 @@ def group_bounds(
     for group in rule.groups:
         group_low, group_high = group.room(deviation)
         others = sum(
-            departures.get(member, 0.0)
+            group.share(member) * departures.get(member, 0.0)
             for member in group.members
             if member != sensor_id
         )
-        low = max(low, p + group_low - others)
-        high = min(high, p + group_high - others)
+        own_share = group.share(sensor_id)
+        low = max(low, p + (group_low - others) / own_share)
+        high = min(high, p + (group_high - others) / own_share)
     return low, high
 
 
