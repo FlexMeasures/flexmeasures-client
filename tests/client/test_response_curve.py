@@ -7,6 +7,7 @@ import math
 import pytest
 
 from flexmeasures_client.reaction import (
+    GroupLimit,
     InvalidReactionError,
     ReactionRule,
     convert_reaction_units,
@@ -228,8 +229,6 @@ def test_group_bounds_leave_the_room_the_other_members_do_not_take():
     With the battery at its plan, the charger may go to 6 kW; with the battery charging 1.5 kW, only to its plan;
     with the battery discharging 2 kW, to 8 kW. A member the controller does not know counts at its plan.
     """
-    from flexmeasures_client.reaction import GroupLimit, ReactionRule, group_bounds
-
     rule = ReactionRule(
         reference=1.5,
         curve=((-6.5, 11.0), (4.5, 0.0)),
@@ -339,6 +338,166 @@ def test_group_members_must_be_sensor_references():
     }
     with pytest.raises(InvalidReactionError, match="sensor references"):
         parse_reaction(reaction)
+
+
+THIRD = 1 / 3
+
+
+def _three_phase_groups(battery_range=(-8.75, 2.75)):
+    """The groups that FlexMeasures serves for a three-phase battery (sensor 1), next to a single-phase charger (sensor 3) on the first phase, with 5.75 kW per phase.
+
+    The battery is planned at 3 kW and the charger at 2 kW, so the first phase is planned at 3 kW and the others at 1 kW.
+    """
+    battery = {"sensor": 1, "share": 0.3333333333333333}
+    return [
+        {
+            "group": {"sensor": 11},
+            "members": [battery, {"sensor": 3}],
+            "reference": 3.0,
+            "range": list(battery_range),
+        },
+        *(
+            {
+                "group": {"sensor": sensor},
+                "members": [battery],
+                "reference": 1.0,
+                "range": [-6.75, 4.75],
+            }
+            for sensor in (12, 13)
+        ),
+    ]
+
+
+def _rule_with_groups(groups, plan):
+    (rule,) = parse_reaction(
+        {
+            "values": [plan],
+            "reaction": [
+                {
+                    "reference": 0.0,
+                    "curve": [[-20.0, plan + 20.0], [20.0, plan - 20.0]],
+                    "groups": groups,
+                }
+            ],
+        }
+    )
+    return rule
+
+
+def test_a_members_share_is_parsed_and_one_that_counts_in_full_has_none():
+    rule = _rule_with_groups(_three_phase_groups(), plan=3.0)
+    first, second, _ = rule.groups
+    assert first.members == (1, 3)
+    assert first.shares == pytest.approx((THIRD, 1.0))
+    assert first.share(1) == pytest.approx(THIRD)
+    assert first.share(3) == 1.0
+    # A device that is not a member counts in full, as one without a known sensor does.
+    assert first.share(99) == first.share(None) == 1.0
+    assert second.shares == pytest.approx((THIRD,))
+    # Without shares, a group is what it was.
+    group = _three_phase_groups()[0]
+    group["members"] = [{"sensor": 1}, {"sensor": 3, "share": 1}]
+    assert _rule_with_groups([group], plan=3.0).groups[0].shares == ()
+
+
+@pytest.mark.parametrize(
+    "charger_departure, expected",
+    [
+        # The charger keeps to its plan: 2.75 kW is left on the first phase, which is 8.25 kW for the battery.
+        (0.0, (3 - 20.25, 3 + 8.25)),
+        # The charger takes 1 kW more: 5.25 kW is left for the battery.
+        (1.0, (3 - 20.25, 3 + 5.25)),
+        # The charger stops, 2 kW less: 14.25 kW is left by the first phase, and by the others too.
+        (-2.0, (3 - 20.25, 3 + 14.25)),
+        # The charger takes 4 kW more, so the first phase is 1.25 kW over: the battery has to give way by three times that.
+        (4.0, (3 - 20.25, 3 - 3.75)),
+    ],
+)
+def test_the_room_left_in_a_group_is_divided_by_the_devices_own_share(
+    charger_departure, expected
+):
+    """The battery stays within the tightest of its phases, and moves each phase by a third of its own move."""
+    rule = _rule_with_groups(_three_phase_groups(), plan=3.0)
+    bounds = group_bounds(rule, 1, 3.0, {3: charger_departure})
+    assert bounds == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "battery_departure, room", [(0.0, 2.75), (3.0, 1.75), (-3.0, 3.75)]
+)
+def test_other_members_count_for_their_share_whichever_way_they_move(
+    battery_departure, room
+):
+    """A three-phase battery that discharges 3 kW more makes 1 kW of room for the charger on its phase, not 3 kW."""
+    rule = _rule_with_groups(_three_phase_groups()[:1], plan=2.0)
+    _, high = group_bounds(rule, 3, 2.0, {1: battery_departure})
+    assert high == pytest.approx(2.0 + room)
+    # At its bound, the charger fills the phase exactly.
+    flow = 3.0 + battery_departure * THIRD + (high - 2.0)
+    assert flow == pytest.approx(5.75)
+
+
+def test_members_that_move_in_opposite_directions_count_for_their_own_shares():
+    """A device with half its power in the group charges 4 kW more and one with a quarter discharges 6 kW more: together they add 0.5 kW, not take off 2 kW."""
+    group = {
+        "group": {"asset": 7},
+        "members": [
+            {"sensor": 1, "share": 0.5},
+            {"sensor": 2, "share": 0.25},
+            {"sensor": 3, "share": 0.8},
+        ],
+        "reference": 1.0,
+        "range": [-2.0, 2.0],
+    }
+    rule = _rule_with_groups([group], plan=0.0)
+    bounds = group_bounds(rule, 3, 0.0, {1: 4.0, 2: -6.0})
+    assert bounds == pytest.approx((-2.5 / 0.8, 1.5 / 0.8))
+
+
+def test_a_side_without_a_limit_stays_without_one_for_a_device_with_a_share():
+    rule = _rule_with_groups(_three_phase_groups((None, 2.75))[:1], plan=3.0)
+    assert group_bounds(rule, 1, 3.0, {3: 1.0}) == pytest.approx((-math.inf, 8.25))
+
+
+def test_a_breach_priced_group_gives_way_in_its_own_flow():
+    """The group's curve is in the group's flow, as its range is, so the room it gives is divided by the device's share too."""
+    group = {
+        "group": {"sensor": 5},
+        "members": [{"sensor": 1, "share": 0.5}],
+        "reference": 1.0,
+        "range": [-10.0, 1.0],
+        "curve": [[-6.0, 4.0], [-2.0, 0.0]],
+    }
+    rule = _rule_with_groups([group], plan=2.0)
+    assert group_bounds(rule, 1, 2.0, {}, deviation=-1.0)[1] == pytest.approx(4.0)
+    assert group_bounds(rule, 1, 2.0, {}, deviation=-5.0)[1] == pytest.approx(8.0)
+
+
+def test_shares_stay_as_they_are_when_the_units_are_converted():
+    entry = {
+        "reference": 0.0,
+        "curve": [[0.0, 3.0]],
+        "groups": _three_phase_groups(),
+    }
+    (converted,) = convert_reaction_units(
+        [entry], lambda values: [value * 1000 for value in values]
+    )
+    (rule,) = parse_reaction({"values": [3000.0], "reaction": [converted]})
+    assert rule.groups[0].shares == pytest.approx((THIRD, 1.0))
+    assert group_bounds(rule, 1, 3000.0, {3: 1000.0})[1] == pytest.approx(8250.0)
+
+
+@pytest.mark.parametrize("share", [0, -0.5, 1.5, "1/3", True, math.nan])
+def test_a_share_that_is_no_number_above_0_and_up_to_1_is_refused(share):
+    group = _three_phase_groups()[0]
+    group["members"] = [{"sensor": 1, "share": share}, {"sensor": 3}]
+    with pytest.raises(InvalidReactionError, match="share of sensor 1"):
+        _rule_with_groups([group], plan=3.0)
+
+
+def test_a_group_needs_a_share_for_each_member_or_none():
+    with pytest.raises(InvalidReactionError, match="1 shares for 2 members"):
+        GroupLimit("sensor:11", (1, 3), 3.0, shares=(0.5,))
 
 
 def test_a_curve_wins_over_the_react_and_band_served_next_to_it():
