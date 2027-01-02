@@ -743,3 +743,21 @@ async def test_callback_failing_to_forget_a_rejected_token_does_not_stop_login(
         assert "rejected refresh token may still be stored" in caplog.text
         assert saved == ["new-family"]
         await client.close()
+
+
+@pytest.mark.parametrize(
+    "login",
+    [
+        {"email": "test@test.test"},
+        {"password": "password"},
+        {"access_token": "token"},
+        {"refresh_token": "family"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_access_token_provider_replaces_logging_in(login):
+    async def provide(refresh: bool) -> str:
+        return "provided"
+
+    with pytest.raises(ValueError, match="either an access_token_provider"):
+        FlexMeasuresClient(access_token_provider=provide, **login)

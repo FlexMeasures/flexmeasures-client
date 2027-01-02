@@ -16,9 +16,11 @@ import json
 import logging
 import ssl
 import time
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from yarl import URL
 
 from flexmeasures_client.connectors.daemon import Backoff
 from flexmeasures_client.connectors.link.dispatch import Dispatcher
@@ -36,6 +38,9 @@ from flexmeasures_client.connectors.link.transport import (
     post,
     token_from,
 )
+
+if TYPE_CHECKING:
+    from flexmeasures_client.client import FlexMeasuresClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,6 +91,23 @@ def _failure(exc: BaseException) -> dict:
         "status": 500,
         "body": {"error": "internal_error", "detail": type(exc).__name__},
     }
+
+
+def client_of(
+    server_url: str, api_token: Callable[[bool], Awaitable[str]], **settings: Any
+) -> FlexMeasuresClient:
+    """A client of the server at this address, which asks ``api_token`` for its tokens."""
+    # Imported here, as a connector which does not call the API can do without it.
+    from flexmeasures_client.client import FlexMeasuresClient
+
+    url = URL(server_url)
+    return FlexMeasuresClient(
+        host=str(url.host),
+        port=url.port,
+        ssl=url.scheme == "https",
+        access_token_provider=api_token,
+        **settings,
+    )
 
 
 class ConnectorLink:
@@ -436,6 +458,20 @@ class ConnectorLink:
                     "FlexMeasures does not accept the connector's token anymore, so there is no API token."
                 )
             return self._keep_api_token(answer)
+
+    def flexmeasures_client(self, **settings: Any) -> FlexMeasuresClient:
+        """A client which calls the FlexMeasures API as the connector's own user, so that the connector needs no email and password.
+
+        It asks the link for a token before each request (see ``api_token``), and raises a ``ConnectionError`` while there is none,
+        such as before the connector is paired, or once FlexMeasures revoked it.
+
+        :param settings: Further settings of the client, such as ``request_timeout``.
+        """
+        if self._ssl_context is not None and settings.get("session") is None:
+            settings["session"] = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(ssl=self._ssl_context)
+            )
+        return client_of(self.origin, self.api_token, **settings)
 
     async def _answer(self, request: dict) -> None:
         """Have the dispatcher answer one request, and keep the answer for the next check-in, which then follows at once."""

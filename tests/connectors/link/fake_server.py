@@ -46,6 +46,9 @@ class FakeFlexMeasures:
         self.connector: dict | None = None
         self.pairings = 0
         self.api_tokens: list[str] = []
+        #: The token of each call to the API itself, which refuses them all while ``api_down``.
+        self.api_calls: list[str | None] = []
+        self.api_down = False
         #: The error with which the access token is refused, such as once it lay unused for too long.
         self.refusal: str | None = None
         #: What the server asks a connector to report, and in how many seconds to check in again.
@@ -77,6 +80,7 @@ class FakeFlexMeasures:
         app.router.add_post(API + "/session/initiate", self.initiate)
         app.router.add_post(API + "/session/confirm", self.confirm)
         app.router.add_post(API + "/session/api-token", self.renew_api_token)
+        app.router.add_get("/api/v3_0/assets/types", self.asset_types)
         app.router.add_post(API + "/check-in", self.check_in)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -177,6 +181,14 @@ class FakeFlexMeasures:
         if refused is not None:
             return refused
         return web.json_response(self._api_token())
+
+    async def asset_types(self, request):
+        """One endpoint of the API itself, which only takes the API token handed out last."""
+        token = request.headers.get("Authorization")
+        self.api_calls.append(token)
+        if token != self.api_tokens[-1] or self.api_down:
+            return web.json_response({"status": "UNAUTHORIZED"}, status=401)
+        return web.json_response([{"id": 1, "name": "process"}])
 
     async def check_in(self, request):
         refused = self._refuse_access_token(request)

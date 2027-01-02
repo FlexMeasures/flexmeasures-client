@@ -89,6 +89,7 @@ async def test__init__(
         "use_refresh_tokens": True,
         "refresh_token": None,
         "refresh_token_callback": None,
+        "access_token_provider": None,
         "host": asserted_host,
         "port": asserted_port,
         "scheme": asserted_scheme,

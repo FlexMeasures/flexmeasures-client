@@ -186,6 +186,21 @@ async def test_register_creates_asset_and_sensors(client, host):
     assert sensors["power forecast"]["unit"] == "kW"
 
 
+@pytest.mark.parametrize(
+    "site_account, chosen_account, expected", [(5, None, 5), (None, None, 1), (5, 3, 3)]
+)
+@pytest.mark.asyncio
+async def test_a_device_belongs_to_the_organisation_of_its_site(
+    client, site_account, chosen_account, expected
+):
+    """Whoever the host logs in as, such as a consultant, unless told otherwise; a public site has no organisation."""
+    client.assets[7] = {"id": 7, "name": "Home", "account_id": site_account}
+    host = AdapterHost(client, parent_asset_id=7, account_id=chosen_account)  # type: ignore[arg-type]
+    await host.start(RecordingAdapter())
+    asset = client.assets[host.devices["ev-1"].asset_id]
+    assert asset["account_id"] == expected
+
+
 @pytest.mark.asyncio
 async def test_register_is_idempotent_across_restarts(client, host):
     await host.start(RecordingAdapter())

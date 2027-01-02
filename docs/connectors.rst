@@ -100,16 +100,15 @@ While FlexMeasures is out of reach, or the organisation's plan has no room for t
 When it did stop, have a FlexMeasures admin hand out a new installation code (for a revoked connector, by adding it again), configure it, and start the connector again.
 A daemon which should go on serving its devices without FlexMeasures catches ``LinkStopped``.
 
-To call the FlexMeasures API as the connector's own user, ask the link for a token before each round of calls, as it renews the token before that expires:
+To call the FlexMeasures API as the connector's own user, have the link make the client:
 
 .. code-block:: python
 
-    client = FlexMeasuresClient(host="flexmeasures.example.com", ssl=True, access_token=await link.api_token())
-    ...
-    client.access_token = await link.api_token()
+    client = link.flexmeasures_client()
 
-While FlexMeasures is out of reach, ``api_token`` raises a ``LinkUnavailable``. Catch it, and try again in the next round.
-Once FlexMeasures revoked the connector, it raises a ``ConnectorRevoked``, as ``link.run`` does.
+It needs no email and password: before each request, it asks the link for a token (``link.api_token``), which the link renews before it expires.
+While there is no token, as FlexMeasures is out of reach, the connector is not paired yet, or FlexMeasures revoked it, a call raises a ``ConnectionError``. Catch it, and try again in the next round.
+The connector's user is a member of the organisation: it can read and create assets and sensors, post data and trigger schedules, but it cannot delete data or change sensors.
 
 How the link is kept safe:
 

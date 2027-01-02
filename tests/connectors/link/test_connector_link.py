@@ -980,3 +980,54 @@ async def test_asgi_dispatcher_calls_the_admin_routes():
 @pytest.mark.asyncio
 async def test_asgi_dispatcher_does_not_leave_the_admin_routes(path):
     assert (await asgi_dispatcher(asgi_app)("GET", path, None))[0] == 400
+
+
+@pytest.mark.asyncio
+async def test_a_client_calls_the_api_as_the_connectors_user(fm, store):
+    link = make_link(fm, store)
+    client = link.flexmeasures_client(request_retry_interval=0.01)
+    try:
+        with pytest.raises(ConnectionError, match="not paired"):
+            await client.get_asset_types()
+        assert fm.api_calls == []
+
+        await assert_connects(link, fm)
+        await client.get_asset_types()
+        await client.get_asset_types()
+        assert fm.api_calls == [fm.api_tokens[0]] * 2
+
+        # It is renewed before it expires.
+        link._api_token_renew_at = time.monotonic() - 1
+        await client.get_asset_types()
+        assert len(fm.api_tokens) == 2
+        assert fm.api_calls[-1] == fm.api_tokens[-1]
+
+        # And once when the API refuses it, also when several calls hear so.
+        fm.api_tokens.append("handed out elsewhere")
+        await asyncio.gather(*(client.get_asset_types() for _ in range(3)))
+        assert len(fm.api_tokens) == 4
+        assert fm.api_calls[-3:] == [fm.api_tokens[-1]] * 3
+
+        fm.revoke()
+        fm.api_down = True
+        with pytest.raises(ConnectionError, match="revoked this connector"):
+            await client.get_asset_types()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_a_client_takes_the_links_address_and_certificates(store):
+    context = ssl.create_default_context()
+    link = ConnectorLink(
+        "https://fm.example.com:8443", store, None, ssl_context=context
+    )
+    client = link.flexmeasures_client(request_timeout=3)
+    try:
+        assert str(client.build_url("assets")).startswith(
+            "https://fm.example.com:8443/api/"
+        )
+        assert client.request_timeout == 3
+        assert client.session.connector._ssl is context
+    finally:
+        await client.close()
