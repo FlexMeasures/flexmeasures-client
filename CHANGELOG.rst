@@ -26,6 +26,11 @@ Added
 * ``flexmeasures_client.connectors.link`` lets a FlexMeasures server manage a connector which checks in with it, so that the connector needs no open port: a ``ConnectorLink`` pairs with the server by a one-time installation code, which it never sends, checks in every few seconds to report its health and to answer FlexMeasures' admin requests, such as for a pairing code, and hands out the token with which the connector calls the FlexMeasures API. It needs a FlexMeasures server which has the connector link too. A connector daemon's settings are now logged with every setting whose name contains ``code`` redacted, such as ``installation_code`` [`#317 <https://github.com/FlexMeasures/flexmeasures-client/pull/317>`__]
 * ``group_bounds`` in ``flexmeasures_client.reaction`` counts each member of a group for its ``share``, where the server serves one with the member (see `FlexMeasures #3103 <https://github.com/FlexMeasures/flexmeasures/pull/3103>`__), such as a three-phase battery which counts for a third on each phase of a connection, and divides the room that is left by the device's own share. ``GroupLimit`` holds the ``shares``. Clients before v0.12.0 ignore a ``share``, so the server gives them a flat curve for a device in such a group, which then keeps to its schedule [`#324 <https://github.com/FlexMeasures/flexmeasures-client/pull/324>`__]
 
+Changed
+-------
+
+* A ``ModePolicy`` from a ``SwitchingProfile`` which switches (all but ``hold-plan-mode``) also keeps a device to its least times between switches, on and off when new rules no longer allow the mode it is in: the device leaves that mode once those times allow it, rather than at once (``timing_at_slot_start``). ``ModePolicy.kept_at`` tells which value a later slot will get, and ``ModePolicy.observe(..., decided=True)`` takes a value whose mode the reaction curve chose already, without the margin [`#328 <https://github.com/FlexMeasures/flexmeasures-client/pull/328>`__]
+
 Fixed
 -----
 

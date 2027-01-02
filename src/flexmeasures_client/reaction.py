@@ -369,7 +369,7 @@ def _parse_rule(entry: object, index: int) -> ReactionRule:
             f"Reaction entry {index} misses its curve; FlexMeasures serves one from v1.2.0 on."
         )
     # The band is what the curve reaches: a served band derived from it with float noise across a jump would merge two modes,
-    # and the mode policy would then let the device switch between them at will (seen on the demo rig, 9 Dec 2026).
+    # and the mode policy would then let the device switch between them at will.
     # So a served react and band are ignored, as is any other key.
     return ReactionRule(
         reference=_number(entry["reference"], f"reaction entry {index}: reference"),
@@ -1408,7 +1408,9 @@ class ModePolicy:
     By default a slot start puts the device in the plan's mode (``at_slot_start="plan"``);
     with ``at_slot_start="keep"`` it stays in its mode while the new band still has a mode on the same side (discharging, idle or charging),
     so that a switch just before a slot start is not undone just after it.
-    A band without the current mode's side forces the plan's mode, whatever the timing limits below say.
+    A band without the current mode's side forces the plan's mode, whatever the timing limits below say,
+    unless ``timing_at_slot_start`` is set: then the device stays in its mode, outside the new band, until the timing limits let it leave,
+    since a device that enforces its own switching limits would refuse the switch anyway.
 
     Timing limits, on top of the dwell, all measured from mode changes of any cause, a slot start's included:
     ``min_gap`` between any two switches, ``min_on`` in a powered mode before leaving it, ``min_off`` idle before starting,
@@ -1425,6 +1427,7 @@ class ModePolicy:
     :param unit:            The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
     :param rounding:        ``"current"`` or ``"plan"``: which side of a hole a raw value counts for, see above.
     :param at_slot_start:   ``"plan"`` or ``"keep"``: the mode at a slot start, see above.
+    :param timing_at_slot_start: Whether a slot start (and so new rules) that would force another mode waits for the timing limits, see above; needs ``at_slot_start="keep"`` and a ``dwell``.
     :param min_gap:         The least time between two switches.
     :param min_on:          The least time in a powered mode before leaving it.
     :param min_off:         The least time idle before starting.
@@ -1440,6 +1443,7 @@ class ModePolicy:
     unit: str | None = None
     rounding: str = "current"
     at_slot_start: str = "plan"
+    timing_at_slot_start: bool = False
     min_gap: timedelta = timedelta(0)
     min_on: timedelta = timedelta(0)
     min_off: timedelta = timedelta(0)
@@ -1465,6 +1469,7 @@ class ModePolicy:
     _refused: Range | None = field(default=None, repr=False)
     _previous_band: list[Range] = field(default_factory=list, repr=False)
     _switching: tuple | None = field(default=None, repr=False)
+    _outside_band: bool = field(default=False, repr=False)
     _margin: float = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1477,13 +1482,20 @@ class ModePolicy:
             raise ValueError(
                 f"ModePolicy.at_slot_start should be 'plan' or 'keep', but got {self.at_slot_start!r}."
             )
+        if self.timing_at_slot_start and (
+            self.at_slot_start != "keep" or self.dwell is None
+        ):
+            raise ValueError(
+                "ModePolicy.timing_at_slot_start needs at_slot_start='keep' and a dwell, as the device could not leave its mode within the slot otherwise."
+            )
 
     def start_slot(self, p: float, band: Sequence[Range]) -> None:
         """Begin a slot with its plan value ``p`` and band: the device takes the plan's mode, or keeps its own with ``at_slot_start="keep"``.
 
         Keeping needs a range in the new band that overlaps the current mode on the same side,
         so a charger switched to three phases stays there while the new band still has a three-phase range.
-        Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another;
+        Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another,
+        unless ``timing_at_slot_start`` is set and the timing limits do not let the device leave its mode yet;
         such a change is counted in ``slot_start_changes``, and a device that refuses it says so through :meth:`realized`.
         """
         self._previous_band = self._band
@@ -1493,6 +1505,18 @@ class ModePolicy:
         kept = None
         if self.at_slot_start == "keep" and previous is not None:
             kept = next((r for r in self._band if _same_mode(r, previous)), None)
+        self._outside_band = False
+        if (
+            kept is None
+            and self.timing_at_slot_start
+            and previous is not None
+            and self._plan_mode is not None
+            and self._last_seen is not None
+            and not self._timing_allows(self._last_seen, self._plan_mode)
+        ):
+            # The band has no range for the current mode, but the timing limits do not let the device leave it yet:
+            # it stays in its mode, outside the band, until they do (see :meth:`observe`).
+            kept, self._outside_band = previous, True
         self.current = kept if kept is not None else self._plan_mode
         if (
             previous is not None
@@ -1580,11 +1604,14 @@ class ModePolicy:
         previous, self.current = self.current, actual
         self._note_change(previous, when)
 
-    def observe(self, when: datetime, raw: float) -> float:
+    def observe(self, when: datetime, raw: float, decided: bool = False) -> float:
         """Feed the raw setpoint of one sample, the curve's value at the residual (:func:`curve_at`), and return the setpoint to command.
 
-        :param when: The sample's time; samples must be fed in order.
-        :param raw:  The rule's answer before it is held to the device's mode: the curve's value at the residual.
+        :param when:    The sample's time; samples must be fed in order.
+        :param raw:     The rule's answer before it is held to the device's mode: the curve's value at the residual.
+        :param decided: Whether the raw value already chose its mode, as the curve's value does (see :func:`curve_at`):
+                        then the mode holding it is asked for, without the margin (a distance past a hole, which a curve's value at a mode's edge never clears),
+                        while the dwell and the timing limits, the policy's hysteresis, still apply.
         """
         if self._last_seen is not None and when < self._last_seen:
             raise ValueError("samples must be observed in order")
@@ -1600,10 +1627,26 @@ class ModePolicy:
             return clip_to_band(raw, self._band)
         if self.dwell is None:
             target = None
+        elif decided:
+            # The curve chose the mode: the mode holding the value is asked for, without the margin; the dwell and timing limits still hold it.
+            current = self.current
+            target = next(
+                (
+                    r
+                    for r in self._band
+                    if r[0] <= raw <= r[1]
+                    and not _same_mode(r, current)
+                    and not current[0] <= raw <= current[1]
+                ),
+                None,
+            )
         elif self.rounding == "plan":
             target = self._mode_by_plan_side(raw)
         else:
             target = self._mode_asked_for(raw)
+        if target is None and self._outside_band and self.dwell is not None:
+            # Held outside the band by the timing limits: leave for the band's mode nearest the raw value as soon as they allow.
+            target = min(self._band, key=lambda r: max(r[0] - raw, raw - r[1], 0.0))
         if (
             target is not None
             and _side(target) == -_side(self.current) != 0
@@ -1631,6 +1674,7 @@ class ModePolicy:
                 else:
                     self.switches += 1
                 self._refused = None
+                self._outside_band = False
                 self._note_change(previous, when)
                 self._candidate = None
                 self._candidate_since = None
@@ -1648,6 +1692,27 @@ class ModePolicy:
             self._changed_at = self._last_seen
         else:
             self._changed_at = when
+
+    def kept_at(self, when: datetime, value: float, band: Sequence[Range]) -> float:
+        """Return a value for a later slot's band, starting at ``when``, as this policy will let the device run it: in its current mode where the timing limits do not let it leave that mode by then.
+
+        A slot start keeps the device's mode only with ``at_slot_start="keep"``; otherwise the slot start puts it in the plan's mode anyway, and the value is returned as is.
+        So an instruction that reaches ahead holds no mode change the policy would refuse at that moment.
+        """
+        if self.at_slot_start != "keep" or self.current is None:
+            return value
+        if not band:
+            return value
+        # The mode the value lands in once brought into the band: the range holding it, or the nearest one.
+        target = min(band, key=lambda r: max(r[0] - value, value - r[1], 0.0))
+        if _same_mode(target, self.current):
+            return value
+        kept = next((r for r in band if _same_mode(r, self.current)), None)
+        if kept is None and self.timing_at_slot_start:
+            kept = self.current
+        if kept is None or self._timing_allows(when, target):
+            return value
+        return min(max(value, kept[0]), kept[1])
 
     def _timing_allows(self, when: datetime, target: Range) -> bool:
         """Return whether the timing limits let the device leave its current mode for ``target`` now."""
@@ -1773,6 +1838,8 @@ class SwitchingProfile:
             rounding="plan",
             # A policy that never switches within a slot must take the plan's mode at each slot start, or it would never follow the plan.
             at_slot_start="keep" if self.switches else "plan",
+            # A switching device keeps to its timing limits under new rules too: a device that enforces them would refuse the switch anyway.
+            timing_at_slot_start=self.switches,
             min_gap=self.min_gap,
             min_on=self.min_on,
             min_off=self.min_off,
