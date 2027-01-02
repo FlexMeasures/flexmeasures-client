@@ -15,6 +15,7 @@ Signs are those of the schedule values: consumption positive, so import at the c
 This module is experimental, as the reaction rules are on the server: their format and this module's API may still change in a minor release, without a deprecation period.
 
 The rule functions (:func:`parse_reaction`, :func:`react`, :func:`unabsorbed`, :func:`clip_to_band`, :func:`residuals`) are pure: no timers, no state, no I/O.
+So are :func:`phase_bounds` and :func:`phase_flows_after`, which need no rule: they bound a setpoint by the live flow on each phase of the connection.
 Four helpers hold the little state a live controller needs between samples, and nothing more:
 :class:`ExitGate` the current excursion outside the band, :class:`DriftGate` the energy absorbed since the last plan,
 :class:`Smoother` the window of recent samples, and :class:`ModePolicy` the operation mode the device is in.
@@ -30,6 +31,7 @@ import math
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from numbers import Real
 from typing import TypeVar
 
 import pandas as pd
@@ -51,6 +53,8 @@ __all__ = [
     "curve_slope",
     "group_bounds",
     "GroupLimit",
+    "phase_bounds",
+    "phase_flows_after",
     "convert_reaction_units",
     "ExitGate",
     "DriftGate",
@@ -68,6 +72,7 @@ Range = tuple[float, float]
 """One allowed range of a band, as ``(low, high)``; both sides are finite numbers."""
 
 Device = TypeVar("Device", bound=Hashable)
+Phase = TypeVar("Phase", bound=Hashable)
 
 
 #: The largest difference between two deviations of a curve that is still taken as one deviation: a jump, rather than a segment through a hole.
@@ -112,6 +117,7 @@ class GroupLimit:
     :param reference: The group's planned flow, in the schedule's unit.
     :param low:       The lowest deviation of the group's flow from its reference (``-inf`` where it has no lower limit).
     :param high:      The highest deviation of the group's flow from its reference (``inf`` where it has no upper limit).
+    :raises InvalidReactionError: When there are shares, but not one per member, each above 0 and up to 1.
     """
 
     group: str
@@ -123,6 +129,28 @@ class GroupLimit:
     #: as ``(deviation, group deviation)`` points read like a curve (see :func:`curve_at`), so the group gives way where breaching its limit pays (see :func:`group_bounds`).
     #: The server keeps the curve within the group's hard power capacity.
     curve: tuple[tuple[float, float], ...] | None = None
+    #: The share of each member's power that counts towards the group, in the order of ``members``, such as a third for a three-phase device on one phase of a connection.
+    #: Empty where every member counts in full.
+    shares: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.shares:
+            return
+        if len(self.shares) != len(self.members):
+            raise InvalidReactionError(
+                f"Group {self.group} has {len(self.shares)} shares for {len(self.members)} members; expected one per member."
+            )
+        for member, share in zip(self.members, self.shares):
+            if not 0 < share <= 1:
+                raise InvalidReactionError(
+                    f"Group {self.group}: the share of sensor {member} should be above 0 and up to 1, but got {share}."
+                )
+
+    def share(self, sensor_id: int | None) -> float:
+        """The share of a device's power that counts towards the group, by its power sensor ID; 1 for a device that is not among the members."""
+        if self.shares and sensor_id in self.members:
+            return self.shares[self.members.index(sensor_id)]
+        return 1.0
 
     def room(self, deviation: float | None = None) -> tuple[float, float]:
         """The range the group's flow may deviate within at a deviation of the uncontrolled power: its range, widened as far as its curve goes."""
@@ -390,6 +418,15 @@ def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
             raise InvalidReactionError(
                 f'{where}: members should be sensor references, such as {{"sensor": 15}}.'
             )
+        # A member that counts in full comes without a share.
+        shares = tuple(
+            (
+                _number(m["share"], f"{where}: share of sensor {m['sensor']}")
+                if m.get("share") is not None
+                else 1.0
+            )
+            for m in members
+        )
         curve = (
             _parse_curve(group["curve"], index)
             if group.get("curve") is not None
@@ -403,6 +440,7 @@ def _parse_groups(groups: object, index: int) -> tuple[GroupLimit, ...]:
                 low=low,
                 high=high,
                 curve=curve,
+                shares=shares if any(share != 1 for share in shares) else (),
             )
         )
     return tuple(result)
@@ -418,12 +456,12 @@ def group_bounds(
     """Return the lowest and highest setpoint that keeps each of the device's groups within its range, given what the group's other members do.
 
     Pure and stateless.
-    A group's flow is its reference plus the departures of its members from their plans;
-    so the device may depart from its own plan by the group's range less the other members' departures.
+    A group's flow is its reference plus the departures of its members from their plans, each counting for its share (see :attr:`GroupLimit.shares`);
+    so the device may depart from its own plan by the group's range less the shares of the other members' departures, divided by its own share.
     A member not in ``departures`` (a device the controller does not know) counts at its plan.
 
     :param rule:       The slot's reaction rule.
-    :param sensor_id:  The device's own power sensor ID, which is no other member.
+    :param sensor_id:  The device's own power sensor ID, which is no other member. A device that is not among a group's members counts in full there.
     :param p:          The device's plan for the slot.
     :param departures: Per power sensor ID, what the device runs (or is about to be commanded) less its plan.
     :param deviation:  The deviation of the uncontrolled power from the reference, for a group with a breach-priced limit, which gives way as far as its curve goes (see :meth:`GroupLimit.room`).
@@ -433,12 +471,13 @@ def group_bounds(
     for group in rule.groups:
         group_low, group_high = group.room(deviation)
         others = sum(
-            departures.get(member, 0.0)
+            group.share(member) * departures.get(member, 0.0)
             for member in group.members
             if member != sensor_id
         )
-        low = max(low, p + group_low - others)
-        high = min(high, p + group_high - others)
+        own_share = group.share(sensor_id)
+        low = max(low, p + (group_low - others) / own_share)
+        high = min(high, p + (group_high - others) / own_share)
     return low, high
 
 
@@ -449,6 +488,12 @@ def cap_to_bounds(
 
     Pure and stateless.
     Where no range of the band reaches within the bounds, the nearest point of the band to them is taken, so the device never runs in a hole.
+    So the band decides how far a device can give way:
+    pass every power the device can run at, including off, rather than only what its curve reaches (:attr:`ReactionRule.band`).
+
+    Bounds with ``low`` above ``high`` leave no value that meets both, and are not refused here:
+    the result is then ``high``, as if there were no ``low``, or an edge of the band where ``high`` lies in a hole.
+    Check for them first, and see :func:`phase_bounds` for what to do instead.
     """
     if low <= value <= high and (not band or _contains(band, value)):
         return value
@@ -466,6 +511,158 @@ def cap_to_bounds(
         (edge for r in band for edge in r),
         key=lambda edge: max(low - edge, edge - high, 0.0),
     )
+
+
+def phase_bounds(
+    limits: Mapping[Phase, float | Range],
+    measured: Mapping[Phase, float],
+    power: float,
+    shares: Mapping[Phase, float],
+) -> Range:
+    """Return the lowest and highest setpoint of a device that keep each of its phases within its limits, given the flow measured on each phase of the connection.
+
+    Pure and stateless.
+    A phase's flow moves by the device's share on it for each unit that the device moves,
+    so the room left on the phase, divided by the share, is how far the device may move:
+
+        high = power + min over its phases of (highest flow − measured flow) / share
+        low  = power + max over its phases of (lowest flow − measured flow) / share
+
+    This needs no reaction rule and no plan, so it also covers loads that FlexMeasures does not know about.
+    Give the result to :func:`cap_to_bounds`, after the curve, with every power the device can run at as the band.
+    For several devices, see :func:`phase_flows_after`.
+
+    It replaces neither a fuse nor hardware load balancing: it acts only as fast as the controller measures, commands and gets a response.
+
+    **Conflicting phases.**
+    When one phase needs the device to go down and another needs it to go up by more than there is room for, no setpoint keeps both within their limits,
+    and ``low`` comes out above ``high``.
+    Check for that before capping, as :func:`cap_to_bounds` would favour ``high``.
+    The recommended answer is to cap the device's present power, rather than the curve's value, to the bounds the other way around::
+
+        if low > high:
+            setpoint = cap_to_bounds(power, high, low, band)
+
+    That relieves one phase as far as the other has room, and keeps the device where it is when both are over their limits already,
+    so it makes no phase worse (unless a hole in the band is in the way).
+    What remains is for devices on fewer phases to solve.
+
+    **Units and signs.**
+    Consumption is positive, so import is positive and export negative, for flows, limits and the device alike.
+    Any unit will do, such as amperes or kilowatts, as long as limits and measured flows share one,
+    and ``power`` is in the unit of the setpoint, with ``shares`` in units of flow per unit of setpoint:
+
+    - in kilowatts, a balanced three-phase device has a share of 1/3 on each phase, and a single-phase device a share of 1 on its phase;
+    - in amperes, with a setpoint in amperes per phase, as chargers take it, a balanced three-phase device has a share of 1 on each phase.
+
+    :param limits:      Per phase of the connection, the largest flow in either direction, or a ``(lowest, highest)`` pair where import and export differ; an infinite side does not limit.
+    :param measured:    Per phase of the connection, the flow measured on it, of everything on the phase, including the device.
+    :param power:       The device's own flow, from the same moment as ``measured``: what it runs at, not its setpoint.
+    :param shares:      Per phase of the connection (which need not be the phase of that name at the device), how much its flow changes for each unit the device changes.
+                        A phase with a share of 0, or left out, is ignored, also when its flow is unknown.
+    :returns:           ``(low, high)``, with ``low`` above ``high`` when phases conflict.
+    :raises ValueError: When a share is negative or no share is above 0, when a phase with a share lacks a limit or a measured flow,
+                        or when a number is missing, NaN, or (except for a limit) infinite.
+    """
+    power = _finite(power, "the device's power")
+    low, high = -math.inf, math.inf
+    for phase, share in _used_shares(shares).items():
+        lowest, highest = _phase_limit(limits, phase)
+        flow = _phase_flow(measured, phase)
+        low = max(low, power + (lowest - flow) / share)
+        high = min(high, power + (highest - flow) / share)
+    return low, high
+
+
+def phase_flows_after(
+    measured: Mapping[Phase, float], move: float, shares: Mapping[Phase, float]
+) -> dict[Phase, float]:
+    """Return the flow per phase once a device has made a move, to bound the next device with.
+
+    Pure and stateless.
+    Walk the devices in the order in which they react, and count each move just commanded before bounding the next device,
+    so that no two devices take the same room, nor both make up for the same overload::
+
+        flows = measured
+        for device in order:
+            low, high = phase_bounds(limits, flows, power[device], shares[device])
+            ...  # the setpoint from the curve, capped to these bounds
+            flows = phase_flows_after(flows, setpoint - power[device], shares[device])
+
+    Start each walk from a new measurement, as the moves counted in the previous walk are in it once the devices have made them.
+    Count a move of 0 for a device that does not follow its setpoints: relief that never comes would hide the overload from the devices after it.
+
+    :param measured:    Per phase of the connection, the flow measured on it, or as returned for the previous device.
+    :param move:        The device's setpoint less its own flow, as given to :func:`phase_bounds`.
+    :param shares:      The device's share per phase of the connection, as for :func:`phase_bounds`.
+    :returns:           A new mapping, with the phases without a share as they were.
+    :raises ValueError: As for :func:`phase_bounds`.
+    """
+    move = _finite(move, "the device's move")
+    flows = dict(measured)
+    for phase, share in _used_shares(shares).items():
+        flows[phase] = _phase_flow(measured, phase) + share * move
+    return flows
+
+
+def _finite(value: object, what: str) -> float:
+    """Return a number given by the caller as a float, refusing a missing, NaN or infinite one."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"Expected a number for {what}, but got {value!r}.")
+    if not math.isfinite(value):
+        raise ValueError(f"Expected a finite number for {what}, but got {value!r}.")
+    return float(value)
+
+
+def _used_shares(shares: Mapping[Phase, float]) -> dict[Phase, float]:
+    """Return the shares above 0, after checking all of them."""
+    used = {}
+    for phase, value in shares.items():
+        share = _finite(value, f"the share on phase {phase!r}")
+        if share < 0:
+            raise ValueError(
+                f"The share on phase {phase!r} should not be negative, but got {value!r}."
+            )
+        if share > 0:
+            used[phase] = share
+    if not used:
+        # Without a phase, nothing would bound the device, which would silently switch the guard off.
+        raise ValueError(
+            "The device should have a share above 0 on at least one phase."
+        )
+    return used
+
+
+def _phase_flow(measured: Mapping[Phase, float], phase: Phase) -> float:
+    """Return the flow measured on a phase that the device is on."""
+    if phase not in measured:
+        raise ValueError(
+            f"The device has a share on phase {phase!r}, which has no measured flow."
+        )
+    return _finite(measured[phase], f"the measured flow on phase {phase!r}")
+
+
+def _phase_limit(limits: Mapping[Phase, float | Range], phase: Phase) -> Range:
+    """Return the lowest and highest flow allowed on a phase that the device is on; either may be infinite."""
+    if phase not in limits:
+        raise ValueError(
+            f"The device has a share on phase {phase!r}, which has no limit."
+        )
+    limit = limits[phase]
+    sides = tuple(limit) if isinstance(limit, (tuple, list)) else (limit,)
+    if len(sides) not in (1, 2) or any(
+        isinstance(side, bool) or not isinstance(side, Real) or math.isnan(side)
+        for side in sides
+    ):
+        raise ValueError(
+            f"The limit on phase {phase!r} should be a number or a (lowest, highest) pair, but got {limit!r}."
+        )
+    low, high = (-sides[0], sides[0]) if len(sides) == 1 else sides
+    if low > high or low == math.inf or high == -math.inf:
+        raise ValueError(
+            f"The limit on phase {phase!r} should be 0 or more, or a pair with the lowest flow first, but got {limit!r}."
+        )
+    return float(low), float(high)
 
 
 def _parse_curve(curve: object, index: int) -> tuple[tuple[float, float], ...]:
