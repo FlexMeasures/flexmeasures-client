@@ -86,20 +86,21 @@ def open_session(ssl_context: ssl.SSLContext) -> aiohttp.ClientSession:
     )
 
 
-async def post(
+async def call(
     session: aiohttp.ClientSession,
     origin: str,
     path: str,
     json: Any = None,
     token: str | None = None,
+    method: str = "POST",
 ) -> tuple[int, dict]:
-    """Post to the connector link API, and return the status and the JSON object answered (empty if there is none).
+    """Send a request to the connector link API, and return the status and the JSON object answered (empty if there is none).
 
     :raises LinkUnavailable: On a redirect, as another server could then send admin requests.
     """
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with session.post(
-        origin + API + path, json=json, headers=headers, allow_redirects=False
+    async with session.request(
+        method, origin + API + path, json=json, headers=headers, allow_redirects=False
     ) as response:
         if 300 <= response.status < 400:
             raise LinkUnavailable(
@@ -131,4 +132,7 @@ def token_from(body: dict, key: str) -> str:
 def describe(status: int, body: dict) -> str:
     """What the server answered, for a log: its own words are quoted and cut short, so that they cannot pass for a log line."""
     message = body.get("message") or body.get("error")
-    return f"{status}: {str(message)[:200]!r}" if message else str(status)
+    said = f"{status}: {str(message)[:200]!r}" if message else str(status)
+    # Such as which field of an announced device is wrong.
+    details = body.get("details")
+    return f"{said} ({str(details)[:500]!r})" if details else said

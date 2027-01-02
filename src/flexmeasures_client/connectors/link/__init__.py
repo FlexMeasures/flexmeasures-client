@@ -6,6 +6,7 @@ FlexMeasures is always the server and the connector always calls it, so a connec
 - ``store``: where the connector keeps its access token, and a renewed one until FlexMeasures confirms it.
 - ``connection``: ``ConnectorLink``, which pairs when needed, renews the token per session and checks in every few seconds,
   answering FlexMeasures' admin requests through a dispatcher.
+- ``devices``: what FlexMeasures decided on a device which the connector announced.
 - ``dispatch``: what a dispatcher is, and one onto the admin routes of a connector's own ASGI app.
 - ``transport``: the HTTP rules all of this keeps to, such as HTTPS with verified certificates, and no redirects.
 - ``errors``: which failures pass by themselves, and which end the link.
@@ -14,6 +15,7 @@ This package needs ``aiohttp`` only, and nothing of the daemon it serves, whatev
 """
 
 from flexmeasures_client.connectors.link.connection import ConnectorLink
+from flexmeasures_client.connectors.link.devices import AnnouncedDevice
 from flexmeasures_client.connectors.link.dispatch import Dispatcher, asgi_dispatcher
 from flexmeasures_client.connectors.link.errors import (
     ConnectorRevoked,
@@ -26,6 +28,7 @@ from flexmeasures_client.connectors.link.errors import (
 from flexmeasures_client.connectors.link.store import TokenStore
 
 __all__ = [
+    "AnnouncedDevice",
     "ConnectorLink",
     "ConnectorRevoked",
     "Dispatcher",
