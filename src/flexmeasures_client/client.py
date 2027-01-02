@@ -2006,9 +2006,21 @@ class FlexMeasuresClient:
         return new_asset
 
     async def update_asset(
-        self, asset_id: int, updates: dict, parse_json_fields: bool | None = None
+        self,
+        asset_id: int,
+        updates: dict | None = None,
+        parse_json_fields: bool | None = None,
+        **kwargs,
     ) -> dict:
         """Patch an asset.
+
+        Pass the fields to update as a dict, as keyword arguments, or both::
+
+            await client.update_asset(5, flex_context={"site-power-capacity": "1 MW"}, parent_asset_id=3)
+            await client.update_asset(5, {"name": "Battery"}, parse_json_fields=True)
+
+        Field names are passed on without checking them, so that fields the server makes editable later need no client release.
+        Keyword names are sent unchanged, matching the snake_case fields expected by this endpoint.
 
         :param asset_id:          ID of the asset to update.
         :param updates:           Dictionary with the fields to update.
@@ -2028,11 +2040,11 @@ class FlexMeasuresClient:
                     'name': 'Test Name Asset17',
                     'status': 200
                 }
-
-        This function raises a ValueError when an unhandled status code is returned.
+        :raises ValueError: if no field is given, if a field is given both ways,
+                            or when an unhandled status code is returned.
         """
         uri = f"assets/{asset_id}"
-        updates = updates.copy()
+        updates = merge_updates(updates, kwargs)
         if "attributes" in updates:
             updates["attributes"] = json.dumps(updates["attributes"])
         if "flex_context" in updates:
@@ -2180,9 +2192,21 @@ class FlexMeasuresClient:
         check_for_status(status, 204)
 
     async def update_sensor(
-        self, sensor_id: int, updates: dict, parse_json_fields: bool | None = None
+        self,
+        sensor_id: int,
+        updates: dict | None = None,
+        parse_json_fields: bool | None = None,
+        **kwargs,
     ) -> dict:
         """Patch a sensor.
+
+        Pass the fields to update as a dict, as keyword arguments, or both::
+
+            await client.update_sensor(35, event_resolution="PT15M", generic_asset_id=24)
+            await client.update_sensor(35, {"name": "availability"}, parse_json_fields=True)
+
+        Field names are passed on without checking them, so that fields the server makes editable later need no client release.
+        Keyword names are sent unchanged, matching the snake_case fields expected by this endpoint.
 
         :param sensor_id:         ID of the sensor to update.
         :param updates:           Dictionary with the fields to update.
@@ -2201,11 +2225,11 @@ class FlexMeasuresClient:
                     'timezone': 'Europe/Amsterdam',
                     'unit': '%'
                 }
-
-        This function raises a ValueError when an unhandled status code is returned.
+        :raises ValueError: if no field is given, if a field is given both ways,
+                            or when an unhandled status code is returned.
         """
         uri = f"sensors/{sensor_id}"
-        updates = updates.copy()
+        updates = merge_updates(updates, kwargs)
         if "attributes" in updates:
             updates["attributes"] = json.dumps(updates["attributes"])
         updated_sensor, status = await self.request(

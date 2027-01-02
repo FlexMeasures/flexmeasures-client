@@ -356,6 +356,88 @@ async def test_update_sensor_content_type_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "kwargs", "expected"),
+    [
+        (
+            {"event_resolution": "PT15M", "generic_asset_id": 24},
+            {},
+            {"event_resolution": "PT15M", "generic_asset_id": 24},
+        ),
+        (
+            None,
+            {"event_resolution": "PT15M", "generic_asset_id": 24},
+            {"event_resolution": "PT15M", "generic_asset_id": 24},
+        ),
+        (
+            {"attributes": {"key": "value"}},
+            {
+                "event_resolution": "PT15M",
+                "entity_address": "ea1.2023-09.localhost:fm1.35",
+            },
+            {
+                "attributes": '{"key": "value"}',
+                "event_resolution": "PT15M",
+                "entity_address": "ea1.2023-09.localhost:fm1.35",
+            },
+        ),
+    ],
+)
+async def test_update_sensor_updates_and_kwargs(updates, kwargs, expected):
+    """Dict updates, keyword arguments, and their combination send the same PATCH body."""
+    with aioresponses() as m:
+        m.patch(
+            "http://localhost:5000/api/v3_0/sensors/35",
+            status=200,
+            payload={"id": 35},
+        )
+        client = FlexMeasuresClient(email="test@test.test", password="test")
+        client.access_token = "test-token"
+        if updates is None:
+            result = await client.update_sensor(35, parse_json_fields=False, **kwargs)
+        else:
+            result = await client.update_sensor(
+                35, updates, parse_json_fields=False, **kwargs
+            )
+
+        assert result == {"id": 35}
+        m.assert_called_once_with(
+            "http://localhost:5000/api/v3_0/sensors/35",
+            method="PATCH",
+            json=expected,
+            headers={
+                "Content-Type": "application/json",
+                CLIENT_VERSION_HEADER: __version__,
+                "Authorization": "test-token",
+            },
+            params=None,
+            ssl=False,
+            allow_redirects=False,
+        )
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "kwargs", "error"),
+    [
+        (None, {}, "No fields to update"),
+        ({}, {}, "No fields to update"),
+        ({"event_resolution": "PT5M"}, {"event_resolution": "PT15M"}, "given both"),
+    ],
+)
+async def test_update_sensor_refuses_ambiguous_updates(updates, kwargs, error):
+    """Raises ValueError before requesting when no fields are given or a field duplicates."""
+    with aioresponses() as m:
+        client = FlexMeasuresClient(email="test@test.test", password="test")
+        client.access_token = "test-token"
+        with pytest.raises(ValueError, match=error):
+            await client.update_sensor(35, updates, parse_json_fields=False, **kwargs)
+        assert not m.requests
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_delete_sensor_no_confirm():
     """confirm_first=False skips prompt."""
     with aioresponses() as m:
