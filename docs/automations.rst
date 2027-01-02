@@ -138,6 +138,38 @@ and the number of jobs the run queued, in ``n-jobs``:
 See :ref:`reporting` for how job polling can be configured, and which errors it raises.
 
 
+Listing an asset's jobs
+-----------------------
+
+To inspect which background jobs (scheduling, forecasting, reporting or automations) ran on an asset,
+or which ones failed, call :meth:`get_asset_jobs`:
+
+.. code-block:: python
+
+    jobs = await client.get_asset_jobs(asset_id=3)
+    failed = [job for job in jobs if job["status"] == "failed"]
+
+On FlexMeasures v1.1.0 and up, the endpoint also accepts ``include_child_assets``, ``page``, ``per_page``,
+``sort_by`` (``"enqueued_at"`` or ``"queue"``), and ``sort_dir`` (``"asc"`` or ``"desc"``).
+When ``page`` is given, :meth:`get_asset_jobs` returns the full response dictionary,
+including ``num-records`` and ``filtered-records``:
+
+.. code-block:: python
+
+    page = await client.get_asset_jobs(
+        asset_id=3,
+        include_child_assets=False,
+        page=1,
+        per_page=10,
+        sort_by="enqueued_at",
+        sort_dir="desc",
+    )
+    print(page["num-records"], page["jobs"])
+
+Calling :meth:`get_asset_jobs` without optional query parameters also works on older servers (v0.26.0 and up);
+passing any optional query parameter to a server older than v1.1.0 raises :class:`InsufficientServerVersionError`.
+
+
 Error handling
 --------------
 

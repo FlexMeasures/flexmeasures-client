@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timedelta
 from logging import Logger
-from typing import Any, Callable, NamedTuple, cast
+from typing import Any, Callable, NamedTuple, cast, overload
 
 import async_timeout
 import pandas as pd
@@ -89,6 +89,11 @@ REPORT_TRIGGER_MIN_SERVER_VERSION = "1.1.0"
 
 # The asset automation endpoints landed in FlexMeasures v1.1.0
 AUTOMATIONS_MIN_SERVER_VERSION = "1.1.0"
+
+# GET /api/v3_0/assets/<id>/jobs landed in FlexMeasures v0.26.0,
+# and its query parameters landed in FlexMeasures v1.1.0.
+ASSET_JOBS_MIN_SERVER_VERSION = "0.26.0"
+ASSET_JOBS_PARAMS_MIN_SERVER_VERSION = "1.1.0"
 
 # The flex-model field ``react`` and the ``reaction`` array in the schedule landed in FlexMeasures v1.2.0;
 # an older server refuses ``react`` as an unknown field.
@@ -3205,6 +3210,133 @@ class FlexMeasuresClient:
             await asyncio.sleep(min(interval, remaining))
             interval = min(interval * 2, max_polling_interval)
             job = await self.get_job_status(job_id)
+
+    @overload
+    async def get_asset_jobs(
+        self,
+        asset_id: int,
+        include_child_assets: bool | None = None,
+        page: None = None,
+        per_page: int | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+    ) -> list[dict]: ...
+
+    @overload
+    async def get_asset_jobs(
+        self,
+        asset_id: int,
+        include_child_assets: bool | None,
+        page: int,
+        per_page: int | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+    ) -> dict: ...
+
+    @overload
+    async def get_asset_jobs(
+        self,
+        asset_id: int,
+        include_child_assets: bool | None = None,
+        *,
+        page: int,
+        per_page: int | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+    ) -> dict: ...
+
+    @overload
+    async def get_asset_jobs(
+        self,
+        asset_id: int,
+        include_child_assets: bool | None = None,
+        page: int | None = None,
+        per_page: int | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+    ) -> list[dict] | dict: ...
+
+    async def get_asset_jobs(
+        self,
+        asset_id: int,
+        include_child_assets: bool | None = None,
+        page: int | None = None,
+        per_page: int | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
+    ) -> list[dict] | dict:
+        """List the background jobs related to an asset and its sensors.
+
+        Jobs in Redis expire, so not all past jobs are listed.
+        Only the optional query parameters that are given are sent to the server,
+        so calling this method without optional parameters keeps working on older servers (from v0.26.0 on).
+        Passing any optional query parameter requires FlexMeasures v1.1.0 or above.
+        Note that on FlexMeasures v1.1.0 and up, ``include-child-assets`` defaults to ``true`` on the server,
+        so an asset's job list includes the jobs of assets below it unless ``include_child_assets=False`` is passed.
+
+        :param asset_id:             ID of the asset.
+        :param include_child_assets: Whether to also list the jobs of assets below this one, at any depth.
+                                     Requires FlexMeasures v1.1.0 or above.
+        :param page:                 One-based page number.
+                                     When given, the full paginated response dictionary is returned,
+                                     including ``num-records`` and ``filtered-records``.
+                                     Requires FlexMeasures v1.1.0 or above.
+        :param per_page:             Number of jobs per page when ``page`` is given (server default: 10).
+                                     Requires FlexMeasures v1.1.0 or above.
+        :param sort_by:              Field to sort paginated jobs by (``"enqueued_at"`` or ``"queue"``).
+                                     Requires FlexMeasures v1.1.0 or above.
+        :param sort_dir:             Sort direction for paginated jobs (``"asc"`` or ``"desc"``).
+                                     Requires FlexMeasures v1.1.0 or above.
+        :returns:                    List of job dictionaries when ``page`` is not given,
+                                     or the full response dictionary when ``page`` is given.
+        :raises InsufficientServerVersionError: When any optional query parameter is passed to a server older than v1.1.0,
+                                                or when a server older than v0.26.0 returns HTTP 404.
+        :raises ContentTypeError:    When the server response does not contain a ``jobs`` list.
+        :raises ConnectionError:     When the server returns HTTP 404 on a supported version,
+                                     or another HTTP error without a JSON error message.
+        :raises ValueError:          When the server rejects the request with an error message,
+                                     or returns an unhandled status code.
+        """
+        params: dict[str, Any] = {}
+        if include_child_assets is not None:
+            params["include-child-assets"] = str(include_child_assets).lower()
+        if page is not None:
+            params["page"] = page
+        if per_page is not None:
+            params["per-page"] = per_page
+        if sort_by is not None:
+            params["sort-by"] = sort_by
+        if sort_dir is not None:
+            params["sort-dir"] = sort_dir
+
+        if params and not await self.server_version_at_least(
+            ASSET_JOBS_PARAMS_MIN_SERVER_VERSION
+        ):
+            raise InsufficientServerVersionError(
+                "Query parameters on get_asset_jobs require a FlexMeasures server of "
+                f"{ASSET_JOBS_PARAMS_MIN_SERVER_VERSION} or above. "
+                f"Current server has version {self.server_version}."
+            )
+
+        response, status = await self.request(
+            uri=f"assets/{asset_id}/jobs",
+            method="GET",
+            params=params or None,
+            minimum_server_version=ASSET_JOBS_MIN_SERVER_VERSION,
+        )
+        check_for_status(status, 200)
+        if not isinstance(response, dict) or not isinstance(response.get("jobs"), list):
+            raise ContentTypeError(
+                f"Expected a dictionary listing jobs, but got {type(response)}",
+            )
+        if response.get("redis-connection-err"):
+            self.logger.warning(
+                "Jobs of the asset could not be loaded: "
+                f"{response['redis-connection-err']}"
+            )
+        if page is not None:
+            return response
+        return response["jobs"]
 
     async def trigger_report(
         self,
