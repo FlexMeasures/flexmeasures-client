@@ -386,6 +386,8 @@ Rather than tuning the policy by hand, start from a switching profile for the ki
 switches only when the raw value lies at least the margin past an edge (a hysteresis on both sides),
 leaves at least ``min_gap`` between any two switches, and keeps its mode at a slot start while the new band allows it,
 so that a switch just before a slot start is not undone just after it.
+Where the new band no longer allows that mode, such as when a battery got empty, the device still stays in it until its timing limits let it leave,
+as a device that enforces those limits would refuse the switch anyway; ``kept_at`` tells which value a later slot will get for that reason.
 Replayed on four days of a one-directional dead-zone charger, the ``ev-charger`` profile (230 W, 120 s) switched about a quarter as often as the plain rule,
 for about a tenth of the reacting energy not absorbed;
 holding the plan's mode for the whole slot (``hold-plan-mode``, the policy's default) switched least but left most of the energy unabsorbed.

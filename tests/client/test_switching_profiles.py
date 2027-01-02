@@ -98,6 +98,49 @@ def test_new_rules_without_the_current_mode_wait_for_the_timing_limits():
     assert mode.current == IDLE and mode.switches == 2
 
 
+def test_a_device_held_outside_its_band_leaves_even_for_a_value_in_its_old_mode():
+    mode = policy(min_gap=timedelta(seconds=120), timing_at_slot_start=True)
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), -2.0)
+    mode.start_slot(0.0, [(0.0, 0.0), (1.4, 5.6)])
+    assert mode.observe(at(119), -2.0, decided=True) == pytest.approx(-2.0)
+    assert mode.observe(at(120), -2.0, decided=True) == 0.0
+
+
+@pytest.mark.parametrize("settings", [{"at_slot_start": "plan"}, {"dwell": None}])
+def test_timing_limits_under_new_rules_need_a_policy_which_can_leave_its_mode(settings):
+    with pytest.raises(ValueError, match="timing_at_slot_start needs"):
+        policy(timing_at_slot_start=True, **settings)
+
+
+def test_a_value_whose_mode_the_curve_chose_needs_no_margin():
+    """A curve jumps to the edge of a mode, which never clears a margin past the hole; the timing limits still hold the device."""
+    mode = policy(min_gap=timedelta(seconds=120))
+    mode.start_slot(0.0, BAND)
+    assert mode.observe(at(0), 1.4) == 0.0
+    assert mode.observe(at(1), 1.4, decided=True) == pytest.approx(1.4)
+    assert mode.current == CHARGING
+    # Back to idle only after the least gap.
+    assert mode.observe(at(60), 0.0, decided=True) == pytest.approx(1.4)
+    assert mode.observe(at(121), 0.0, decided=True) == 0.0
+
+
+def test_a_later_slot_gets_the_mode_which_the_device_may_be_in_by_then():
+    mode = policy(min_gap=timedelta(seconds=120))
+    mode.start_slot(0.0, BAND)
+    mode.observe(at(0), 2.0)
+    assert mode.current == CHARGING
+    # Within the least gap the device still charges, at the nearest power; after it, the later slot's own value holds.
+    assert mode.kept_at(at(60), 0.0, BAND) == pytest.approx(1.4)
+    assert mode.kept_at(at(120), 0.0, BAND) == 0.0
+    assert mode.kept_at(at(60), 3.0, BAND) == 3.0
+    # A policy which takes the plan's mode at each slot start holds nothing back.
+    plan = policy(min_gap=timedelta(seconds=120), at_slot_start="plan")
+    plan.start_slot(0.0, BAND)
+    plan.observe(at(0), 2.0)
+    assert plan.kept_at(at(60), 0.0, BAND) == 0.0
+
+
 def test_switching_profiles_keep_their_timing_limits_under_new_rules():
     assert switching_profile("ev-charger").mode_policy("kW").timing_at_slot_start
     assert (

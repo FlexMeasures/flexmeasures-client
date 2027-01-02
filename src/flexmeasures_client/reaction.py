@@ -1427,7 +1427,7 @@ class ModePolicy:
     :param unit:            The unit of the band and the raw values, normally the schedule's unit; needed when ``margin`` is given with a unit.
     :param rounding:        ``"current"`` or ``"plan"``: which side of a hole a raw value counts for, see above.
     :param at_slot_start:   ``"plan"`` or ``"keep"``: the mode at a slot start, see above.
-    :param timing_at_slot_start: Whether a slot start (and so new rules) that would force another mode waits for the timing limits, see above.
+    :param timing_at_slot_start: Whether a slot start (and so new rules) that would force another mode waits for the timing limits, see above; needs ``at_slot_start="keep"`` and a ``dwell``.
     :param min_gap:         The least time between two switches.
     :param min_on:          The least time in a powered mode before leaving it.
     :param min_off:         The least time idle before starting.
@@ -1482,13 +1482,20 @@ class ModePolicy:
             raise ValueError(
                 f"ModePolicy.at_slot_start should be 'plan' or 'keep', but got {self.at_slot_start!r}."
             )
+        if self.timing_at_slot_start and (
+            self.at_slot_start != "keep" or self.dwell is None
+        ):
+            raise ValueError(
+                "ModePolicy.timing_at_slot_start needs at_slot_start='keep' and a dwell, as the device could not leave its mode within the slot otherwise."
+            )
 
     def start_slot(self, p: float, band: Sequence[Range]) -> None:
         """Begin a slot with its plan value ``p`` and band: the device takes the plan's mode, or keeps its own with ``at_slot_start="keep"``.
 
         Keeping needs a range in the new band that overlaps the current mode on the same side,
         so a charger switched to three phases stays there while the new band still has a three-phase range.
-        Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another;
+        Otherwise the slot start puts the device in the plan's mode at once, whatever the timing limits say, since the band no longer allows another,
+        unless ``timing_at_slot_start`` is set and the timing limits do not let the device leave its mode yet;
         such a change is counted in ``slot_start_changes``, and a device that refuses it says so through :meth:`realized`.
         """
         self._previous_band = self._band
@@ -1504,7 +1511,6 @@ class ModePolicy:
             and self.timing_at_slot_start
             and previous is not None
             and self._plan_mode is not None
-            and not _same_mode(previous, self._plan_mode)
             and self._last_seen is not None
             and not self._timing_allows(self._last_seen, self._plan_mode)
         ):
